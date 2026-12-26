@@ -1,0 +1,12 @@
+梦屿 MengYu 许可证说明（占位，正式发布前补全 GPL-3 全文与对应源码提供方式）
+
+1. mihomo 内核（ProjectClash/Clash 的 Clash.xcframework）与
+   PacketTunnel/Vendor/ClashAdapter/ 下的桥接源码均为 GPL-3.0。
+   本 App 链接内核后整体按 GPL-3.0 条款处理；分发二进制时须同时提供对应源码。
+   内核固定版本与来源见 README「内核来源」与 scripts/fetch-core.sh。
+
+2. tsubasa 协议（后续版本接入）：tsubasa / yamabiko 为 PolyForm Noncommercial，
+   仅限私人非商业使用。含 tsubasa 的源码与构建包不得公开发布、不得推送到公开仓库、
+   不得临时转公开构建。0.1 版本不含任何 tsubasa 代码。
+
+3. 本仓库其余自写代码暂按 GPL-3.0 处理，与内核保持一致。

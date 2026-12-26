@@ -1,0 +1,48 @@
+name: build
+on:
+  workflow_dispatch:
+
+# 当前公开构建（不含 tsubasa 代码）；tsubasa 接入前转私有，之后只在私有仓构建。
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载并校验 mihomo 内核 SDK
+        run: sh scripts/fetch-core.sh
+
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成工程
+        run: xcodegen generate
+
+      - name: 未签名构建
+        run: |
+          xcodebuild \
+            -project MengYu.xcodeproj \
+            -scheme MengYu \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: 打包 unsigned IPA
+        run: |
+          APP=$(find build/Build/Products -maxdepth 2 -name 'MengYu.app' | head -1)
+          test -n "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry MengYu-0.1.0-unsigned.ipa Payload
+          ls -lh MengYu-0.1.0-unsigned.ipa
+          unzip -l MengYu-0.1.0-unsigned.ipa | head -30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MengYu-unsigned-ipa
+          path: MengYu-0.1.0-unsigned.ipa
