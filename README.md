@@ -7,7 +7,7 @@ iOS 代理 App（暂名），mihomo 内核，借鉴安卓梦盒与 Surge / Egern
 ## 0.1 功能
 
 - SwiftUI 主 App（iOS 17+）：首页 VPN 开关、当前配置名、内核版本（扩展回写，无假数据）
-- 导入：订阅 URL（Clash YAML 或 base64 节点列表，UA 用 clash-verge 口径，
+- 导入：订阅 URL（http 明文订阅已放行 ATS；Clash YAML 或 base64 节点列表，UA 用 clash-verge 口径，
   内容识别不了自动带 flag=clashmeta 重试一次）、粘贴 Clash YAML、
   粘贴节点链接（ss / trojan / vless / vmess / hysteria2 / hysteria / tuic /
   anytls / socks5 / http 转最小 YAML，不支持的链接跳过计数不整单失败，

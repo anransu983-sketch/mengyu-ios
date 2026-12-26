@@ -125,6 +125,16 @@ check("flag不重复", already == nil)
 let preview = ConfigStore.sanitizedPreview(Data("error token=abcdefghijklmnopqrstuvwxyz0123456789".utf8))
 check("预览脱敏", !preview.contains("abcdefghijklmnopqrstuvwxyz"), preview)
 
+// 10. ATS / 网络错误中文化，不甩英文原文
+let atsText = ConfigStore.friendlyErrorText(
+    URLError(.appTransportSecurityRequiresSecureConnection))
+check("ATS错误中文", atsText.contains("ATS") && !atsText.contains("App Transport"), atsText)
+let timeoutText = ConfigStore.friendlyErrorText(URLError(.timedOut))
+check("超时错误中文", timeoutText.contains("超时"), timeoutText)
+let unknownText = ConfigStore.friendlyErrorText(
+    NSError(domain: "ExampleDomain", code: 42, userInfo: nil))
+check("未知错误只报码", unknownText.contains("42") && unknownText.contains("日志"), unknownText)
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

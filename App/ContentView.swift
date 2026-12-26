@@ -225,7 +225,7 @@ struct ImportView: View {
                     if let url = urls.first { store.importFile(at: url) }
                 case .failure(let error):
                     AppLog.log("[导入] fileImporter 失败：\(error.localizedDescription)")
-                    store.message = "导入失败：\(error.localizedDescription)"
+                    store.message = "导入失败：\(ConfigStore.friendlyErrorText(error))"
                     store.messageIsError = true
                     store.feedbackCount += 1
                 }

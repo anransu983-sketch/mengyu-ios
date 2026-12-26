@@ -42,7 +42,8 @@ final class TunnelManager: ObservableObject {
             }
             status = manager?.connection.status ?? .invalid
         } catch {
-            lastError = "读取 VPN 配置失败：\(error.localizedDescription)"
+            lastError = "读取 VPN 配置失败：\(ConfigStore.friendlyErrorText(error))"
+            AppLog.log("[连接] 读取 VPN 配置失败：\(error.localizedDescription)")
         }
     }
 
@@ -64,7 +65,7 @@ final class TunnelManager: ObservableObject {
                 manager?.connection.stopVPNTunnel()
             }
         } catch {
-            lastError = "VPN 操作失败：\(error.localizedDescription)"
+            lastError = "VPN 操作失败：\(ConfigStore.friendlyErrorText(error))"
             AppLog.log("[连接] VPN 操作失败：\(error.localizedDescription)")
         }
     }

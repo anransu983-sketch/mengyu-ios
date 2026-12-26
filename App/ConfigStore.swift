@@ -182,8 +182,67 @@ final class ConfigStore: ObservableObject {
     }
 
     private func fail(_ error: Error, source: String, content: String?) {
-        let text = (error as? ImportError)?.localizedDescription ?? error.localizedDescription
-        fail(text, source: source, content: content, errorType: String(describing: type(of: error)))
+        // 用户看到中文可读文案；原始错误只进日志与脱敏诊断，不甩英文原文。
+        let nsError = error as NSError
+        AppLog.log("[导入] 原始错误（\(source)）\(nsError.domain) \(nsError.code)：\(error.localizedDescription)")
+        fail(Self.friendlyErrorText(error), source: source, content: content,
+             errorType: "\(String(describing: type(of: error))) \(nsError.domain) \(nsError.code)")
+    }
+
+    /// 系统/网络错误中文化：ATS、超时、DNS、TLS 等常见 URLError 映射成可读中文，
+    /// 未知错误只报错误码（详情在日志），不把英文原文甩给用户。
+    nonisolated static func friendlyErrorText(_ error: Error) -> String {
+        if let importError = error as? ImportError {
+            return importError.localizedDescription
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorAppTransportSecurityRequiresSecureConnection: // -1022
+                return "订阅是 http 明文地址，被系统安全策略（ATS）拦了；0.1.3 起已放行明文订阅，若仍出现请确认装的是最新版"
+            case NSURLErrorTimedOut:
+                return "下载超时，检查网络或订阅服务器是否可达后重试"
+            case NSURLErrorCannotFindHost:
+                return "找不到订阅服务器（域名解析失败），检查地址是否写对"
+            case NSURLErrorCannotConnectToHost:
+                return "连不上订阅服务器，检查地址、端口与网络"
+            case NSURLErrorNetworkConnectionLost:
+                return "下载中途连接断了，换个网络重试"
+            case NSURLErrorNotConnectedToInternet:
+                return "当前没有网络连接"
+            case NSURLErrorBadURL, NSURLErrorUnsupportedURL:
+                return "订阅地址格式不对，检查是否完整复制"
+            case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid:
+                return "订阅服务器的 HTTPS 证书有问题（过期/自签/域名不符），联系机场或换 https 地址"
+            case NSURLErrorUserAuthenticationRequired, NSURLErrorUserCancelledAuthentication:
+                return "订阅服务器要求登录验证，这个地址不能直接下载"
+            case NSURLErrorBadServerResponse:
+                return "订阅服务器返回了异常响应，稍后重试或联系机场"
+            case NSURLErrorRedirectToNonExistentLocation, NSURLErrorHTTPTooManyRedirects:
+                return "订阅地址重定向异常，检查地址是否已失效"
+            case NSURLErrorDataLengthExceedsMaximum:
+                return "订阅内容太大，超过上限"
+            default:
+                return "网络下载失败（错误码 \(nsError.code)），详情见日志"
+            }
+        }
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case NSFileReadNoSuchFileError:
+                return "文件不存在或已被移动，重新选择"
+            case NSFileReadNoPermissionError:
+                return "没有权限读取这个文件，重新选择或换个位置"
+            case NSFileWriteNoPermissionError, NSFileWriteVolumeReadOnlyError:
+                return "配置写不进 App 沙盒，重启 App 后重试"
+            case NSFileWriteOutOfSpaceError:
+                return "手机存储空间不足，清理后重试"
+            default:
+                break
+            }
+        }
+        return "操作失败（\(nsError.domain) \(nsError.code)），详情见日志"
     }
 
     private func fail(_ text: String, source: String, content: String?, errorType: String = "校验") {
@@ -230,7 +289,7 @@ final class ConfigStore: ObservableObject {
         return "纯文本"
     }
 
-    static let maxFileBytes = 10 * 1024 * 1024
+    nonisolated static let maxFileBytes = 10 * 1024 * 1024
 
     /// UTF-8 优先，失败依次试 UTF-16、GB18030（国内机场导出常见）。
     nonisolated static func decodeText(_ data: Data) -> String? {
