@@ -55,15 +55,17 @@ final class TunnelManager: ObservableObject {
                     lastError = "没有可用配置，先导入订阅或节点"
                     return
                 }
+                AppLog.log("[连接] 开始连接「\(configName)」配置 \(configYAML.utf8.count) 字节，回环=\(loopback)")
                 let manager = try await ensureManager(
                     configYAML: configYAML, configName: configName, loopback: loopback)
                 try manager.connection.startVPNTunnel()
+                AppLog.log("[连接] startVPNTunnel 已调用")
             } else {
                 manager?.connection.stopVPNTunnel()
             }
         } catch {
             lastError = "VPN 操作失败：\(error.localizedDescription)"
-            SharedState.appendLog("[app] VPN 操作失败：\(error.localizedDescription)")
+            AppLog.log("[连接] VPN 操作失败：\(error.localizedDescription)")
         }
     }
 
@@ -89,8 +91,8 @@ final class TunnelManager: ObservableObject {
         } catch {
             // 配置太大时 providerConfiguration 可能超偏好上限：
             // 退回只传名称/开关，扩展读 App Group 镜像配置。
-            SharedState.appendLog(
-                "[app] 带全文保存 VPN 偏好失败（\(error.localizedDescription)），退回镜像通道")
+            AppLog.log(
+                "[连接] 带全文保存 VPN 偏好失败（\(error.localizedDescription)），退回镜像通道")
             proto.providerConfiguration = [
                 "configName": configName,
                 "loopbackEnabled": NSNumber(value: loopback),

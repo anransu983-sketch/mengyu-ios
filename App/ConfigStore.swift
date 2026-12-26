@@ -14,6 +14,8 @@ final class ConfigStore: ObservableObject {
     @Published var messageIsError = false
     /// 导入成功计数：导入页观察它自动关闭并刷新主页。
     @Published var importSuccessCount = 0
+    /// 成功/失败反馈计数：界面观察它弹醒目提示，不靠 Form 底部小字。
+    @Published var feedbackCount = 0
     /// 最近一次失败的脱敏诊断（复制给开发者排查用，不含订阅地址与节点凭据）。
     @Published var lastDiagnostic: String?
 
@@ -48,15 +50,18 @@ final class ConfigStore: ObservableObject {
         }
         busy = true
         defer { busy = false }
+        AppLog.log("[导入] 开始订阅下载 host=\(url.host ?? "?") AppGroup=\(SharedState.appGroupAvailable)")
         do {
             let text = try await Self.downloadSubscription(url)
+            AppLog.log("[导入] 下载完成 \(text.utf8.count) 字节，首行类型=\(Self.classifyFirstLine(text))")
             do {
                 try save(normalized: try Self.normalize(text), name: url.host ?? "订阅")
             } catch let error as ImportError where error.isUnrecognizedContent {
                 // 内容识别不了：多半机场按 UA/flag 返回了别的格式，带 flag=clashmeta 重试一次
                 guard let retryURL = Self.urlAddingClashFlag(url) else { throw error }
-                SharedState.appendLog("[app] 订阅内容未识别，带 flag=clashmeta 重试")
+                AppLog.log("[导入] 内容未识别，带 flag=clashmeta 重试")
                 let retryText = try await Self.downloadSubscription(retryURL)
+                AppLog.log("[导入] 重试下载完成 \(retryText.utf8.count) 字节，首行类型=\(Self.classifyFirstLine(retryText))")
                 try save(normalized: try Self.normalize(retryText), name: url.host ?? "订阅")
             }
         } catch {
@@ -71,6 +76,9 @@ final class ConfigStore: ObservableObject {
         request.setValue("clash-verge/v2.0.0", forHTTPHeaderField: "User-Agent")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse {
+            AppLog.log("[导入] HTTP \(http.statusCode)，\(data.count) 字节")
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let preview = Self.sanitizedPreview(data)
             throw ImportError.httpStatus(http.statusCode, preview)
@@ -103,12 +111,14 @@ final class ConfigStore: ObservableObject {
     // MARK: - 粘贴 / 文件
 
     func importPasted(_ text: String) {
+        AppLog.log("[导入] 开始粘贴导入 \(text.utf8.count) 字节，首行类型=\(Self.classifyFirstLine(text))")
         importText(text, name: "粘贴导入", source: "粘贴")
     }
 
     /// 文件导入（fileImporter / 其他 App 分享打开）：与粘贴走同一条解析链，
     /// 解析失败不覆盖现有配置（save 只在 normalize 成功后执行）。
     func importFile(at url: URL) {
+        AppLog.log("[导入] 开始文件导入 ext=\(url.pathExtension) AppGroup=\(SharedState.appGroupAvailable)")
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -123,6 +133,7 @@ final class ConfigStore: ObservableObject {
             guard let text = Self.decodeText(data) else {
                 throw ImportError.unreadableEncoding
             }
+            AppLog.log("[导入] 文件读取 \(data.count) 字节，首行类型=\(Self.classifyFirstLine(text))")
             let name = url.deletingPathExtension().lastPathComponent
             importText(text, name: name.isEmpty ? "文件导入" : name, source: "文件")
         } catch {
@@ -149,10 +160,10 @@ final class ConfigStore: ObservableObject {
             try? normalized.yaml.write(to: mirror, atomically: true, encoding: .utf8)
         }
         SharedState.configName = name
-        SharedState.appendLog(
-            "[app] 已导入配置「\(name)」，\(normalized.yaml.utf8.count) 字节"
+        AppLog.log(
+            "[导入] 保存成功「\(name)」\(normalized.yaml.utf8.count) 字节"
             + "，节点 \(normalized.nodeCount)，跳过 \(normalized.skipped.count)"
-            + "，AppGroup=\(SharedState.appGroupAvailable)")
+            + "，路径=沙盒\(SharedState.appGroupAvailable ? "+AppGroup镜像" : "（AppGroup不可用）")")
         refresh()
         var text = "已导入配置「\(name)」"
         if normalized.nodeCount > 0 { text += "，\(normalized.nodeCount) 个节点" }
@@ -167,6 +178,7 @@ final class ConfigStore: ObservableObject {
         messageIsError = false
         lastDiagnostic = nil
         importSuccessCount += 1
+        feedbackCount += 1
     }
 
     private func fail(_ error: Error, source: String, content: String?) {
@@ -179,7 +191,8 @@ final class ConfigStore: ObservableObject {
         messageIsError = true
         lastDiagnostic = Self.diagnostic(
             source: source, errorType: errorType, errorText: text, content: content)
-        SharedState.appendLog("[app] 导入失败（\(source)）：\(text)")
+        AppLog.log("[导入] 失败（\(source)）：\(text)")
+        feedbackCount += 1
     }
 
     /// 脱敏诊断：只含来源、错误、内容长度、首行类型判定、App Group 状态。

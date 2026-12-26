@@ -53,8 +53,14 @@ struct ContentView: View {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
                     if let message = store.message {
-                        Text(message).font(.footnote)
-                            .foregroundStyle(store.messageIsError ? .red : .secondary)
+                        Label(message, systemImage: store.messageIsError
+                              ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(store.messageIsError ? .red : .green)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background((store.messageIsError ? Color.red : Color.green)
+                                .opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
 
@@ -84,7 +90,7 @@ struct ContentView: View {
                     Button {
                         showingLog = true
                     } label: {
-                        Label("隧道日志", systemImage: "doc.text")
+                        Label("日志", systemImage: "doc.text")
                     }
                 }
             }
@@ -95,7 +101,7 @@ struct ContentView: View {
             } message: {
                 Text("还没有配置。导入订阅 URL、配置文件或粘贴节点后，再打开连接。")
             }
-            .sheet(isPresented: $showingImport) {
+            .fullScreenCover(isPresented: $showingImport) {
                 ImportView(store: store)
             }
             .sheet(isPresented: $showingLog) {
@@ -105,6 +111,7 @@ struct ContentView: View {
             .onOpenURL { url in
                 // 从「文件」App / 其他 App 分享打开的配置文件
                 if url.isFileURL {
+                    AppLog.log("[导入] 分享打开文件 ext=\(url.pathExtension)")
                     store.importFile(at: url)
                 }
             }
@@ -139,6 +146,7 @@ struct ImportView: View {
     @State private var urlString = ""
     @State private var pasted = ""
     @State private var showingFileImporter = false
+    @State private var showingErrorAlert = false
 
     var body: some View {
         NavigationStack {
@@ -191,8 +199,20 @@ struct ImportView: View {
             }
             .navigationTitle("导入配置")
             .onChange(of: store.importSuccessCount) { _, _ in
-                // 导入成功自动关闭导入页，主页已刷新
+                // 导入成功自动关闭导入页，主页横幅显示结果
                 dismiss()
+            }
+            .onChange(of: store.feedbackCount) { _, _ in
+                // 失败必须弹窗，不靠 Form 底部小字
+                if store.messageIsError { showingErrorAlert = true }
+            }
+            .alert("导入失败", isPresented: $showingErrorAlert) {
+                if let diagnostic = store.lastDiagnostic {
+                    Button("复制诊断") { UIPasteboard.general.string = diagnostic }
+                }
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(store.message ?? "未知错误")
             }
             .fileImporter(
                 isPresented: $showingFileImporter,
@@ -201,14 +221,18 @@ struct ImportView: View {
             ) { result in
                 switch result {
                 case .success(let urls):
+                    AppLog.log("[导入] fileImporter 回调，选中 \(urls.count) 个文件")
                     if let url = urls.first { store.importFile(at: url) }
                 case .failure(let error):
+                    AppLog.log("[导入] fileImporter 失败：\(error.localizedDescription)")
                     store.message = "导入失败：\(error.localizedDescription)"
+                    store.messageIsError = true
+                    store.feedbackCount += 1
                 }
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button("关闭") { dismiss() }
                 }
             }
         }
@@ -216,30 +240,57 @@ struct ImportView: View {
 }
 
 struct LogView: View {
-    @State private var text = ""
+    @State private var segment = 0
+    @State private var appText = ""
+    @State private var tunnelText = ""
+
+    private var currentText: String { segment == 0 ? appText : tunnelText }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(text.isEmpty ? "暂无日志" : text)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding()
+            VStack(spacing: 0) {
+                Picker("日志类型", selection: $segment) {
+                    Text("App 日志").tag(0)
+                    Text("隧道日志").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding()
+                ScrollView {
+                    Text(currentText.isEmpty ? "暂无日志" : currentText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding()
+                }
             }
-            .navigationTitle("隧道日志")
+            .navigationTitle("日志")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    Button("刷新") { text = SharedState.readLog() }
+                    Button("刷新") { reload() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("复制") { UIPasteboard.general.string = currentText }
+                        .disabled(currentText.isEmpty)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    ShareLink(item: currentText) {
+                        Label("导出", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(currentText.isEmpty)
                 }
                 ToolbarItem(placement: .destructiveAction) {
                     Button("清空") {
-                        SharedState.clearLog()
-                        text = ""
+                        if segment == 0 { AppLog.clear() } else { SharedState.clearLog() }
+                        reload()
                     }
                 }
             }
-            .onAppear { text = SharedState.readLog() }
+            .onAppear { reload() }
         }
+    }
+
+    private func reload() {
+        appText = AppLog.read()
+        tunnelText = SharedState.readLog()
     }
 }
