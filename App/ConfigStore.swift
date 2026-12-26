@@ -117,7 +117,7 @@ final class ConfigStore: ObservableObject {
         """
     }
 
-    static func yamlQuote(_ value: String) -> String {
+    nonisolated static func yamlQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
     }
 }

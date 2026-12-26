@@ -13,8 +13,13 @@ jobs:
       - name: 下载并校验 mihomo 内核 SDK
         run: sh scripts/fetch-core.sh
 
-      - name: 安装 XcodeGen
-        run: brew install xcodegen
+      - name: 安装 XcodeGen（直下 release，brew 在 intel 池要编 9 分钟）
+        run: |
+          curl -fL --retry 3 -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-pkg
+          echo "/tmp/xcodegen-pkg/xcodegen/bin" >> "$GITHUB_PATH"
+          /tmp/xcodegen-pkg/xcodegen/bin/xcodegen --version
 
       - name: 生成工程
         run: xcodegen generate
