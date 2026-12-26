@@ -205,7 +205,7 @@ final class ConfigStore: ObservableObject {
             "来源: \(source)",
             "错误类型: \(errorType)",
             "错误: \(errorText)",
-            "AppGroup可用: \(SharedState.appGroupAvailable)",
+            "\(SharedState.appGroupDiagnostic)",
         ]
         if let content {
             lines.append("内容长度: \(content.utf8.count) 字节")

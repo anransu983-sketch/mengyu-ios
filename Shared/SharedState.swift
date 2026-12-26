@@ -20,6 +20,20 @@ enum SharedState {
     /// App Group 容器是否真的可用（签名权益缺失时为 false）。
     static var appGroupAvailable: Bool { containerURL != nil }
 
+    /// App Group 探测诊断（脱敏，可进日志/诊断复制）：
+    /// 证书的 application-groups 若是固定 ID 列表且不含 group.com.suanran.mengyu，
+    /// containerURL 为 nil、suite 即使能读写也不跨进程共享。
+    static var appGroupDiagnostic: String {
+        let container = containerURL == nil ? "nil" : "可用"
+        var suite = "nil"
+        if let defaults {
+            let probeKey = "mengyuGroupProbe"
+            defaults.set("1", forKey: probeKey)
+            suite = defaults.string(forKey: probeKey) == "1" ? "可读写(不证明跨进程共享)" : "读写失败"
+        }
+        return "AppGroup[\(appGroupID)] container=\(container) suite=\(suite)"
+    }
+
     /// App Group 里的配置镜像（扩展兜底读取用，可能为 nil）。
     static var configFileURL: URL? { containerURL?.appendingPathComponent("config.yaml") }
     static var logFileURL: URL? { containerURL?.appendingPathComponent("tunnel.log") }
