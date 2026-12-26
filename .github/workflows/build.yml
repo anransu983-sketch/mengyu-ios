@@ -12,7 +12,7 @@ jobs:
 
       - name: 解析自测（占位数据）
         run: |
-          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift Shared/SharedState.swift scripts/selftest/main.swift
+          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift App/AppLog.swift Shared/SharedState.swift scripts/selftest/main.swift
           /tmp/mengyu-selftest
 
       - name: 下载并校验 mihomo 内核 SDK

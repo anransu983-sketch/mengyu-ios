@@ -210,7 +210,7 @@ final class ConfigStore: ObservableObject {
         if let content {
             lines.append("内容长度: \(content.utf8.count) 字节")
             lines.append("首行类型: \(classifyFirstLine(content))")
-            lines.append("行数: \(content.split(whereSeparator: \\.isNewline).count)")
+            lines.append("行数: \(content.split(whereSeparator: \.isNewline).count)")
         }
         return lines.joined(separator: "\n")
     }
