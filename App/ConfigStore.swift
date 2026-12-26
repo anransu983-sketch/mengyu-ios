@@ -27,7 +27,7 @@ final class ConfigStore: ObservableObject {
         defer { busy = false }
         do {
             var request = URLRequest(url: url)
-            request.setValue("MengYu/0.1 (Clash)", forHTTPHeaderField: "User-Agent")
+            request.setValue("MengYu/0.1.1 (Clash)", forHTTPHeaderField: "User-Agent")
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 message = "订阅下载失败：HTTP \(http.statusCode)"
@@ -46,12 +46,53 @@ final class ConfigStore: ObservableObject {
     }
 
     func importPasted(_ text: String) {
+        importText(text, name: "粘贴导入")
+    }
+
+    /// 文件导入（fileImporter / 其他 App 分享打开）：与粘贴走同一条解析链，
+    /// 解析失败不覆盖现有配置（save 只在 normalize 成功后执行）。
+    func importFile(at url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
-            try save(converted: try Self.normalize(text), name: "粘贴导入")
-            message = "已导入配置"
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > Self.maxFileBytes {
+                throw ImportError.fileTooLarge(size)
+            }
+            let data = try Data(contentsOf: url)
+            guard data.count <= Self.maxFileBytes else {
+                throw ImportError.fileTooLarge(data.count)
+            }
+            guard let text = Self.decodeText(data) else {
+                throw ImportError.unreadableEncoding
+            }
+            let name = url.deletingPathExtension().lastPathComponent
+            importText(text, name: name.isEmpty ? "文件导入" : name)
+        } catch let error as ImportError {
+            message = "导入失败：\(error.localizedDescription)"
+        } catch {
+            message = "导入失败：读不到文件（\(error.localizedDescription)）"
+        }
+    }
+
+    private func importText(_ text: String, name: String) {
+        do {
+            try save(converted: try Self.normalize(text), name: name)
+            message = "已导入配置「\(name)」"
         } catch {
             message = "导入失败：\(error.localizedDescription)"
         }
+    }
+
+    static let maxFileBytes = 10 * 1024 * 1024
+
+    /// UTF-8 优先，失败依次试 UTF-16、GB18030（国内机场导出常见）。
+    static func decodeText(_ data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) { return text }
+        if let text = String(data: data, encoding: .utf16) { return text }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        return String(data: data, encoding: gb18030)
     }
 
     private func save(converted yaml: String, name: String) throws {
@@ -68,12 +109,17 @@ final class ConfigStore: ObservableObject {
         case appGroupUnavailable
         case unrecognized
         case unsupportedLink(String)
+        case fileTooLarge(Int)
+        case unreadableEncoding
 
         var errorDescription: String? {
             switch self {
             case .appGroupUnavailable: return "App Group 容器不可用（签名权益可能缺失）"
             case .unrecognized: return "内容既不是 Clash YAML 也不是可识别的节点链接"
             case .unsupportedLink(let scheme): return "暂不支持 \(scheme):// 链接，请改用 Clash YAML 导入"
+            case .fileTooLarge(let size):
+                return "文件太大（\(size / 1024 / 1024)MB），上限 10MB，确认选的是配置文件"
+            case .unreadableEncoding: return "文件编码读不了，请转成 UTF-8 文本再导入"
             }
         }
     }

@@ -8,7 +8,9 @@ iOS 代理 App（暂名），mihomo 内核，借鉴安卓梦盒与 Surge / Egern
 
 - SwiftUI 主 App（iOS 17+）：首页 VPN 开关、当前配置名、内核版本（扩展回写，无假数据）
 - 导入：订阅 URL（Clash YAML 或 base64 节点列表）、粘贴 Clash YAML、
-  粘贴节点链接（ss / trojan / vless / vmess 转最小 YAML，复杂传输参数请用 YAML 导入）
+  粘贴节点链接（ss / trojan / vless / vmess 转最小 YAML，复杂传输参数请用 YAML 导入）、
+  从文件导入（.yaml / .yml / .txt / .conf / .json，上限 10MB，UTF-8/UTF-16/GB18030，
+  配置名取文件名；也可从「文件」App 或其他 App 分享打开，解析失败不覆盖现有配置）
 - PacketTunnel 扩展内运行 mihomo 内核，跑用户配置
 - 本地回环：HTTP `127.0.0.1:3080`、SOCKS5 `127.0.0.1:3090` 入站（只绑本机），
   回流地址 `10.7.0.1` 路由进隧道，系统 HTTP/HTTPS 代理（NEProxySettings）指向本地入站

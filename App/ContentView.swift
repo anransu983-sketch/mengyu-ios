@@ -1,5 +1,6 @@
 import SwiftUI
 import NetworkExtension
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var tunnel = TunnelManager()
@@ -36,6 +37,9 @@ struct ContentView: View {
                     }
                     if let error = tunnel.lastError {
                         Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                    if let message = store.message {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
 
@@ -77,6 +81,12 @@ struct ContentView: View {
                 LogView()
             }
             .onAppear { store.refresh() }
+            .onOpenURL { url in
+                // 从「文件」App / 其他 App 分享打开的配置文件
+                if url.isFileURL {
+                    store.importFile(at: url)
+                }
+            }
         }
     }
 
@@ -94,10 +104,20 @@ struct ContentView: View {
 }
 
 struct ImportView: View {
+    /// 配置文件类型：扩展名优先，public.text / public.data 兜底放宽。
+    static let configTypes: [UTType] = {
+        var types: [UTType] = [.json, .plainText, .text, .data]
+        for ext in ["yaml", "yml", "conf", "txt"] {
+            if let type = UTType(filenameExtension: ext) { types.append(type) }
+        }
+        return types
+    }()
+
     @ObservedObject var store: ConfigStore
     @Environment(\.dismiss) private var dismiss
     @State private var urlString = ""
     @State private var pasted = ""
+    @State private var showingFileImporter = false
 
     var body: some View {
         NavigationStack {
@@ -111,6 +131,16 @@ struct ImportView: View {
                         Task { await store.importSubscription(urlString: urlString) }
                     }
                     .disabled(store.busy || urlString.isEmpty)
+                }
+                Section("从文件导入") {
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("选择配置文件", systemImage: "doc.badge.plus")
+                    }
+                    Text("支持 Clash YAML、节点链接列表、base64 订阅文件（.yaml / .yml / .txt / .conf / .json，上限 10MB）。配置名取文件名。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 Section("粘贴节点链接或 Clash YAML") {
                     TextEditor(text: $pasted)
@@ -128,6 +158,18 @@ struct ImportView: View {
                 }
             }
             .navigationTitle("导入配置")
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: Self.configTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first { store.importFile(at: url) }
+                case .failure(let error):
+                    store.message = "导入失败：\(error.localizedDescription)"
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

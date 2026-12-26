@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.1"
+    CURRENT_PROJECT_VERSION: "2"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Manual
@@ -42,6 +42,32 @@ targets:
           - CFBundleURLName: com.suanran.mengyu
             CFBundleURLSchemes:
               - mengyu
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: 代理配置
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.yaml
+              - com.suanran.mengyu.conf
+              - public.plain-text
+              - public.json
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: public.yaml
+            UTTypeDescription: YAML 配置
+            UTTypeConformsTo:
+              - public.text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - yaml
+                - yml
+          - UTTypeIdentifier: com.suanran.mengyu.conf
+            UTTypeDescription: 代理配置文件
+            UTTypeConformsTo:
+              - public.text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - conf
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.suanran.mengyu
