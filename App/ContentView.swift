@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var loopback = SharedState.loopbackEnabled
     @State private var showingImport = false
     @State private var showingLog = false
+    @State private var showingNoConfigAlert = false
 
     var body: some View {
         NavigationStack {
@@ -30,10 +31,16 @@ struct ContentView: View {
                         Spacer()
                         Toggle("", isOn: Binding(
                             get: { tunnel.isOn },
-                            set: { value in Task { await tunnel.setEnabled(value) } }
+                            set: { value in
+                                if value && !store.hasConfig {
+                                    // 无配置不吞点击：弹提示并直达导入页
+                                    showingNoConfigAlert = true
+                                } else {
+                                    Task { await tunnel.setEnabled(value) }
+                                }
+                            }
                         ))
                         .labelsHidden()
-                        .disabled(!store.hasConfig && !tunnel.isOn)
                     }
                     if let error = tunnel.lastError {
                         Text(error).font(.footnote).foregroundStyle(.red)
@@ -74,6 +81,12 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("梦屿")
+            .alert("先导入订阅/节点", isPresented: $showingNoConfigAlert) {
+                Button("去导入") { showingImport = true }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("还没有配置。导入订阅 URL、配置文件或粘贴节点后，再打开连接。")
+            }
             .sheet(isPresented: $showingImport) {
                 ImportView(store: store)
             }
