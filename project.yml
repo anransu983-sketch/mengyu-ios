@@ -46,6 +46,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.suanran.mengyu
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS:
+          - "-Wl,-sectcreate,__TEXT,__entitlements,$(SRCROOT)/App/MengYu.entitlements"
     dependencies:
       - target: PacketTunnel
         embed: true
@@ -83,6 +85,7 @@ targets:
           - "@executable_path/../../Frameworks"
         OTHER_LDFLAGS:
           - -lresolv
+          - "-Wl,-sectcreate,__TEXT,__entitlements,$(SRCROOT)/PacketTunnel/PacketTunnel.entitlements"
     dependencies:
       # mihomo 内核静态 xcframework，由 scripts/fetch-core.sh 下载校验后放入 Vendor/
       - framework: Vendor/Clash.xcframework
@@ -111,6 +114,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.suanran.mengyu.widget
+        OTHER_LDFLAGS:
+          - "-Wl,-sectcreate,__TEXT,__entitlements,$(SRCROOT)/Widget/MengYuWidget.entitlements"
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
