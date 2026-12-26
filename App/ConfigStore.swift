@@ -53,7 +53,7 @@ final class ConfigStore: ObservableObject {
         AppLog.log("[导入] 开始订阅下载 host=\(url.host ?? "?") AppGroup=\(SharedState.appGroupAvailable)")
         do {
             let text = try await Self.downloadSubscription(url)
-            AppLog.log("[导入] 下载完成 \(text.utf8.count) 字节，首行类型=\(Self.classifyFirstLine(text))")
+            AppLog.log("[导入] 下载完成 \(text.utf8.count) 字节，\(ConfigInspect.inspect(text).summary)，首行类型=\(Self.classifyFirstLine(text))")
             do {
                 try save(normalized: try Self.normalize(text), name: url.host ?? "订阅")
             } catch let error as ImportError where error.isUnrecognizedContent {
@@ -61,7 +61,7 @@ final class ConfigStore: ObservableObject {
                 guard let retryURL = Self.urlAddingClashFlag(url) else { throw error }
                 AppLog.log("[导入] 内容未识别，带 flag=clashmeta 重试")
                 let retryText = try await Self.downloadSubscription(retryURL)
-                AppLog.log("[导入] 重试下载完成 \(retryText.utf8.count) 字节，首行类型=\(Self.classifyFirstLine(retryText))")
+                AppLog.log("[导入] 重试下载完成 \(retryText.utf8.count) 字节，\(ConfigInspect.inspect(retryText).summary)，首行类型=\(Self.classifyFirstLine(retryText))")
                 try save(normalized: try Self.normalize(retryText), name: url.host ?? "订阅")
             }
         } catch {
@@ -360,8 +360,18 @@ final class ConfigStore: ObservableObject {
     nonisolated static func normalize(_ raw: String) throws -> Normalized {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw ImportError.unrecognized }
+        // JSON 先判定：sing-box/未知 JSON 不能被 "proxies": 键误认成 YAML 放行，
+        // 否则导入成功、连接时内核静默死（0.1.3 真机问题）
+        let inspected = ConfigInspect.inspect(text)
+        if inspected.format == .singboxJSON || inspected.format == .jsonUnknown {
+            throw ImportError.unrecognized
+        }
         if isClashYAML(text) {
-            return Normalized(yaml: text, nodeCount: 0, skipped: [])
+            // YAML 也数节点：proxies 条目数（0 时连接前预检会拦截并明示）
+            return Normalized(
+                yaml: text,
+                nodeCount: ConfigInspect.inspect(text).proxyCount ?? 0,
+                skipped: [])
         }
 
         var lines = text.split(whereSeparator: \.isNewline)
@@ -374,7 +384,10 @@ final class ConfigStore: ObservableObject {
            let decodedText = String(data: decoded, encoding: .utf8),
            decodedText.contains("://") || isClashYAML(decodedText) {
             if isClashYAML(decodedText) {
-                return Normalized(yaml: decodedText, nodeCount: 0, skipped: [])
+                return Normalized(
+                    yaml: decodedText,
+                    nodeCount: ConfigInspect.inspect(decodedText).proxyCount ?? 0,
+                    skipped: [])
             }
             lines = decodedText.split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespaces) }

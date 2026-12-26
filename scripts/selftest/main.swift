@@ -135,6 +135,63 @@ let unknownText = ConfigStore.friendlyErrorText(
     NSError(domain: "ExampleDomain", code: 42, userInfo: nil))
 check("未知错误只报码", unknownText.contains("42") && unknownText.contains("日志"), unknownText)
 
+
+// 11. ConfigInspect：YAML 节点计数 / sing-box JSON 拦截 / 预检
+let inspectYAML = ConfigInspect.inspect(yamlSample)
+check("inspect yaml格式", inspectYAML.format == .clashYAML, inspectYAML.summary)
+check("inspect yaml节点数", inspectYAML.proxyCount == 1, inspectYAML.summary)
+check("inspect yaml组数", inspectYAML.groupCount == 1, inspectYAML.summary)
+check("inspect yaml可连", inspectYAML.connectBlocker == nil)
+check("normalize yaml计数", yamlResult?.nodeCount == 1,
+      "nodeCount=\(yamlResult?.nodeCount ?? -1)")
+
+let multiYAML = """
+proxies:
+  - name: 甲
+    type: ss
+    server: example.com
+    port: 8388
+  - {name: 乙, type: trojan, server: example.com, port: 443}
+proxy-providers:
+  provider-a:
+    type: http
+    url: https://example.com/sub
+  provider-b:
+    type: http
+    url: https://example.com/sub2
+rules:
+  - MATCH,DIRECT
+"""
+let multiReport = ConfigInspect.inspect(multiYAML)
+check("inspect 多节点", multiReport.proxyCount == 2, multiReport.summary)
+check("inspect providers", multiReport.providerCount == 2, multiReport.summary)
+
+let emptyYAML = "proxies: []\nrules:\n  - MATCH,DIRECT\n"
+let emptyReport = ConfigInspect.inspect(emptyYAML)
+check("inspect 空proxies", emptyReport.proxyCount == 0, emptyReport.summary)
+check("inspect 空proxies拦截", emptyReport.connectBlocker != nil)
+
+let singbox = """
+{"outbounds":[{"type":"shadowsocks","tag":"示例","server":"example.com","server_port":8388},
+{"type":"direct","tag":"direct"}],"route":{"final":"示例"}}
+"""
+let singboxReport = ConfigInspect.inspect(singbox)
+check("inspect singbox", singboxReport.format == .singboxJSON, singboxReport.summary)
+check("inspect singbox节点", singboxReport.proxyCount == 1, singboxReport.summary)
+check("inspect singbox拦截", singboxReport.connectBlocker?.contains("sing-box") == true)
+check("normalize singbox报错", normalize(singbox) == nil)
+
+let clashJSON = "{\"proxies\":[{\"name\":\"示例\",\"type\":\"ss\"}]}"
+let clashJSONReport = ConfigInspect.inspect(clashJSON)
+check("inspect clash-json", clashJSONReport.format == .clashYAML
+      && clashJSONReport.proxyCount == 1, clashJSONReport.summary)
+
+let linkReport = ConfigInspect.inspect(linkList)
+check("inspect 链接列表", linkReport.format == .linkList && linkReport.proxyCount == 2,
+      linkReport.summary)
+check("inspect html", ConfigInspect.inspect(html).format == .html)
+check("inspect base64", ConfigInspect.inspect(folded).format == .base64)
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

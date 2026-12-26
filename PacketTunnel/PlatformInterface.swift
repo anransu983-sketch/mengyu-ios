@@ -18,12 +18,12 @@ final class PlatformInterface: NSObject, ClashPlatformInterfaceProtocol {
 
     func writeLog(_ message: String?) {
         guard let message, !message.isEmpty else { return }
-        SharedState.appendLog("[core] \(message)")
+        TunnelLog.log("[core] \(message)")
     }
 
     func tunFailed(_ reason: String?) {
         let text = reason ?? "unknown"
-        SharedState.appendLog("[tunnel] tunFailed: \(text)")
+        TunnelLog.log("[tunnel] tunFailed: \(text)")
         provider?.cancelTunnelWithError(
             NSError(domain: "MengYu", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "隧道描述符失效：\(text)"]))

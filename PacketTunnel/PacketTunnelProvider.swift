@@ -18,14 +18,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        SharedState.appendLog("[tunnel] startTunnel")
+        // 第一行就记：扩展到底有没有被系统拉起来，看这行在不在回传日志里
+        let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration
+        let configBytes = (providerConfig?["configYAML"] as? String)?.utf8.count ?? -1
+        TunnelLog.log(
+            "[tunnel] startTunnel bundle=\(Bundle.main.bundleIdentifier ?? "?") "
+            + "内核=\(ClashVersion()) providerConfiguration键="
+            + "\(providerConfig?.keys.sorted() ?? []) 配置字节=\(configBytes) "
+            + "AppGroup=\(SharedState.appGroupAvailable)")
         do {
             try startCore()
             SharedState.tunnelRunning = true
             WidgetCenter.shared.reloadAllTimelines()
+            TunnelLog.log("[tunnel] startTunnel 成功，completionHandler(nil)")
             completionHandler(nil)
         } catch {
-            SharedState.appendLog("[tunnel] 启动失败：\(error.localizedDescription)")
+            let nsError = error as NSError
+            TunnelLog.log(
+                "[tunnel] 启动失败 \(nsError.domain) \(nsError.code)："
+                + "\(error.localizedDescription)，completionHandler(error) 回传")
             SharedState.tunnelRunning = false
             completionHandler(error)
         }
@@ -35,7 +47,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        SharedState.appendLog("[tunnel] stopTunnel reason=\(reason.rawValue)")
+        TunnelLog.log("[tunnel] stopTunnel reason=\(reason.rawValue)")
         lock.lock()
         let service = self.service
         let bridge = self.bridge
@@ -44,7 +56,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lock.unlock()
         if let service {
             do { try service.close() } catch {
-                SharedState.appendLog("[tunnel] 内核关闭报错：\(error.localizedDescription)")
+                TunnelLog.log("[tunnel] 内核关闭报错：\(error.localizedDescription)")
             }
         }
         bridge?.stop()
@@ -57,8 +69,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?
     ) {
+        // 主 App 拉状态+日志（不依赖 App Group 的唯一通道）
         let status = service?.status() ?? "stopped"
-        let payload = ["status": status, "coreVersion": ClashVersion()]
+        let payload: [String: String] = [
+            "status": status,
+            "coreVersion": ClashVersion(),
+            "log": TunnelLog.snapshot(),
+        ]
         completionHandler?(try? JSONSerialization.data(withJSONObject: payload))
     }
 
@@ -82,13 +99,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         guard let userYAML,
               !userYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            TunnelLog.log("[tunnel] 无可用配置：providerConfiguration 无全文且 App Group 镜像为空")
             throw tunnelError("没有可用配置，请先在 App 内导入订阅或节点")
         }
         // 工作目录：App Group 优先，没有就用扩展自己的沙盒
         let container = SharedState.containerURL ?? SharedState.sandboxDirectory
-        SharedState.appendLog(
-            "[tunnel] 配置 \(userYAML.utf8.count) 字节，AppGroup=\(SharedState.appGroupAvailable)"
-            + "，回环=\(loopbackEnabled)")
+        let report = ConfigInspect.inspect(userYAML)
+        TunnelLog.log(
+            "[tunnel] 配置 \(userYAML.utf8.count) 字节，\(report.summary)，"
+            + "AppGroup=\(SharedState.appGroupAvailable)，回环=\(loopbackEnabled)，"
+            + "工作目录=\(SharedState.containerURL == nil ? "扩展沙盒" : "AppGroup")")
+        if let blocker = report.connectBlocker {
+            TunnelLog.log("[tunnel] 预检拦截：\(blocker)")
+            throw tunnelError(blocker)
+        }
 
         let working = container.appendingPathComponent("working", isDirectory: true)
         let temp = container.appendingPathComponent("temp", isDirectory: true)
@@ -105,12 +129,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         options.memoryLimit = 40 * 1024 * 1024
         var error: NSError?
         ClashSetup(options, &error)
-        if let error { throw error }
+        if let error {
+            TunnelLog.log("[tunnel] ClashSetup 失败：\(error.localizedDescription)")
+            throw error
+        }
+        TunnelLog.log("[tunnel] ClashSetup 成功，内存上限 40MB")
 
         let platform = PlatformInterface(provider: self)
         guard let service = ClashNewService(platform, &error) else {
+            TunnelLog.log(
+                "[tunnel] ClashNewService 失败：\(error?.localizedDescription ?? "返回 nil")")
             throw error ?? tunnelError("ClashNewService 返回 nil")
         }
+        TunnelLog.log("[tunnel] ClashNewService 成功")
         lock.lock()
         self.platform = platform
         self.service = service
@@ -121,14 +152,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             userYAML: userYAML,
             loopbackEnabled: loopbackEnabled
         )
-        SharedState.appendLog("[tunnel] 内核 \(ClashVersion()) 启动，配置 \(yaml.utf8.count) 字节")
-        try service.start(yaml)
-        SharedState.appendLog("[tunnel] 内核已启动 status=\(service.status())")
+        TunnelLog.log("[tunnel] 内核 \(ClashVersion()) 启动，注入后配置 \(yaml.utf8.count) 字节")
+        do {
+            try service.start(yaml)
+        } catch {
+            let nsError = error as NSError
+            TunnelLog.log(
+                "[tunnel] 内核 start 失败 \(nsError.domain) \(nsError.code)："
+                + "\(error.localizedDescription)")
+            throw error
+        }
+        TunnelLog.log("[tunnel] 内核已启动 status=\(service.status())")
     }
 
     // MARK: - OpenTun：下发网络设置并返回内核侧 fd
 
     func openTun(options: any ClashTunOptionsProtocol) throws -> Int32 {
+        TunnelLog.log("[tunnel] OpenTun 回调到达")
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let mtu = options.getMTU()
         if (1280...9000).contains(Int(mtu)) {
@@ -205,6 +245,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.proxySettings = proxy
         }
 
+        TunnelLog.log(
+            "[tunnel] OpenTun 参数 mtu=\(mtu) dns=\(dnsBox.value.isEmpty ? "无" : "有") "
+            + "v4地址=\(v4Addresses.count) v6地址=\(v6Addresses.count) 回环=\(loopbackEnabled)")
         // OpenTun 在内核线程同步回调，必须阻塞等设置生效
         let semaphore = DispatchSemaphore(value: 0)
         var settingsError: Error?
@@ -213,20 +256,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             semaphore.signal()
         }
         semaphore.wait()
-        if let settingsError { throw settingsError }
+        if let settingsError {
+            let nsError = settingsError as NSError
+            TunnelLog.log(
+                "[tunnel] setTunnelNetworkSettings 失败 \(nsError.domain) "
+                + "\(nsError.code)：\(settingsError.localizedDescription)")
+            throw settingsError
+        }
+        TunnelLog.log("[tunnel] setTunnelNetworkSettings 成功")
 
         let bridge = PacketFlowBridge(
             packetFlow: packetFlow,
-            logLine: { SharedState.appendLog("[bridge] \($0)") }
+            logLine: { TunnelLog.log("[bridge] \($0)") }
         ) { [weak self] error in
-            SharedState.appendLog("[bridge] 故障：\(error.localizedDescription)")
+            TunnelLog.log("[bridge] 故障：\(error.localizedDescription)")
             self?.cancelTunnelWithError(error)
         }
         let fd = try bridge.start()
         lock.lock()
         self.bridge = bridge
         lock.unlock()
-        SharedState.appendLog("[tunnel] OpenTun 完成 fd=\(fd)")
+        TunnelLog.log("[tunnel] OpenTun 完成 fd=\(fd)")
         return fd
     }
 

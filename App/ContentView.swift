@@ -105,7 +105,19 @@ struct ContentView: View {
                 ImportView(store: store)
             }
             .sheet(isPresented: $showingLog) {
-                LogView()
+                LogView(tunnel: tunnel)
+            }
+            .alert("连接不了", isPresented: Binding(
+                get: { tunnel.alertMessage != nil },
+                set: { if !$0 { tunnel.alertMessage = nil } }
+            )) {
+                Button("去重新导入") {
+                    tunnel.alertMessage = nil
+                    showingImport = true
+                }
+                Button("好", role: .cancel) { tunnel.alertMessage = nil }
+            } message: {
+                Text(tunnel.alertMessage ?? "")
             }
             .onAppear { store.refresh() }
             .onOpenURL { url in
@@ -240,6 +252,7 @@ struct ImportView: View {
 }
 
 struct LogView: View {
+    @ObservedObject var tunnel: TunnelManager
     @State private var segment = 0
     @State private var appText = ""
     @State private var tunnelText = ""
@@ -267,6 +280,14 @@ struct LogView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button("刷新") { reload() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("拉隧道日志") {
+                        Task {
+                            await tunnel.fetchExtensionLog(reason: "手动")
+                            reload()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("复制") { UIPasteboard.general.string = currentText }
