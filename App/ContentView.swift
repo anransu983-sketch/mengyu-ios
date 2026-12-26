@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NetworkExtension
 import UniformTypeIdentifiers
 
@@ -36,7 +37,13 @@ struct ContentView: View {
                                     // 无配置不吞点击：弹提示并直达导入页
                                     showingNoConfigAlert = true
                                 } else {
-                                    Task { await tunnel.setEnabled(value) }
+                                    Task {
+                                        await tunnel.setEnabled(
+                                            value,
+                                            configYAML: ConfigStore.currentYAML(),
+                                            configName: store.configName,
+                                            loopback: loopback)
+                                    }
                                 }
                             }
                         ))
@@ -46,7 +53,8 @@ struct ContentView: View {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
                     if let message = store.message {
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                        Text(message).font(.footnote)
+                            .foregroundStyle(store.messageIsError ? .red : .secondary)
                     }
                 }
 
@@ -167,10 +175,25 @@ struct ImportView: View {
                 if let message = store.message {
                     Section {
                         Text(message).font(.footnote)
+                            .foregroundStyle(store.messageIsError ? .red : .primary)
+                        if store.messageIsError, let diagnostic = store.lastDiagnostic {
+                            Button {
+                                UIPasteboard.general.string = diagnostic
+                            } label: {
+                                Label("复制诊断", systemImage: "doc.on.doc")
+                            }
+                            Text("诊断只含错误类型、内容长度与首行类型，不含订阅地址和节点凭据，可放心发给开发者。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
             .navigationTitle("导入配置")
+            .onChange(of: store.importSuccessCount) { _, _ in
+                // 导入成功自动关闭导入页，主页已刷新
+                dismiss()
+            }
             .fileImporter(
                 isPresented: $showingFileImporter,
                 allowedContentTypes: Self.configTypes,

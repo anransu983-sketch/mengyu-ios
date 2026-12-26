@@ -1,52 +1,109 @@
 import Foundation
 
-/// 配置导入：订阅 URL / 粘贴 Clash YAML / 粘贴节点链接，统一落成 App Group 里的 config.yaml。
+/// 配置导入：订阅 URL / 文件 / 粘贴 Clash YAML / 粘贴节点链接。
+///
+/// 0.1.2 起配置主存储在主 App 沙盒，App Group 只作镜像；
+/// 连接时经 providerConfiguration 把全文传给隧道扩展。
+/// App Group 权益缺失不再阻断导入与连接。
 @MainActor
 final class ConfigStore: ObservableObject {
     @Published var configName: String = SharedState.configName
     @Published var hasConfig: Bool = false
     @Published var busy = false
     @Published var message: String?
+    @Published var messageIsError = false
+    /// 导入成功计数：导入页观察它自动关闭并刷新主页。
+    @Published var importSuccessCount = 0
+    /// 最近一次失败的脱敏诊断（复制给开发者排查用，不含订阅地址与节点凭据）。
+    @Published var lastDiagnostic: String?
 
     init() { refresh() }
 
     func refresh() {
         configName = SharedState.configName
-        if let url = SharedState.configFileURL {
-            hasConfig = FileManager.default.fileExists(atPath: url.path)
-        }
+        hasConfig = Self.currentYAML() != nil
     }
+
+    /// 当前配置全文：沙盒优先，App Group 镜像兜底（0.1.1 旧配置在 Group 里）。
+    nonisolated static func currentYAML() -> String? {
+        if let text = try? String(contentsOf: SharedState.sandboxConfigURL, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        if let url = SharedState.configFileURL,
+           let text = try? String(contentsOf: url, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        return nil
+    }
+
+    // MARK: - 订阅 URL
 
     func importSubscription(urlString: String) async {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), url.scheme == "http" || url.scheme == "https" else {
-            message = "订阅地址不是合法的 http(s) URL"
+            fail("订阅地址不是合法的 http(s) URL", source: "订阅URL", content: trimmed)
             return
         }
         busy = true
         defer { busy = false }
         do {
-            var request = URLRequest(url: url)
-            request.setValue("MengYu/0.1.1 (Clash)", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                message = "订阅下载失败：HTTP \(http.statusCode)"
-                return
+            let text = try await Self.downloadSubscription(url)
+            do {
+                try save(normalized: try Self.normalize(text), name: url.host ?? "订阅")
+            } catch let error as ImportError where error.isUnrecognizedContent {
+                // 内容识别不了：多半机场按 UA/flag 返回了别的格式，带 flag=clashmeta 重试一次
+                guard let retryURL = Self.urlAddingClashFlag(url) else { throw error }
+                SharedState.appendLog("[app] 订阅内容未识别，带 flag=clashmeta 重试")
+                let retryText = try await Self.downloadSubscription(retryURL)
+                try save(normalized: try Self.normalize(retryText), name: url.host ?? "订阅")
             }
-            guard let text = String(data: data, encoding: .utf8) else {
-                message = "订阅内容不是 UTF-8 文本"
-                return
-            }
-            let name = url.host ?? "订阅"
-            try save(converted: try Self.normalize(text), name: name)
-            message = "已导入订阅「\(name)」"
         } catch {
-            message = "导入失败：\(error.localizedDescription)"
+            fail(error, source: "订阅URL", content: nil)
         }
     }
 
+    /// 下载订阅原文。UA 用主流 Clash 客户端口径，避免机场返回 HTML 或通用格式。
+    nonisolated static func downloadSubscription(_ url: URL) async throws -> String {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue("clash-verge/v2.0.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let preview = Self.sanitizedPreview(data)
+            throw ImportError.httpStatus(http.statusCode, preview)
+        }
+        guard data.count <= maxFileBytes else { throw ImportError.fileTooLarge(data.count) }
+        guard let text = decodeText(data) else { throw ImportError.unreadableEncoding }
+        return text
+    }
+
+    /// 响应预览脱敏：截 100 字，长串（疑似 token）打码。
+    nonisolated static func sanitizedPreview(_ data: Data) -> String {
+        let raw = String(data: data.prefix(512), encoding: .utf8) ?? ""
+        let oneLine = raw.split(whereSeparator: \.isNewline).joined(separator: " ")
+        let redacted = oneLine.replacingOccurrences(
+            of: "[A-Za-z0-9_\\-]{24,}", with: "***", options: .regularExpression)
+        return String(redacted.prefix(100))
+    }
+
+    nonisolated static func urlAddingClashFlag(_ url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var items = components.queryItems ?? []
+        if items.contains(where: { $0.name == "flag" }) { return nil }
+        items.append(URLQueryItem(name: "flag", value: "clashmeta"))
+        components.queryItems = items
+        return components.url
+    }
+
+    // MARK: - 粘贴 / 文件
+
     func importPasted(_ text: String) {
-        importText(text, name: "粘贴导入")
+        importText(text, name: "粘贴导入", source: "粘贴")
     }
 
     /// 文件导入（fileImporter / 其他 App 分享打开）：与粘贴走同一条解析链，
@@ -67,27 +124,103 @@ final class ConfigStore: ObservableObject {
                 throw ImportError.unreadableEncoding
             }
             let name = url.deletingPathExtension().lastPathComponent
-            importText(text, name: name.isEmpty ? "文件导入" : name)
-        } catch let error as ImportError {
-            message = "导入失败：\(error.localizedDescription)"
+            importText(text, name: name.isEmpty ? "文件导入" : name, source: "文件")
         } catch {
-            message = "导入失败：读不到文件（\(error.localizedDescription)）"
+            fail(error, source: "文件", content: nil)
         }
     }
 
-    private func importText(_ text: String, name: String) {
+    private func importText(_ text: String, name: String, source: String) {
         do {
-            try save(converted: try Self.normalize(text), name: name)
-            message = "已导入配置「\(name)」"
+            try save(normalized: try Self.normalize(text), name: name)
         } catch {
-            message = "导入失败：\(error.localizedDescription)"
+            fail(error, source: source, content: text)
         }
+    }
+
+    // MARK: - 落盘
+
+    private func save(normalized: Normalized, name: String) throws {
+        // 沙盒主存：永远可写，写失败才是真失败
+        try normalized.yaml.write(
+            to: SharedState.sandboxConfigURL, atomically: true, encoding: .utf8)
+        // App Group 镜像：最佳努力，失败不阻断
+        if let mirror = SharedState.configFileURL {
+            try? normalized.yaml.write(to: mirror, atomically: true, encoding: .utf8)
+        }
+        SharedState.configName = name
+        SharedState.appendLog(
+            "[app] 已导入配置「\(name)」，\(normalized.yaml.utf8.count) 字节"
+            + "，节点 \(normalized.nodeCount)，跳过 \(normalized.skipped.count)"
+            + "，AppGroup=\(SharedState.appGroupAvailable)")
+        refresh()
+        var text = "已导入配置「\(name)」"
+        if normalized.nodeCount > 0 { text += "，\(normalized.nodeCount) 个节点" }
+        if !normalized.skipped.isEmpty {
+            let schemes = Array(Set(normalized.skipped)).sorted().joined(separator: "/")
+            text += "，跳过 \(normalized.skipped.count) 条不支持（\(schemes)）"
+        }
+        if !SharedState.appGroupAvailable {
+            text += "。注意：App Group 不可用，小组件状态可能不更新，连接不受影响"
+        }
+        message = text
+        messageIsError = false
+        lastDiagnostic = nil
+        importSuccessCount += 1
+    }
+
+    private func fail(_ error: Error, source: String, content: String?) {
+        let text = (error as? ImportError)?.localizedDescription ?? error.localizedDescription
+        fail(text, source: source, content: content, errorType: String(describing: type(of: error)))
+    }
+
+    private func fail(_ text: String, source: String, content: String?, errorType: String = "校验") {
+        message = "导入失败：\(text)"
+        messageIsError = true
+        lastDiagnostic = Self.diagnostic(
+            source: source, errorType: errorType, errorText: text, content: content)
+        SharedState.appendLog("[app] 导入失败（\(source)）：\(text)")
+    }
+
+    /// 脱敏诊断：只含来源、错误、内容长度、首行类型判定、App Group 状态。
+    /// 不含订阅地址、节点链接与任何凭据。
+    nonisolated static func diagnostic(
+        source: String, errorType: String, errorText: String, content: String?
+    ) -> String {
+        var lines = [
+            "梦屿导入诊断",
+            "来源: \(source)",
+            "错误类型: \(errorType)",
+            "错误: \(errorText)",
+            "AppGroup可用: \(SharedState.appGroupAvailable)",
+        ]
+        if let content {
+            lines.append("内容长度: \(content.utf8.count) 字节")
+            lines.append("首行类型: \(classifyFirstLine(content))")
+            lines.append("行数: \(content.split(whereSeparator: \\.isNewline).count)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    nonisolated static func classifyFirstLine(_ content: String) -> String {
+        let first = content.split(whereSeparator: \.isNewline).first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        if first.isEmpty { return "空" }
+        let lower = first.lowercased()
+        if lower.hasPrefix("<!doctype") || lower.hasPrefix("<html") { return "HTML页面" }
+        if lower.hasPrefix("{") || lower.hasPrefix("[") { return "JSON" }
+        if let schemeEnd = first.range(of: "://") {
+            return "节点链接(\(first[..<schemeEnd.lowerBound].lowercased()))"
+        }
+        if first.contains(":") && !first.contains(" ") { return "YAML或键值行" }
+        if first.count > 40, decodeBase64(first) != nil { return "base64文本" }
+        return "纯文本"
     }
 
     static let maxFileBytes = 10 * 1024 * 1024
 
     /// UTF-8 优先，失败依次试 UTF-16、GB18030（国内机场导出常见）。
-    static func decodeText(_ data: Data) -> String? {
+    nonisolated static func decodeText(_ data: Data) -> String? {
         if let text = String(data: data, encoding: .utf8) { return text }
         if let text = String(data: data, encoding: .utf16) { return text }
         let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
@@ -95,61 +228,136 @@ final class ConfigStore: ObservableObject {
         return String(data: data, encoding: gb18030)
     }
 
-    private func save(converted yaml: String, name: String) throws {
-        guard let url = SharedState.configFileURL else {
-            throw ImportError.appGroupUnavailable
-        }
-        try yaml.write(to: url, atomically: true, encoding: .utf8)
-        SharedState.configName = name
-        SharedState.appendLog("[app] 已导入配置「\(name)」，\(yaml.utf8.count) 字节")
-        refresh()
+    /// 容错 base64：去空白、URL-safe 转标准、补 padding。
+    nonisolated static func decodeBase64(_ raw: String) -> Data? {
+        var cleaned = raw.filter { !$0.isWhitespace }
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = cleaned.count % 4
+        if remainder == 1 { return nil }
+        if remainder > 0 { cleaned += String(repeating: "=", count: 4 - remainder) }
+        return Data(base64Encoded: cleaned)
     }
 
     enum ImportError: LocalizedError {
-        case appGroupUnavailable
         case unrecognized
+        case noUsableLinks(skipped: [String])
         case unsupportedLink(String)
+        case httpStatus(Int, String)
         case fileTooLarge(Int)
         case unreadableEncoding
 
+        var isUnrecognizedContent: Bool {
+            switch self {
+            case .unrecognized, .noUsableLinks: return true
+            default: return false
+            }
+        }
+
         var errorDescription: String? {
             switch self {
-            case .appGroupUnavailable: return "App Group 容器不可用（签名权益可能缺失）"
-            case .unrecognized: return "内容既不是 Clash YAML 也不是可识别的节点链接"
-            case .unsupportedLink(let scheme): return "暂不支持 \(scheme):// 链接，请改用 Clash YAML 导入"
+            case .unrecognized:
+                return "内容既不是 Clash YAML 也不是可识别的节点链接（Surge/Loon 配置请先转 Clash YAML）"
+            case .noUsableLinks(let skipped):
+                let schemes = Array(Set(skipped)).sorted().joined(separator: "/")
+                return "没有可用的节点链接，\(skipped.count) 条都不支持（\(schemes)）"
+            case .unsupportedLink(let scheme):
+                return "暂不支持 \(scheme):// 链接"
+            case .httpStatus(let code, let preview):
+                return preview.isEmpty
+                    ? "订阅下载失败：HTTP \(code)"
+                    : "订阅下载失败：HTTP \(code)，响应：\(preview)"
             case .fileTooLarge(let size):
-                return "文件太大（\(size / 1024 / 1024)MB），上限 10MB，确认选的是配置文件"
-            case .unreadableEncoding: return "文件编码读不了，请转成 UTF-8 文本再导入"
+                return "内容太大（\(size / 1024 / 1024)MB），上限 10MB，确认选的是配置文件"
+            case .unreadableEncoding:
+                return "内容编码读不了，请转成 UTF-8 文本再导入"
             }
         }
     }
 
+    struct Normalized {
+        var yaml: String
+        var nodeCount: Int
+        var skipped: [String]
+    }
+
     /// 把订阅原文规范化为 Clash YAML：
-    /// - 含 proxies: 的 YAML 原样保留
-    /// - base64 编码的节点链接列表先解码
-    /// - 单条/多条节点链接转换成最小 YAML（ss / trojan / vless / vmess）
-    static func normalize(_ raw: String) throws -> String {
+    /// - 含 proxies / proxy-groups / proxy-providers 顶层键的 YAML 原样保留
+    /// - base64（多行/URL-safe/带空白）节点列表先解码
+    /// - 节点链接逐条转换，不支持的跳过计数，不整单失败
+    nonisolated static func normalize(_ raw: String) throws -> Normalized {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.contains("proxies:") || text.contains("proxy-providers:") {
-            return text
+        guard !text.isEmpty else { throw ImportError.unrecognized }
+        if isClashYAML(text) {
+            return Normalized(yaml: text, nodeCount: 0, skipped: [])
         }
-        var lines = text.split(whereSeparator: \.isNewline).map(String.init)
-        if lines.count == 1, !lines[0].contains("://"),
-           let decoded = Data(base64Encoded: lines[0]),
-           let decodedText = String(data: decoded, encoding: .utf8) {
-            lines = decodedText.split(whereSeparator: \.isNewline).map(String.init)
+
+        var lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        // 整段 base64（单行或多行折行）：没有链接痕迹时尝试解码
+        if !lines.contains(where: { $0.contains("://") }),
+           let decoded = decodeBase64(text),
+           let decodedText = String(data: decoded, encoding: .utf8),
+           decodedText.contains("://") || isClashYAML(decodedText) {
+            if isClashYAML(decodedText) {
+                return Normalized(yaml: decodedText, nodeCount: 0, skipped: [])
+            }
+            lines = decodedText.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
         }
-        let links = lines.filter { $0.contains("://") }
+
+        // 逐行收集链接；单行 base64 包裹的链接也解开
+        var links: [String] = []
+        for line in lines {
+            if line.contains("://") {
+                links.append(line)
+            } else if let decoded = decodeBase64(line),
+                      let decodedText = String(data: decoded, encoding: .utf8),
+                      decodedText.contains("://") {
+                links.append(contentsOf: decodedText.split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { $0.contains("://") })
+            }
+        }
         guard !links.isEmpty else { throw ImportError.unrecognized }
+
         var proxies: [String] = []
         var names: [String] = []
+        var usedNames: Set<String> = []
+        var skipped: [String] = []
         for (index, link) in links.enumerated() {
-            let (name, yaml) = try NodeLinkConverter.convert(link, fallbackName: "节点\(index + 1)")
-            names.append(name)
-            proxies.append(yaml)
+            do {
+                let (rawName, yaml) = try NodeLinkConverter.convert(
+                    link, fallbackName: "节点\(index + 1)")
+                // 重名节点 mihomo 会拒，自动加后缀
+                var name = rawName
+                var suffix = 2
+                while usedNames.contains(name) {
+                    name = "\(rawName) \(suffix)"
+                    suffix += 1
+                }
+                usedNames.insert(name)
+                names.append(name)
+                proxies.append(yaml.replacingOccurrences(
+                    of: "  - name: \(yamlQuote(rawName))",
+                    with: "  - name: \(yamlQuote(name))", options: [], range: yaml.startIndex..<yaml.endIndex))
+            } catch let error as ImportError {
+                if case .unsupportedLink(let scheme) = error {
+                    skipped.append(scheme)
+                } else {
+                    skipped.append(linkScheme(link))
+                }
+            } catch {
+                skipped.append(linkScheme(link))
+            }
         }
+        guard !proxies.isEmpty else { throw ImportError.noUsableLinks(skipped: skipped) }
+
         let nameList = names.map { "      - \(yamlQuote($0))" }.joined(separator: "\n")
-        return """
+        let yaml = """
         proxies:
         \(proxies.joined(separator: "\n"))
         proxy-groups:
@@ -161,6 +369,18 @@ final class ConfigStore: ObservableObject {
         rules:
           - MATCH,代理
         """
+        return Normalized(yaml: yaml, nodeCount: proxies.count, skipped: skipped)
+    }
+
+    nonisolated static func isClashYAML(_ text: String) -> Bool {
+        // 顶层键判定：容忍缩进、引号与冒号前空格
+        let pattern = #"(?m)^[ \t]*["']?(proxies|proxy-groups|proxy-providers)["']?[ \t]*:"#
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    nonisolated static func linkScheme(_ link: String) -> String {
+        guard let end = link.range(of: "://") else { return "unknown" }
+        return String(link[..<end.lowerBound]).lowercased()
     }
 
     nonisolated static func yamlQuote(_ value: String) -> String {
@@ -168,18 +388,22 @@ final class ConfigStore: ObservableObject {
     }
 }
 
-/// 节点链接 → mihomo proxies 条目。只覆盖常见字段，复杂传输参数请用 Clash YAML 导入。
+/// 节点链接 → mihomo proxies 条目。字段按 mihomo 文档口径，拿不准的宁缺勿错；
+/// 复杂传输参数请用 Clash YAML 导入。
 enum NodeLinkConverter {
     static func convert(_ link: String, fallbackName: String) throws -> (String, String) {
-        guard let schemeEnd = link.range(of: "://") else {
-            throw ConfigStore.ImportError.unrecognized
-        }
-        let scheme = String(link[..<schemeEnd.lowerBound]).lowercased()
+        let scheme = ConfigStore.linkScheme(link)
         switch scheme {
         case "ss": return try convertShadowsocks(link, fallbackName: fallbackName)
         case "trojan": return try convertTrojan(link, fallbackName: fallbackName)
         case "vless": return try convertVLESS(link, fallbackName: fallbackName)
         case "vmess": return try convertVMess(link, fallbackName: fallbackName)
+        case "hysteria2", "hy2": return try convertHysteria2(link, fallbackName: fallbackName)
+        case "hysteria", "hy": return try convertHysteria(link, fallbackName: fallbackName)
+        case "tuic": return try convertTUIC(link, fallbackName: fallbackName)
+        case "anytls": return try convertAnyTLS(link, fallbackName: fallbackName)
+        case "socks5", "socks": return try convertSocks(link, fallbackName: fallbackName)
+        case "http", "https": return try convertHTTPProxy(link, fallbackName: fallbackName)
         default: throw ConfigStore.ImportError.unsupportedLink(scheme)
         }
     }
@@ -193,28 +417,83 @@ enum NodeLinkConverter {
         fields.map { "    \($0.0): \($0.1)" }.joined(separator: "\n")
     }
 
+    private static func proxyYAML(name: String, fields: [(String, String)]) -> String {
+        "  - name: \(ConfigStore.yamlQuote(name))\n" + entry(fields)
+    }
+
+    private static func queryItems(_ url: URL) -> [String: String] {
+        var result: [String: String] = [:]
+        for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+            result[item.name] = item.value ?? ""
+        }
+        return result
+    }
+
+    private static func truthy(_ value: String?) -> Bool {
+        ["1", "true", "yes"].contains((value ?? "").lowercased())
+    }
+
+    /// alpn 查询参数（逗号分隔）→ YAML 列表片段
+    private static func alpnField(_ raw: String?) -> (String, String)? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let items = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !items.isEmpty else { return nil }
+        return ("alpn", "\n" + items.map { "      - \($0)" }.joined(separator: "\n"))
+    }
+
+    /// ws / grpc 传输参数（vless / trojan / vmess 共用）
+    private static func transportFields(
+        network: String?, query: [String: String]
+    ) -> [(String, String)] {
+        guard let network, network != "tcp", !network.isEmpty else { return [] }
+        var fields: [(String, String)] = [("network", network)]
+        if network == "ws" {
+            var opts = "      path: \(ConfigStore.yamlQuote(query["path"] ?? "/"))"
+            if let host = query["host"], !host.isEmpty {
+                opts += "\n      headers:\n        Host: \(ConfigStore.yamlQuote(host))"
+            }
+            fields.append(("ws-opts", "\n" + opts))
+        } else if network == "grpc" {
+            let service = query["serviceName"] ?? query["service-name"] ?? ""
+            if !service.isEmpty {
+                fields.append(("grpc-opts", "\n      grpc-service-name: \(ConfigStore.yamlQuote(service))"))
+            }
+        }
+        return fields
+    }
+
     private static func convertShadowsocks(_ link: String, fallbackName: String) throws -> (String, String) {
         // ss://base64(method:password)@host:port#name 或 ss://method:password@host:port#name
-        guard let url = URL(string: link), let host = url.host, let port = url.port else {
+        // 也兼容 ss://base64(method:password@host:port)#name（旧式整段编码）
+        var effective = link
+        if URL(string: link)?.host == nil {
+            let body = String(link.dropFirst("ss://".count))
+                .split(separator: "#", maxSplits: 1).map(String.init)
+            if let decoded = ConfigStore.decodeBase64(body[0]),
+               let text = String(data: decoded, encoding: .utf8), text.contains("@") {
+                effective = "ss://" + text + (body.count > 1 ? "#" + body[1] : "")
+            }
+        }
+        guard let url = URL(string: effective), let host = url.host, let port = url.port else {
             throw ConfigStore.ImportError.unrecognized
         }
         var userinfo = url.user ?? ""
         if let password = url.password { userinfo += ":" + password }
         userinfo = userinfo.removingPercentEncoding ?? userinfo
         if !userinfo.contains(":"),
-           let decoded = Data(base64Encoded: userinfo),
+           let decoded = ConfigStore.decodeBase64(userinfo),
            let text = String(data: decoded, encoding: .utf8) {
             userinfo = text
         }
         let parts = userinfo.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { throw ConfigStore.ImportError.unrecognized }
         let name = fragmentName(url, fallback: fallbackName)
-        let yaml = "  - name: \(ConfigStore.yamlQuote(name))\n" + entry([
+        return (name, proxyYAML(name: name, fields: [
             ("type", "ss"), ("server", host), ("port", "\(port)"),
             ("cipher", parts[0]), ("password", ConfigStore.yamlQuote(parts[1])),
             ("udp", "true"),
-        ])
-        return (name, yaml)
+        ]))
     }
 
     private static func convertTrojan(_ link: String, fallbackName: String) throws -> (String, String) {
@@ -228,9 +507,14 @@ enum NodeLinkConverter {
             ("type", "trojan"), ("server", host), ("port", "\(port)"),
             ("password", ConfigStore.yamlQuote(password)), ("udp", "true"),
         ]
-        if let sni = query["sni"] ?? query["peer"] { fields.append(("sni", sni)) }
-        if query["allowInsecure"] == "1" { fields.append(("skip-cert-verify", "true")) }
-        return (name, "  - name: \(ConfigStore.yamlQuote(name))\n" + entry(fields))
+        if let sni = query["sni"] ?? query["peer"], !sni.isEmpty { fields.append(("sni", sni)) }
+        if truthy(query["allowInsecure"]) || truthy(query["insecure"]) {
+            fields.append(("skip-cert-verify", "true"))
+        }
+        if let fp = query["fp"], !fp.isEmpty { fields.append(("client-fingerprint", fp)) }
+        if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
+        fields += transportFields(network: query["type"], query: query)
+        return (name, proxyYAML(name: name, fields: fields))
     }
 
     private static func convertVLESS(_ link: String, fallbackName: String) throws -> (String, String) {
@@ -248,26 +532,29 @@ enum NodeLinkConverter {
         let security = query["security"] ?? ""
         if security == "tls" || security == "reality" {
             fields.append(("tls", "true"))
-            if let sni = query["sni"] { fields.append(("servername", sni)) }
-            if let fp = query["fp"] { fields.append(("client-fingerprint", fp)) }
-            if security == "reality", let pbk = query["pbk"] {
+            if let sni = query["sni"], !sni.isEmpty { fields.append(("servername", sni)) }
+            if let fp = query["fp"], !fp.isEmpty { fields.append(("client-fingerprint", fp)) }
+            if truthy(query["allowInsecure"]) || truthy(query["insecure"]) {
+                fields.append(("skip-cert-verify", "true"))
+            }
+            if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
+            if security == "reality", let pbk = query["pbk"], !pbk.isEmpty {
                 var reality = "      public-key: \(pbk)"
-                if let sid = query["sid"] { reality += "\n      short-id: \(sid)" }
+                if let sid = query["sid"], !sid.isEmpty { reality += "\n      short-id: \(sid)" }
                 fields.append(("reality-opts", "\n" + reality))
             }
         }
-        if let network = query["type"], network != "tcp" {
-            fields.append(("network", network))
-        }
-        return (name, "  - name: \(ConfigStore.yamlQuote(name))\n" + entry(fields))
+        fields += transportFields(network: query["type"], query: query)
+        return (name, proxyYAML(name: name, fields: fields))
     }
 
     private static func convertVMess(_ link: String, fallbackName: String) throws -> (String, String) {
         let payload = String(link.dropFirst("vmess://".count))
-        guard let data = Data(base64Encoded: payload),
+            .split(separator: "#", maxSplits: 1).map(String.init)[0]
+        guard let data = ConfigStore.decodeBase64(payload),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let host = json["add"] as? String,
-              let uuid = json["id"] as? String else {
+              let host = json["add"] as? String, !host.isEmpty,
+              let uuid = json["id"] as? String, !uuid.isEmpty else {
             throw ConfigStore.ImportError.unrecognized
         }
         let port = (json["port"] as? NSNumber)?.intValue ?? Int(json["port"] as? String ?? "") ?? 443
@@ -275,7 +562,7 @@ enum NodeLinkConverter {
         var fields: [(String, String)] = [
             ("type", "vmess"), ("server", host), ("port", "\(port)"),
             ("uuid", uuid),
-            ("alterId", "\((json["aid"] as? NSNumber)?.intValue ?? 0)"),
+            ("alterId", "\((json["aid"] as? NSNumber)?.intValue ?? Int(json["aid"] as? String ?? "") ?? 0)"),
             ("cipher", (json["scy"] as? String) ?? "auto"),
             ("udp", "true"),
         ]
@@ -285,17 +572,163 @@ enum NodeLinkConverter {
                 fields.append(("servername", sni))
             }
         }
-        if let network = json["net"] as? String, network != "tcp" {
-            fields.append(("network", network))
-        }
-        return (name, "  - name: \(ConfigStore.yamlQuote(name))\n" + entry(fields))
+        var query: [String: String] = [:]
+        if let path = json["path"] as? String { query["path"] = path }
+        if let hostHeader = json["host"] as? String { query["host"] = hostHeader }
+        fields += transportFields(network: json["net"] as? String, query: query)
+        return (name, proxyYAML(name: name, fields: fields))
     }
 
-    private static func queryItems(_ url: URL) -> [String: String] {
-        var result: [String: String] = [:]
-        for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
-            result[item.name] = item.value ?? ""
+    private static func convertHysteria2(_ link: String, fallbackName: String) throws -> (String, String) {
+        // hysteria2://password@host:port?sni=&insecure=1&obfs=salamander&obfs-password=#name
+        guard let url = URL(string: link), let host = url.host, let port = url.port else {
+            throw ConfigStore.ImportError.unrecognized
         }
-        return result
+        var password = url.user?.removingPercentEncoding ?? ""
+        if let pass = url.password?.removingPercentEncoding, !pass.isEmpty {
+            password = password.isEmpty ? pass : password + ":" + pass
+        }
+        guard !password.isEmpty else { throw ConfigStore.ImportError.unrecognized }
+        let query = queryItems(url)
+        let name = fragmentName(url, fallback: fallbackName)
+        var fields: [(String, String)] = [
+            ("type", "hysteria2"), ("server", host), ("port", "\(port)"),
+            ("password", ConfigStore.yamlQuote(password)),
+        ]
+        if let sni = query["sni"], !sni.isEmpty { fields.append(("sni", sni)) }
+        if truthy(query["insecure"]) || truthy(query["allowInsecure"]) {
+            fields.append(("skip-cert-verify", "true"))
+        }
+        if let obfs = query["obfs"], !obfs.isEmpty {
+            fields.append(("obfs", obfs))
+            if let obfsPassword = query["obfs-password"], !obfsPassword.isEmpty {
+                fields.append(("obfs-password", ConfigStore.yamlQuote(obfsPassword)))
+            }
+        }
+        if let up = query["upmbps"] ?? query["up"], Int(up) != nil { fields.append(("up", up)) }
+        if let down = query["downmbps"] ?? query["down"], Int(down) != nil {
+            fields.append(("down", down))
+        }
+        if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
+        return (name, proxyYAML(name: name, fields: fields))
+    }
+
+    private static func convertHysteria(_ link: String, fallbackName: String) throws -> (String, String) {
+        // hysteria://host:port?auth=&peer=&insecure=1&upmbps=&downmbps=&alpn=#name
+        guard let url = URL(string: link), let host = url.host, let port = url.port else {
+            throw ConfigStore.ImportError.unrecognized
+        }
+        let query = queryItems(url)
+        let name = fragmentName(url, fallback: fallbackName)
+        var fields: [(String, String)] = [
+            ("type", "hysteria"), ("server", host), ("port", "\(port)"),
+        ]
+        if let auth = query["auth"] ?? query["auth_str"], !auth.isEmpty {
+            fields.append(("auth-str", ConfigStore.yamlQuote(auth)))
+        }
+        if let sni = query["peer"] ?? query["sni"], !sni.isEmpty { fields.append(("sni", sni)) }
+        if truthy(query["insecure"]) { fields.append(("skip-cert-verify", "true")) }
+        if let up = query["upmbps"], Int(up) != nil { fields.append(("up", up)) }
+        if let down = query["downmbps"], Int(down) != nil { fields.append(("down", down)) }
+        if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
+        return (name, proxyYAML(name: name, fields: fields))
+    }
+
+    private static func convertTUIC(_ link: String, fallbackName: String) throws -> (String, String) {
+        // tuic://uuid:password@host:port?sni=&alpn=h3&congestion_control=bbr&allow_insecure=1#name
+        guard let url = URL(string: link), let host = url.host, let port = url.port,
+              let uuid = url.user, !uuid.isEmpty else {
+            throw ConfigStore.ImportError.unrecognized
+        }
+        let password = url.password?.removingPercentEncoding ?? ""
+        let query = queryItems(url)
+        let name = fragmentName(url, fallback: fallbackName)
+        var fields: [(String, String)] = [
+            ("type", "tuic"), ("server", host), ("port", "\(port)"),
+            ("uuid", uuid), ("password", ConfigStore.yamlQuote(password)),
+        ]
+        if let sni = query["sni"], !sni.isEmpty { fields.append(("sni", sni)) }
+        if truthy(query["allow_insecure"]) || truthy(query["insecure"]) {
+            fields.append(("skip-cert-verify", "true"))
+        }
+        if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
+        if let cc = query["congestion_control"] ?? query["congestion-controller"], !cc.isEmpty {
+            fields.append(("congestion-controller", cc))
+        }
+        if let mode = query["udp_relay_mode"] ?? query["udp-relay-mode"], !mode.isEmpty {
+            fields.append(("udp-relay-mode", mode))
+        }
+        return (name, proxyYAML(name: name, fields: fields))
+    }
+
+    private static func convertAnyTLS(_ link: String, fallbackName: String) throws -> (String, String) {
+        // anytls://password@host:port?sni=&insecure=1&fp=chrome#name
+        guard let url = URL(string: link), let host = url.host, let port = url.port,
+              let password = url.user?.removingPercentEncoding, !password.isEmpty else {
+            throw ConfigStore.ImportError.unrecognized
+        }
+        let query = queryItems(url)
+        let name = fragmentName(url, fallback: fallbackName)
+        var fields: [(String, String)] = [
+            ("type", "anytls"), ("server", host), ("port", "\(port)"),
+            ("password", ConfigStore.yamlQuote(password)), ("udp", "true"),
+        ]
+        if let sni = query["sni"], !sni.isEmpty { fields.append(("sni", sni)) }
+        if truthy(query["insecure"]) || truthy(query["allowInsecure"]) {
+            fields.append(("skip-cert-verify", "true"))
+        }
+        if let fp = query["fp"], !fp.isEmpty { fields.append(("client-fingerprint", fp)) }
+        if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
+        return (name, proxyYAML(name: name, fields: fields))
+    }
+
+    private static func convertSocks(_ link: String, fallbackName: String) throws -> (String, String) {
+        // socks5://[user:pass@]host:port#name，userinfo 也可能是 base64(user:pass)
+        guard let url = URL(string: link), let host = url.host, let port = url.port else {
+            throw ConfigStore.ImportError.unrecognized
+        }
+        let name = fragmentName(url, fallback: fallbackName)
+        var fields: [(String, String)] = [
+            ("type", "socks5"), ("server", host), ("port", "\(port)"), ("udp", "true"),
+        ]
+        var username = url.user?.removingPercentEncoding ?? ""
+        var password = url.password?.removingPercentEncoding ?? ""
+        if password.isEmpty, !username.isEmpty,
+           let decoded = ConfigStore.decodeBase64(username),
+           let text = String(data: decoded, encoding: .utf8), text.contains(":") {
+            let parts = text.split(separator: ":", maxSplits: 1).map(String.init)
+            username = parts[0]
+            password = parts[1]
+        }
+        if !username.isEmpty { fields.append(("username", ConfigStore.yamlQuote(username))) }
+        if !password.isEmpty { fields.append(("password", ConfigStore.yamlQuote(password))) }
+        return (name, proxyYAML(name: name, fields: fields))
+    }
+
+    private static func convertHTTPProxy(_ link: String, fallbackName: String) throws -> (String, String) {
+        // http(s)://[user:pass@]host:port#name —— 注意订阅 URL 不会走到这里，
+        // 只有粘贴/文件里的多行链接列表才逐条转换。
+        guard let url = URL(string: link), let host = url.host, let port = url.port else {
+            throw ConfigStore.ImportError.unrecognized
+        }
+        let query = queryItems(url)
+        let name = fragmentName(url, fallback: fallbackName)
+        var fields: [(String, String)] = [
+            ("type", "http"), ("server", host), ("port", "\(port)"),
+        ]
+        if let username = url.user?.removingPercentEncoding, !username.isEmpty {
+            fields.append(("username", ConfigStore.yamlQuote(username)))
+        }
+        if let password = url.password?.removingPercentEncoding, !password.isEmpty {
+            fields.append(("password", ConfigStore.yamlQuote(password)))
+        }
+        if ConfigStore.linkScheme(link) == "https" {
+            fields.append(("tls", "true"))
+            if let sni = query["sni"], !sni.isEmpty { fields.append(("sni", sni)) }
+            if truthy(query["insecure"]) || truthy(query["allowInsecure"]) {
+                fields.append(("skip-cert-verify", "true"))
+            }
+        }
+        return (name, proxyYAML(name: name, fields: fields))
     }
 }

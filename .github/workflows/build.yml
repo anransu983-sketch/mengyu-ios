@@ -10,6 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 解析自测（占位数据）
+        run: |
+          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift Shared/SharedState.swift scripts/selftest/main.swift
+          /tmp/mengyu-selftest
+
       - name: 下载并校验 mihomo 内核 SDK
         run: sh scripts/fetch-core.sh
 
@@ -43,11 +48,11 @@ jobs:
           test -n "$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
-          zip -qry MengYu-0.1.1-unsigned.ipa Payload
-          ls -lh MengYu-0.1.1-unsigned.ipa
-          unzip -l MengYu-0.1.1-unsigned.ipa | head -30
+          zip -qry MengYu-0.1.2-unsigned.ipa Payload
+          ls -lh MengYu-0.1.2-unsigned.ipa
+          unzip -l MengYu-0.1.2-unsigned.ipa | head -30
 
       - uses: actions/upload-artifact@v4
         with:
           name: MengYu-unsigned-ipa
-          path: MengYu-0.1.1-unsigned.ipa
+          path: MengYu-0.1.2-unsigned.ipa

@@ -1,6 +1,12 @@
 import Foundation
 
-/// App / 隧道扩展 / 小组件三方共享状态，走 App Group。
+/// App / 隧道扩展 / 小组件三方共享状态。
+///
+/// App Group 是首选通道，但签名工具/描述文件可能没给 application-groups 权益，
+/// 容器会直接不可用。0.1.2 起 App Group 缺失不能阻断导入和连接：
+/// - 配置主存储在主 App 沙盒（Documents/MengYu），App Group 只作最佳努力镜像；
+/// - 连接时配置全文经 NETunnelProviderProtocol.providerConfiguration 传给扩展；
+/// - 日志写 App Group，写不了就写各自沙盒（此时隧道日志主 App 看不到，属降级）。
 enum SharedState {
     static let appGroupID = "group.com.suanran.mengyu"
     static let tunnelBundleID = "com.suanran.mengyu.tunnel"
@@ -11,19 +17,57 @@ enum SharedState {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
     }
 
+    /// App Group 容器是否真的可用（签名权益缺失时为 false）。
+    static var appGroupAvailable: Bool { containerURL != nil }
+
+    /// App Group 里的配置镜像（扩展兜底读取用，可能为 nil）。
     static var configFileURL: URL? { containerURL?.appendingPathComponent("config.yaml") }
     static var logFileURL: URL? { containerURL?.appendingPathComponent("tunnel.log") }
+
+    // MARK: - 沙盒兜底（每个进程自己的容器，永远可写）
+
+    static var sandboxDirectory: URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = documents.appendingPathComponent("MengYu", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static var sandboxConfigURL: URL { sandboxDirectory.appendingPathComponent("config.yaml") }
+    static var sandboxConfigNameURL: URL { sandboxDirectory.appendingPathComponent("config-name.txt") }
+    static var sandboxLogURL: URL { sandboxDirectory.appendingPathComponent("tunnel.log") }
 
     // MARK: - 配置与开关（主 App 写，扩展读）
 
     static var configName: String {
-        get { defaults?.string(forKey: "configName") ?? "" }
-        set { defaults?.set(newValue, forKey: "configName") }
+        get {
+            if let name = defaults?.string(forKey: "configName"), !name.isEmpty { return name }
+            if let name = UserDefaults.standard.string(forKey: "configName"), !name.isEmpty {
+                return name
+            }
+            return (try? String(contentsOf: sandboxConfigNameURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        set {
+            defaults?.set(newValue, forKey: "configName")
+            UserDefaults.standard.set(newValue, forKey: "configName")
+            try? newValue.write(to: sandboxConfigNameURL, atomically: true, encoding: .utf8)
+        }
     }
 
     static var loopbackEnabled: Bool {
-        get { defaults?.object(forKey: "loopbackEnabled") as? Bool ?? true }
-        set { defaults?.set(newValue, forKey: "loopbackEnabled") }
+        get {
+            if let value = defaults?.object(forKey: "loopbackEnabled") as? Bool { return value }
+            if let value = UserDefaults.standard.object(forKey: "loopbackEnabled") as? Bool {
+                return value
+            }
+            return true
+        }
+        set {
+            defaults?.set(newValue, forKey: "loopbackEnabled")
+            UserDefaults.standard.set(newValue, forKey: "loopbackEnabled")
+        }
     }
 
     static let httpPort = 3080
@@ -42,13 +86,15 @@ enum SharedState {
         set { defaults?.set(newValue, forKey: "coreVersion") }
     }
 
-    // MARK: - 共享日志
+    // MARK: - 日志（App Group 优先，沙盒兜底）
 
     private static let logLock = NSLock()
     private static let maxLogBytes = 512 * 1024
 
+    private static var writableLogURL: URL { logFileURL ?? sandboxLogURL }
+
     static func appendLog(_ line: String) {
-        guard let url = logFileURL else { return }
+        let url = writableLogURL
         let stamp = ISO8601DateFormatter().string(from: Date())
         let entry = "[\(stamp)] \(line)\n"
         logLock.lock()
@@ -67,12 +113,21 @@ enum SharedState {
     }
 
     static func readLog() -> String {
-        guard let url = logFileURL,
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-        return text
+        // App Group 日志与本进程沙盒日志都读，合并展示（沙盒那份可能是降级期写的）
+        var parts: [String] = []
+        if let url = logFileURL,
+           let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+            parts.append(text)
+        }
+        if logFileURL == nil,
+           let text = try? String(contentsOf: sandboxLogURL, encoding: .utf8), !text.isEmpty {
+            parts.append("[日志降级] App Group 不可用，以下为主 App 沙盒日志，隧道日志不在内\n" + text)
+        }
+        return parts.joined(separator: "\n")
     }
 
     static func clearLog() {
         if let url = logFileURL { try? FileManager.default.removeItem(at: url) }
+        try? FileManager.default.removeItem(at: sandboxLogURL)
     }
 }

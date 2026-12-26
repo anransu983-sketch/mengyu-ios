@@ -7,15 +7,21 @@ iOS 代理 App（暂名），mihomo 内核，借鉴安卓梦盒与 Surge / Egern
 ## 0.1 功能
 
 - SwiftUI 主 App（iOS 17+）：首页 VPN 开关、当前配置名、内核版本（扩展回写，无假数据）
-- 导入：订阅 URL（Clash YAML 或 base64 节点列表）、粘贴 Clash YAML、
-  粘贴节点链接（ss / trojan / vless / vmess 转最小 YAML，复杂传输参数请用 YAML 导入）、
+- 导入：订阅 URL（Clash YAML 或 base64 节点列表，UA 用 clash-verge 口径，
+  内容识别不了自动带 flag=clashmeta 重试一次）、粘贴 Clash YAML、
+  粘贴节点链接（ss / trojan / vless / vmess / hysteria2 / hysteria / tuic /
+  anytls / socks5 / http 转最小 YAML，不支持的链接跳过计数不整单失败，
+  复杂传输参数请用 YAML 导入）、
   从文件导入（.yaml / .yml / .txt / .conf / .json，上限 10MB，UTF-8/UTF-16/GB18030，
-  配置名取文件名；也可从「文件」App 或其他 App 分享打开，解析失败不覆盖现有配置）
+  配置名取文件名；也可从「文件」App 或其他 App 分享打开，解析失败不覆盖现有配置）。
+  base64 容忍多行折行、URL-safe 与缺 padding。导入失败保留错误并可复制脱敏诊断。
+  配置主存储在主 App 沙盒，连接时经 providerConfiguration 传给隧道扩展，
+  App Group 权益缺失不阻断导入与连接（小组件/共享日志降级）
 - PacketTunnel 扩展内运行 mihomo 内核，跑用户配置
 - 本地回环：HTTP `127.0.0.1:3080`、SOCKS5 `127.0.0.1:3090` 入站（只绑本机），
   回流地址 `10.7.0.1` 路由进隧道，系统 HTTP/HTTPS 代理（NEProxySettings）指向本地入站
 - WidgetKit 小组件（小/中）：连接状态 + 当前配置，点按打开 App
-- 隧道日志页：读 App Group 共享日志（主 App 与内核日志都在里面）
+- 隧道日志页：读 App Group 共享日志；App Group 不可用时降级读主 App 沙盒日志
 
 ## 架构
 

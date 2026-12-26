@@ -11,6 +11,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var platform: PlatformInterface?
     private var bridge: PacketFlowBridge?
     private let lock = NSLock()
+    /// 本次连接的回环开关：providerConfiguration 优先，App Group 兜底。
+    private var loopbackEnabled = SharedState.loopbackEnabled
 
     override func startTunnel(
         options: [String: NSObject]?,
@@ -63,14 +65,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - 内核启动
 
     private func startCore() throws {
-        guard let container = SharedState.containerURL else {
-            throw tunnelError("App Group 容器不可用，签名可能缺 application-groups 权益")
+        // 配置通道：providerConfiguration 全文优先（App Group 缺失也能连），
+        // App Group 镜像文件兜底。
+        let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration
+        if let loopback = providerConfig?["loopbackEnabled"] as? NSNumber {
+            loopbackEnabled = loopback.boolValue
+        } else {
+            loopbackEnabled = SharedState.loopbackEnabled
         }
-        guard let configURL = SharedState.configFileURL,
-              let userYAML = try? String(contentsOf: configURL, encoding: .utf8),
-              !userYAML.isEmpty else {
+        var userYAML = providerConfig?["configYAML"] as? String
+        if userYAML?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            if let configURL = SharedState.configFileURL {
+                userYAML = try? String(contentsOf: configURL, encoding: .utf8)
+            }
+        }
+        guard let userYAML,
+              !userYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw tunnelError("没有可用配置，请先在 App 内导入订阅或节点")
         }
+        // 工作目录：App Group 优先，没有就用扩展自己的沙盒
+        let container = SharedState.containerURL ?? SharedState.sandboxDirectory
+        SharedState.appendLog(
+            "[tunnel] 配置 \(userYAML.utf8.count) 字节，AppGroup=\(SharedState.appGroupAvailable)"
+            + "，回环=\(loopbackEnabled)")
 
         let working = container.appendingPathComponent("working", isDirectory: true)
         let temp = container.appendingPathComponent("temp", isDirectory: true)
@@ -101,7 +119,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         SharedState.coreVersion = ClashVersion()
         let yaml = ConfigInjector.inject(
             userYAML: userYAML,
-            loopbackEnabled: SharedState.loopbackEnabled
+            loopbackEnabled: loopbackEnabled
         )
         SharedState.appendLog("[tunnel] 内核 \(ClashVersion()) 启动，配置 \(yaml.utf8.count) 字节")
         try service.start(yaml)
@@ -141,7 +159,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if included.isEmpty {
                 included = [NEIPv4Route.default()]
             }
-            if SharedState.loopbackEnabled {
+            if loopbackEnabled {
                 // 回流地址路由进隧道，供 BariStore 等回环场景使用
                 included.append(NEIPv4Route(
                     destinationAddress: SharedState.loopbackAddress,
@@ -174,7 +192,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // 本地回环：系统 HTTP/HTTPS 代理指向隧道内本地入站（127.0.0.1:3080）
-        if SharedState.loopbackEnabled {
+        if loopbackEnabled {
             let proxy = NEProxySettings()
             proxy.httpEnabled = true
             proxy.httpServer = NEProxyServer(
