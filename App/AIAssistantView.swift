@@ -146,7 +146,7 @@ struct AIAssistantView: View {
                                 : "缺少 API Key，点此配置"
                         )
                         .font(.caption2)
-                        .foregroundStyle(providerStore.hasAPIKey(for: p.id) ? .secondary : .orange)
+                        .foregroundStyle(providerStore.hasAPIKey(for: p.id) ? Color.secondary : Color.orange)
                     } else {
                         Text("尚未配置 OpenAI 兼容接口档案")
                             .font(.caption.weight(.semibold))
