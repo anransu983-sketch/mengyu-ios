@@ -178,6 +178,53 @@ final class MITMProxy: @unchecked Sendable {
                    contentType: response.header("content-type") ?? "")
     }
 
+    /// MSG_PEEK 窥探 ClientHello 的 ALPN 列表（不消费数据），握手失败时定位原因。
+    static func peekClientHelloALPN(fd: Int32) -> String {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let n = recv(fd, &buffer, buffer.count, Int32(MSG_PEEK))
+        guard n > 43 else { return "未知" }
+        let bytes = Array(buffer[..<n])
+        // TLS record(5) + handshake(4) + version(2) + random(32)
+        var i = 5 + 4 + 2 + 32
+        func u8() -> Int? {
+            guard i < bytes.count else { return nil }
+            defer { i += 1 }
+            return Int(bytes[i])
+        }
+        func u16() -> Int? {
+            guard i + 1 < bytes.count else { return nil }
+            defer { i += 2 }
+            return Int(bytes[i]) << 8 | Int(bytes[i + 1])
+        }
+        guard let sessionLength = u8() else { return "未知" }
+        i += sessionLength
+        guard let cipherLength = u16() else { return "未知" }
+        i += cipherLength
+        guard let compressionLength = u8() else { return "未知" }
+        i += compressionLength
+        guard let extensionsLength = u16() else { return "无扩展" }
+        let extensionsEnd = min(bytes.count, i + extensionsLength)
+        while i + 4 <= extensionsEnd {
+            guard let type = u16(), let length = u16() else { break }
+            let valueStart = i
+            if type == 16 {  // ALPN
+                var j = valueStart + 2
+                var protocols: [String] = []
+                while j < valueStart + length {
+                    let protoLength = Int(bytes[j])
+                    j += 1
+                    guard j + protoLength <= bytes.count else { break }
+                    protocols.append(String(
+                        bytes: bytes[j..<(j + protoLength)], encoding: .utf8) ?? "?")
+                    j += protoLength
+                }
+                return protocols.isEmpty ? "空" : protocols.joined(separator: ",")
+            }
+            i = valueStart + length
+        }
+        return "无ALPN"
+    }
+
     private func handleMITM(clientFD: Int32, reader: SocketReader, host: String, port: Int) {
         guard let identity = leafIdentity(for: host) else {
             TunnelLog.log("[mitm] \(host) 叶子证书签发失败，连接关闭")
@@ -185,9 +232,12 @@ final class MITMProxy: @unchecked Sendable {
         }
         guard sendAll(clientFD, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
         else { return }
+        let offeredALPN = Self.peekClientHelloALPN(fd: clientFD)
         let tls = TLSConnection(fd: clientFD, isServer: true)
-        guard tls.startServer(identity: identity) else {
-            TunnelLog.log("[mitm] \(host) TLS 握手失败（可能证书绑定或未信任 CA）")
+        let caCertificate = SecCertificateCreateWithData(
+            nil, config.ca.certificateDER as CFData)
+        guard tls.startServer(identity: identity, chain: caCertificate) else {
+            TunnelLog.log("[mitm] \(host) TLS 握手失败，客户端 ALPN=\(offeredALPN)（h2-only 说明客户端不接受 http/1.1 降级；含 http/1.1 则多为 CA 未完全信任或证书绑定）")
             tls.close()
             return
         }
@@ -720,11 +770,13 @@ final class TLSConnection: @unchecked Sendable {
         self.isServer = isServer
     }
 
-    func startServer(identity: SecIdentity) -> Bool {
+    func startServer(identity: SecIdentity, chain: SecCertificate? = nil) -> Bool {
         // kSSLServerSide = 0, kSSLStreamType = 0
         guard let ctx = stSSLCreateContext(nil, 0, 0) else { return false }
         context = ctx
-        stSSLSetCertificate(ctx, [identity] as CFArray)
+        var certificates: [Any] = [identity]
+        if let chain { certificates.append(chain) }
+        stSSLSetCertificate(ctx, certificates as CFArray)
         stSSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
         return handshake(ctx)
     }
