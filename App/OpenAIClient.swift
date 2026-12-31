@@ -252,7 +252,7 @@ enum OpenAIClient {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw OpenAIClientError.missingAPIKey
         }
-        guard let base = normalizedBaseURL(baseURL), let origin = originURL(baseURL) else {
+        guard let base = normalizedBaseURL(baseURL), let origin = originURL(baseURL: baseURL) else {
             throw OpenAIClientError.invalidBaseURL
         }
         let host = (base.host ?? "").lowercased()
