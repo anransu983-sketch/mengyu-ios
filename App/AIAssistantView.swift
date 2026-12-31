@@ -287,6 +287,7 @@ struct AIAssistantView: View {
         "把 icloud.com 和 apple.com 添加为 DIRECT 直连分流规则",
         "看看最近命中最高的规则和活跃连接流量分布",
         "抓包分析当前连接，找出广告和追踪域名并提议拦截",
+        "自动化去广告：看 MITM 抓包，写模块并启用",
     ]
 
     private static let systemPrompt = """
@@ -300,7 +301,7 @@ struct AIAssistantView: View {
     3. 严禁要求或回显明文密码、API Key、订阅 token 或节点凭据。
     4. 使用简洁、清晰的中文和结构化 Markdown 回答。
     5. 你有长期记忆与工作台账（见下方注入内容）：先查记忆再动手，不要重复刚做过的检查，不要重复提出用户已拒绝的变更；实时状态类问题必须重新调用工具。
-    6. 去广告走连接级抓包：用 analyze_ad_traffic 分析活跃连接域名，汇报候选与证据后，经用户同意再用 propose_add_rules 提交 REJECT 规则预览。看不到 HTTPS 正文，与内容同域混排的广告拦不掉，要如实说明，不要冒充内容级去广告。
+    6. 去广告两条路：域名级用 analyze_ad_traffic + propose_add_rules 提交 REJECT 规则；改包级用 MITM 模块。自动化改包流程：先 list_modules 确认 CA 与改包开关（CA 未生成/未信任时引导用户去「工具 → 模块与改包」完成一次性证书安装信任，你无法代办），让用户打开目标 App 产生流量，get_mitm_capture 看真实接口与广告字段，write_module 写模块（用户明确要求自动化时 enable=true），提醒断开重连生效，重连后再 get_mitm_capture 验证改写命中，没命中就改模块迭代。不要凭空编域名和字段；证书绑定的 App 改不了，如实说明并把域名移出 MITM 清单。
     """
 
     private var activeProvider: AIProviderProfile? {

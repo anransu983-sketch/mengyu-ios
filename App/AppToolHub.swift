@@ -138,6 +138,71 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
         return (appTail, tunnelTail)
     }
 
+    func moduleSummaries() async -> [[String: Any]] {
+        await MainActor.run {
+            let store = ModuleStore.shared
+            store.reload()
+            var rows: [[String: Any]] = store.modules.map { module in
+                [
+                    "id": module.id,
+                    "name": module.name,
+                    "desc": module.desc,
+                    "enabled": store.enabledIDs.contains(module.id),
+                    "urlRewrites": module.urlRewrites.count,
+                    "bodyRewrites": module.bodyRewrites.count,
+                    "scripts": module.scripts.count,
+                    "mitmHostnames": module.mitmHostnames,
+                    "parseErrors": module.parseErrors,
+                ]
+            }
+            rows.append([
+                "mitmEnabled": store.mitmEnabled,
+                "caExists": store.caExists,
+                "hint": store.caExists
+                    ? "CA 已生成；用户需已安装并完全信任证书，改包才生效。"
+                    : "CA 未生成：让用户到「工具 → 模块与改包」生成并安装信任证书（一次性人工步骤）。",
+            ])
+            return rows
+        }
+    }
+
+    func saveModule(id: String, text: String, enable: Bool) async -> [String: Any] {
+        await MainActor.run {
+            let store = ModuleStore.shared
+            let module = store.saveModule(id: id, text: text)
+            if enable {
+                store.setEnabled(module.id, enabled: true)
+                if !store.mitmEnabled { store.mitmEnabled = true }
+            }
+            AppLog.log("[模块] AI 保存模块 \(module.id) 启用=\(enable)")
+            return [
+                "id": module.id,
+                "name": module.name,
+                "enabled": store.enabledIDs.contains(module.id),
+                "mitmEnabled": store.mitmEnabled,
+                "caExists": store.caExists,
+            ]
+        }
+    }
+
+    func setModuleEnabled(id: String, enabled: Bool) async -> [String: Any] {
+        await MainActor.run {
+            let store = ModuleStore.shared
+            store.reload()
+            let exists = store.modules.contains { $0.id == id }
+            if exists {
+                store.setEnabled(id, enabled: enabled)
+                if enabled && !store.mitmEnabled { store.mitmEnabled = true }
+            }
+            return [
+                "id": id,
+                "exists": exists,
+                "enabled": exists && store.enabledIDs.contains(id),
+                "mitmEnabled": store.mitmEnabled,
+            ]
+        }
+    }
+
     // MARK: - 受控写执行（仅经用户显式确认 WriteProposal 后触发）
 
     func applySetMode(_ mode: ProxyMode) async throws {

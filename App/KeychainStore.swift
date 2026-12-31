@@ -47,6 +47,30 @@ enum KeychainStore {
         return false
     }
 
+    static func readData(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let stored = item as? Data else { return nil }
+        if let text = String(data: stored, encoding: .utf8),
+           let decoded = Data(base64Encoded: text) {
+            return decoded
+        }
+        return stored
+    }
+
+    @discardableResult
+    static func saveData(_ data: Data, account: String) -> Bool {
+        save(data.base64EncodedString(), account: account)
+            && readData(account: account) != nil
+    }
+
     static func delete(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

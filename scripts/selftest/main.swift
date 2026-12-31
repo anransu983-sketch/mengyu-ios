@@ -793,6 +793,48 @@ do {
     check("纯文本消息不变", plain["content"] as? String == "你好")
 }
 
+
+// 模块引擎：解析、域名匹配、URL 重写、Body 改写
+do {
+    let text = """
+    #!name=测试去广告
+    #!desc=示例
+    [URL Rewrite]
+    ^https://api\\.example\\.com/ad/splash - reject-dict
+    ^https://old\\.example\\.com/(.*) https://new.example.com/$1 302
+    [Body Rewrite]
+    http-response ^https://api\\.example\\.com/feed json-del data.ads data.banner
+    http-response ^https://api\\.example\\.com/feed json-set data.ad null
+    [Script]
+    clean type=http-response pattern=^https://api\\.example\\.com/feed requires-body=true
+    [Script Code clean]
+    let o = JSON.parse($response.body); $done({body: JSON.stringify(o)});
+    [MITM]
+    hostname = %APPEND% api.example.com, *.example.com, -safe.example.com
+    """
+    let module = ModuleEngine.parse(id: "test", text: text)
+    check("模块解析名称", module.name == "测试去广告", module.name)
+    check("模块解析计数", module.urlRewrites.count == 2 && module.bodyRewrites.count == 2
+          && module.scripts.count == 1 && module.mitmHostnames.count == 3,
+          "url=\(module.urlRewrites.count) body=\(module.bodyRewrites.count) script=\(module.scripts.count) hosts=\(module.mitmHostnames)")
+    check("脚本代码捕获", module.scripts.first?.code.contains("$done") == true)
+    check("MITM 域名匹配", ModuleEngine.hostnameMatches("api.example.com", patterns: module.mitmHostnames)
+          && ModuleEngine.hostnameMatches("x.example.com", patterns: module.mitmHostnames)
+          && !ModuleEngine.hostnameMatches("safe.example.com", patterns: module.mitmHostnames)
+          && !ModuleEngine.hostnameMatches("other.com", patterns: module.mitmHostnames))
+    check("URL reject-dict", ModuleEngine.urlAction(
+        for: "https://api.example.com/ad/splash", modules: [module]) == .rejectDict)
+    check("URL redirect", ModuleEngine.urlAction(
+        for: "https://old.example.com/a/b", modules: [module]) == .redirect("https://new.example.com/a/b"))
+    let body = "{\"data\":{\"ads\":[1],\"banner\":{},\"ad\":\"x\",\"items\":[2]}}"
+    let result = ModuleEngine.applyBodyRewrites(
+        url: "https://api.example.com/feed", body: body, modules: [module])
+    check("Body json-del/set", !result.body.contains("\"ads\"")
+          && !result.body.contains("\"banner\"") && result.body.contains("\"items\"")
+          && result.applied.count == 3,
+          "\(result.body) applied=\(result.applied)")
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

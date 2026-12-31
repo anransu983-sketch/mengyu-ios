@@ -1,0 +1,221 @@
+import SwiftUI
+import UIKit
+
+// MARK: - 模块与 MITM 改包页
+//
+// 一次性人工步骤只有证书信任：生成 CA -> 导出安装描述文件 -> 系统设置信任。
+// 之后抓包、AI 写模块、启用、验证迭代都可由 AI 助手自动化（模块页可随时停用/删除）。
+
+struct ModulesView: View {
+    @ObservedObject var store: ModuleStore = .shared
+    @State private var editingModule: MengYuModule?
+    @State private var showingNewModule = false
+    @State private var showingImporter = false
+    @State private var notice: String?
+    @State private var confirmRegenerateCA = false
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("MITM 改包", isOn: $store.mitmEnabled)
+                LabeledContent("CA 证书", value: store.caExists ? "已生成" : "未生成")
+                LabeledContent("已启用模块", value: "\(store.enabledModules.count) 个")
+                if let notice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                }
+            } header: {
+                Text("改包开关")
+            } footer: {
+                Text("开启后系统代理指向梦屿改包代理，只解密已启用模块 [MITM] 清单里的域名，其余流量原样透传。开关或模块变更后需断开重连生效。证书绑定的 App 改不了，握手失败会记日志，把域名移出清单即可。")
+            }
+
+            Section {
+                if !store.caExists {
+                    Button {
+                        notice = store.generateCA()
+                            ? "CA 已生成，点「导出 CA 证书」安装。"
+                            : "CA 生成失败，请重试。"
+                    } label: {
+                        Label("生成 MITM CA 证书", systemImage: "lock.shield")
+                    }
+                } else {
+                    ShareLink(item: ModuleStore.caCertificateURL) {
+                        Label("导出 CA 证书（.cer）", systemImage: "square.and.arrow.up")
+                    }
+                    Button(role: .destructive) {
+                        confirmRegenerateCA = true
+                    } label: {
+                        Label("重新生成 CA", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+            } header: {
+                Text("第一步：安装并信任证书（只需一次）")
+            } footer: {
+                Text("1. 导出 .cer 并打开安装描述文件（设置顶部会出现「已下载描述文件」）。\n2. 设置 → 通用 → VPN 与设备管理，安装该描述文件。\n3. 设置 → 通用 → 关于本机 → 证书信任设置，打开「MengYu MITM CA」的完全信任。\n这一步 iOS 要求你亲手完成，之后抓包与写模块可交给 AI 助手自动化。")
+            }
+
+            Section {
+                if store.modules.isEmpty {
+                    Text("暂无模块。让 AI 助手抓包后写一个，或点下方新建/导入。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(store.modules) { module in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(module.name)
+                                .font(.body.weight(.medium))
+                            Text(moduleSummary(module))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            if !module.parseErrors.isEmpty {
+                                Text(module.parseErrors.joined(separator: "；"))
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.orange)
+                            }
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { store.enabledIDs.contains(module.id) },
+                            set: { store.setEnabled(module.id, enabled: $0) }))
+                            .labelsHidden()
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { editingModule = module }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            store.deleteModule(module.id)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+                Button {
+                    showingNewModule = true
+                } label: {
+                    Label("新建模块", systemImage: "plus.circle")
+                }
+                Button {
+                    showingImporter = true
+                } label: {
+                    Label("导入模块文件", systemImage: "doc.badge.plus")
+                }
+                Button {
+                    let module = store.saveModule(
+                        id: "example-adblock", text: ModuleStore.exampleModule)
+                    notice = "示例模块已保存（未启用）：\(module.name)，改成真实域名后再启用。"
+                } label: {
+                    Label("添加示例去广告模块", systemImage: "wand.and.stars")
+                }
+            } header: {
+                Text("模块")
+            } footer: {
+                Text("点模块查看/编辑全文。AI 助手写的模块先以未启用草稿保存，你确认或明确要求自动化后才启用；停用开关即时标记，断开重连后生效。")
+            }
+        }
+        .navigationTitle("模块与改包")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { store.reload() }
+        .sheet(item: $editingModule) { module in
+            ModuleEditorView(store: store, existing: module)
+        }
+        .sheet(isPresented: $showingNewModule) {
+            ModuleEditorView(store: store, existing: nil)
+        }
+        .fileImporter(isPresented: $showingImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: false) { result in
+            handleImport(result)
+        }
+        .confirmationDialog("重新生成 CA？", isPresented: $confirmRegenerateCA,
+                            titleVisibility: .visible) {
+            Button("重新生成（需重新安装信任）", role: .destructive) {
+                notice = store.generateCA()
+                    ? "新 CA 已生成，请重新导出安装并信任，旧证书可删除。"
+                    : "CA 生成失败，请重试。"
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func moduleSummary(_ module: MengYuModule) -> String {
+        var parts: [String] = []
+        if !module.desc.isEmpty { parts.append(module.desc) }
+        parts.append("URL重写 \(module.urlRewrites.count) · Body改写 \(module.bodyRewrites.count) · 脚本 \(module.scripts.count)")
+        if !module.mitmHostnames.isEmpty {
+            parts.append("MITM: \(module.mitmHostnames.joined(separator: ", "))")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private func handleImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let text = try String(contentsOf: url, encoding: .utf8)
+                let module = store.saveModule(
+                    id: url.deletingPathExtension().lastPathComponent, text: text)
+                notice = "模块已导入（未启用）：\(module.name)"
+            } catch {
+                notice = "导入失败：\(error.localizedDescription)"
+            }
+        case .failure(let error):
+            notice = "导入失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct ModuleEditorView: View {
+    @ObservedObject var store: ModuleStore
+    let existing: MengYuModule?
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String = ""
+    @State private var notice: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                TextEditor(text: $text)
+                    .font(.caption.monospaced())
+                    .padding(8)
+                if let notice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                }
+            }
+            .navigationTitle(existing?.name ?? "新建模块")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let id = existing?.id
+                            ?? "module-\(Int(Date().timeIntervalSince1970))"
+                        let saved = store.saveModule(id: id, text: text)
+                        if saved.parseErrors.isEmpty {
+                            dismiss()
+                        } else {
+                            notice = "已保存，但有解析问题：\(saved.parseErrors.joined(separator: "；"))"
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                if text.isEmpty {
+                    text = existing?.rawText ?? ModuleStore.exampleModule
+                }
+            }
+        }
+    }
+}

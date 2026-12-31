@@ -1,0 +1,724 @@
+import Foundation
+import Darwin
+import Security
+import JavaScriptCore
+
+// MARK: - MITM 改包代理（隧道扩展内）
+//
+// 位置：系统 HTTP/HTTPS 代理设置 -> 本代理(3099) -> mihomo 入站(3080) -> 节点/直连。
+// - CONNECT 到 [MITM] 域名：用梦屿 CA 签发叶子证书做 TLS 终止（ALPN 只 offer http/1.1），
+//   解密后逐请求转发上游，响应经模块 URL 重写/Body 改写/JS 脚本处理后回给 App。
+// - CONNECT 到其他域名：原样隧道透传，不解密。
+// - 明文 HTTP 代理请求：转发并可改写。
+// 抓包记录写 TunnelLog（[mitm] 前缀，脱敏），AI 助手经 get_logs 读取后自动写模块迭代。
+// 证书绑定的 App 会握手失败，日志会记录，模块里把该域名移出 MITM 清单即可恢复。
+
+final class MITMProxy: @unchecked Sendable {
+    struct Configuration: Sendable {
+        var modules: [MengYuModule]
+        var ca: CACertificateMaterial
+        var upstreamPort: Int
+    }
+
+    private let config: Configuration
+    private let port: UInt16
+    private var listenFD: Int32 = -1
+    private var running = false
+    private let lock = NSLock()
+    private let slots = DispatchSemaphore(value: 24)
+    private var identityCache: [String: SecIdentity] = [:]
+    private let identityLock = NSLock()
+
+    init(port: UInt16, config: Configuration) {
+        self.port = port
+        self.config = config
+    }
+
+    var mitmHostnames: [String] {
+        config.modules.flatMap { $0.mitmHostnames }
+    }
+
+    func start() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw MITMError.socket("socket 创建失败") }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 64) == 0 else {
+            close(fd)
+            throw MITMError.socket("MITM 代理监听 127.0.0.1:\(port) 失败 errno=\(errno)")
+        }
+        lock.lock()
+        listenFD = fd
+        running = true
+        lock.unlock()
+        TunnelLog.log("[mitm] 改包代理已监听 127.0.0.1:\(port)，模块 \(config.modules.count) 个，MITM 域名 \(mitmHostnames.joined(separator: ","))")
+        Thread.detachNewThread { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        let fd = listenFD
+        listenFD = -1
+        lock.unlock()
+        if fd >= 0 {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            lock.lock()
+            let fd = listenFD
+            let alive = running
+            lock.unlock()
+            guard alive, fd >= 0 else { return }
+            let client = accept(fd, nil, nil)
+            if client < 0 {
+                if alive { usleep(50_000) }
+                continue
+            }
+            slots.wait()
+            Thread.detachNewThread { [weak self] in
+                defer { self?.slots.signal() }
+                self?.handle(clientFD: client)
+                close(client)
+            }
+        }
+    }
+
+    // MARK: 连接处理
+
+    private func handle(clientFD: Int32) {
+        setTimeout(clientFD, seconds: 30)
+        let reader = SocketReader(fd: clientFD)
+        guard let headerBlock = reader.readHeaderBlock(),
+              let request = HTTPMessage.parse(headerBlock) else { return }
+
+        if request.method == "CONNECT" {
+            let hostPort = request.target.split(separator: ":")
+            let host = String(hostPort.first ?? "").lowercased()
+            let targetPort = hostPort.count > 1 ? Int(hostPort[1]) ?? 443 : 443
+            if ModuleEngine.hostnameMatches(host, patterns: mitmHostnames) {
+                handleMITM(clientFD: clientFD, reader: reader, host: host, port: targetPort)
+            } else {
+                handlePassthrough(
+                    clientFD: clientFD, reader: reader,
+                    connectTarget: request.target)
+            }
+        } else {
+            handlePlainHTTP(clientFD: clientFD, reader: reader, request: request)
+        }
+    }
+
+    private func handlePassthrough(clientFD: Int32, reader: SocketReader, connectTarget: String) {
+        guard let upstream = connectUpstreamProxy() else { return }
+        defer { close(upstream) }
+        let connectRequest = "CONNECT \(connectTarget) HTTP/1.1\r\nHost: \(connectTarget)\r\n\r\n"
+        guard sendAll(upstream, Data(connectRequest.utf8)),
+              let response = SocketReader(fd: upstream).readHeaderBlock(),
+              response.contains(" 200") else { return }
+        guard sendAll(clientFD, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+        else { return }
+        if !reader.buffered.isEmpty {
+            _ = sendAll(upstream, reader.buffered)
+        }
+        splice(clientFD, upstream)
+    }
+
+    private func handlePlainHTTP(clientFD: Int32, reader: SocketReader, request: HTTPMessage) {
+        let url = request.target
+        switch ModuleEngine.urlAction(for: url, modules: config.modules) {
+        case .reject:
+            _ = sendAll(clientFD, HTTPMessage.simpleResponse(status: 404, body: Data()))
+            logCapture(method: request.method, url: url, status: 404, bytes: 0, applied: ["url-reject"])
+            return
+        case .rejectDict:
+            _ = sendAll(clientFD, HTTPMessage.simpleResponse(status: 200, body: Data("{}".utf8), contentType: "application/json"))
+            logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-dict"])
+            return
+        case .rejectArray:
+            _ = sendAll(clientFD, HTTPMessage.simpleResponse(status: 200, body: Data("[]".utf8), contentType: "application/json"))
+            logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-array"])
+            return
+        case .redirect(let location):
+            _ = sendAll(clientFD, HTTPMessage.redirectResponse(location: location))
+            logCapture(method: request.method, url: url, status: 302, bytes: 0, applied: ["url-redirect"])
+            return
+        case .pass:
+            break
+        }
+        guard let upstream = connectUpstreamProxy() else { return }
+        defer { close(upstream) }
+        var forwarded = request
+        forwarded.headers.removeAll { $0.name.lowercased() == "accept-encoding" }
+        forwarded.headers.append(("Accept-Encoding", "identity"))
+        let body = reader.readBody(headers: request.headers)
+        guard sendAll(upstream, forwarded.serialized(body: body)) else { return }
+        let upstreamReader = SocketReader(fd: upstream)
+        guard let responseBlock = upstreamReader.readHeaderBlock(),
+              var response = HTTPMessage.parse(responseBlock) else { return }
+        var responseBody = upstreamReader.readBody(headers: response.headers)
+        let applied = rewriteResponse(url: url, response: &response, body: &responseBody)
+        _ = sendAll(clientFD, response.serialized(body: responseBody))
+        logCapture(method: request.method, url: url, status: response.statusCode,
+                   bytes: responseBody.count, applied: applied, sampleBody: responseBody,
+                   contentType: response.header("content-type") ?? "")
+    }
+
+    private func handleMITM(clientFD: Int32, reader: SocketReader, host: String, port: Int) {
+        guard let identity = leafIdentity(for: host) else {
+            TunnelLog.log("[mitm] \(host) 叶子证书签发失败，连接关闭")
+            return
+        }
+        guard sendAll(clientFD, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+        else { return }
+        let tls = TLSConnection(fd: clientFD, isServer: true)
+        guard tls.startServer(identity: identity) else {
+            TunnelLog.log("[mitm] \(host) TLS 握手失败（可能证书绑定或未信任 CA）")
+            tls.close()
+            return
+        }
+        defer { tls.close() }
+        let tlsReader = TLSReader(tls: tls, initial: reader.buffered)
+        while let headerBlock = tlsReader.readHeaderBlock(),
+              var request = HTTPMessage.parse(headerBlock) {
+            let path = request.target
+            let url = "https://\(host)\(path)"
+            let requestBody = tlsReader.readBody(headers: request.headers)
+            switch ModuleEngine.urlAction(for: url, modules: config.modules) {
+            case .reject:
+                _ = tls.write(HTTPMessage.simpleResponse(status: 404, body: Data()))
+                logCapture(method: request.method, url: url, status: 404, bytes: 0, applied: ["url-reject"])
+                continue
+            case .rejectDict:
+                _ = tls.write(HTTPMessage.simpleResponse(status: 200, body: Data("{}".utf8), contentType: "application/json"))
+                logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-dict"])
+                continue
+            case .rejectArray:
+                _ = tls.write(HTTPMessage.simpleResponse(status: 200, body: Data("[]".utf8), contentType: "application/json"))
+                logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-array"])
+                continue
+            case .redirect(let location):
+                _ = tls.write(HTTPMessage.redirectResponse(location: location))
+                logCapture(method: request.method, url: url, status: 302, bytes: 0, applied: ["url-redirect"])
+                continue
+            case .pass:
+                break
+            }
+
+            // 上游：经 mihomo 入站 CONNECT 后 TLS 客户端连接
+            guard let upstreamFD = connectUpstreamProxy() else { return }
+            let connectRequest = "CONNECT \(host):\(port) HTTP/1.1\r\nHost: \(host):\(port)\r\n\r\n"
+            guard sendAll(upstreamFD, Data(connectRequest.utf8)),
+                  let connectResponse = SocketReader(fd: upstreamFD).readHeaderBlock(),
+                  connectResponse.contains(" 200") else {
+                close(upstreamFD)
+                TunnelLog.log("[mitm] \(host) 上游 CONNECT 失败")
+                return
+            }
+            let upstreamTLS = TLSConnection(fd: upstreamFD, isServer: false)
+            guard upstreamTLS.startClient(host: host) else {
+                upstreamTLS.close()
+                close(upstreamFD)
+                TunnelLog.log("[mitm] \(host) 上游 TLS 握手失败")
+                return
+            }
+            request.headers.removeAll {
+                ["accept-encoding", "proxy-connection", "connection"]
+                    .contains($0.name.lowercased())
+            }
+            request.headers.append(("Accept-Encoding", "identity"))
+            request.headers.append(("Connection", "close"))
+            if request.header("host") == nil {
+                request.headers.append(("Host", host))
+            }
+            _ = upstreamTLS.write(request.serialized(body: requestBody))
+            let upstreamReader = TLSReader(tls: upstreamTLS)
+            guard let responseBlock = upstreamReader.readHeaderBlock(),
+                  var response = HTTPMessage.parse(responseBlock) else {
+                upstreamTLS.close()
+                close(upstreamFD)
+                return
+            }
+            var responseBody = upstreamReader.readBody(headers: response.headers)
+            upstreamTLS.close()
+            close(upstreamFD)
+
+            let applied = rewriteResponse(url: url, response: &response, body: &responseBody)
+            response.headers.removeAll {
+                ["content-encoding", "transfer-encoding", "connection"]
+                    .contains($0.name.lowercased())
+            }
+            let clientClose = (request.header("connection") ?? "")
+                .lowercased().contains("close")
+            response.headers.append(("Connection", clientClose ? "close" : "keep-alive"))
+            guard tls.write(response.serialized(body: responseBody)) else { return }
+            logCapture(method: request.method, url: url, status: response.statusCode,
+                       bytes: responseBody.count, applied: applied,
+                       sampleBody: responseBody,
+                       contentType: response.header("content-type") ?? "")
+            if clientClose { return }
+        }
+    }
+
+    // MARK: 改写与脚本
+
+    private func rewriteResponse(
+        url: String, response: inout HTTPMessage, body: inout Data
+    ) -> [String] {
+        let contentType = (response.header("content-type") ?? "").lowercased()
+        let isText = contentType.contains("json") || contentType.contains("text")
+            || contentType.contains("javascript") || contentType.isEmpty
+        guard isText, body.count <= 2 * 1024 * 1024,
+              var text = String(data: body, encoding: .utf8) else { return [] }
+        let result = ModuleEngine.applyBodyRewrites(
+            url: url, body: text, modules: config.modules)
+        text = result.body
+        var applied = result.applied
+        for module in config.modules {
+            for script in module.scripts
+            where script.type == "http-response"
+                && ModuleEngine.regexMatches(script.pattern, url) {
+                if let scripted = ScriptRunner.run(
+                    script: script, url: url,
+                    status: response.statusCode,
+                    headers: response.headers, body: text) {
+                    text = scripted
+                    applied.append("\(module.name) script \(script.name)")
+                } else {
+                    TunnelLog.log("[mitm] 脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
+                }
+            }
+        }
+        if !applied.isEmpty {
+            body = Data(text.utf8)
+        }
+        return applied
+    }
+
+    private func logCapture(
+        method: String, url: String, status: Int, bytes: Int,
+        applied: [String], sampleBody: Data? = nil, contentType: String = ""
+    ) {
+        var line = "[mitm] \(method) \(SensitiveMasker.maskText(url)) -> \(status) \(bytes)B"
+        if !applied.isEmpty {
+            line += " 改写[\(applied.joined(separator: ","))]"
+        }
+        // 给 AI 写模块用的响应样本：仅 JSON、小体积、脱敏截断。
+        if let sampleBody, contentType.lowercased().contains("json"),
+           sampleBody.count <= 64 * 1024,
+           let text = String(data: sampleBody, encoding: .utf8) {
+            line += " 样本:\(SensitiveMasker.maskText(String(text.prefix(600))))"
+        }
+        TunnelLog.log(line)
+    }
+
+    // MARK: 叶子证书
+
+    private func leafIdentity(for host: String) -> SecIdentity? {
+        identityLock.lock()
+        if let cached = identityCache[host] {
+            identityLock.unlock()
+            return cached
+        }
+        identityLock.unlock()
+        guard let leaf = CertificateFactory.makeLeaf(host: host, ca: config.ca),
+              let identity = CertificateFactory.identity(
+                certificateDER: leaf.certificateDER,
+                privateKey: leaf.privateKey,
+                label: "mengyu-mitm-\(host)") else { return nil }
+        identityLock.lock()
+        identityCache[host] = identity
+        identityLock.unlock()
+        return identity
+    }
+
+    // MARK: 套接字工具
+
+    private func connectUpstreamProxy() -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        setTimeout(fd, seconds: 30)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(config.upstreamPort).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if result != 0 {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private func splice(_ a: Int32, _ b: Int32) {
+        let group = DispatchGroup()
+        for (from, to) in [(a, b), (b, a)] {
+            group.enter()
+            Thread.detachNewThread {
+                var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+                while true {
+                    let n = recv(from, &buffer, buffer.count, 0)
+                    if n <= 0 { break }
+                    var sent = 0
+                    while sent < n {
+                        let m = send(to, Array(buffer[sent..<n]), n - sent, 0)
+                        if m <= 0 { break }
+                        sent += m
+                    }
+                    if sent < n { break }
+                }
+                shutdown(to, SHUT_WR)
+                group.leave()
+            }
+        }
+        group.wait()
+    }
+}
+
+enum MITMError: LocalizedError {
+    case socket(String)
+    var errorDescription: String? {
+        switch self { case .socket(let m): return m }
+    }
+}
+
+func setTimeout(_ fd: Int32, seconds: Int) {
+    var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+}
+
+@discardableResult
+func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+    var sent = 0
+    return data.withUnsafeBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return data.isEmpty }
+        while sent < data.count {
+            let n = send(fd, base.advanced(by: sent), data.count - sent, 0)
+            if n <= 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+// MARK: - HTTP 报文
+
+struct HTTPMessage {
+    var startLine: String
+    var method: String = ""
+    var target: String = ""
+    var statusCode: Int = 0
+    var headers: [(name: String, value: String)] = []
+
+    func header(_ name: String) -> String? {
+        headers.first { $0.name.lowercased() == name.lowercased() }?.value
+    }
+
+    static func parse(_ block: String) -> HTTPMessage? {
+        let lines = block.components(separatedBy: "\r\n")
+        guard let first = lines.first, !first.isEmpty else { return nil }
+        var message = HTTPMessage(startLine: first)
+        let parts = first.split(separator: " ", maxSplits: 2).map(String.init)
+        if first.hasPrefix("HTTP/") {
+            message.statusCode = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+        } else if parts.count >= 2 {
+            message.method = parts[0]
+            message.target = parts[1]
+        }
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            message.headers.append((name, value))
+        }
+        return message
+    }
+
+    func serialized(body: Data) -> Data {
+        var out = startLine + "\r\n"
+        var hasLength = false
+        for header in headers {
+            if header.name.lowercased() == "content-length" { hasLength = true }
+            if header.name.lowercased() == "transfer-encoding" { continue }
+            out += "\(header.name): \(header.value)\r\n"
+        }
+        if !hasLength && !body.isEmpty {
+            out += "Content-Length: \(body.count)\r\n"
+        }
+        out += "\r\n"
+        return Data(out.utf8) + body
+    }
+
+    static func simpleResponse(status: Int, body: Data, contentType: String = "text/plain") -> Data {
+        let reason = status == 404 ? "Not Found" : "OK"
+        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n"
+        return Data(head.utf8) + body
+    }
+
+    static func redirectResponse(location: String) -> Data {
+        Data("HTTP/1.1 302 Found\r\nLocation: \(location)\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".utf8)
+    }
+}
+
+protocol ByteReader: AnyObject {
+    var buffered: Data { get set }
+    func readMore() -> Bool
+}
+
+extension ByteReader {
+    func readHeaderBlock() -> String? {
+        let delimiter = Data("\r\n\r\n".utf8)
+        while true {
+            if let range = buffered.range(of: delimiter) {
+                let head = buffered[..<range.lowerBound]
+                buffered = Data(buffered[range.upperBound...])
+                return String(data: head, encoding: .utf8)
+            }
+            if buffered.count > 64 * 1024 { return nil }
+            if !readMore() {
+                return buffered.isEmpty ? nil : String(data: buffered, encoding: .utf8)
+            }
+        }
+    }
+
+    func readExact(_ count: Int) -> Data {
+        while buffered.count < count {
+            if !readMore() { break }
+        }
+        let take = min(count, buffered.count)
+        let out = Data(buffered.prefix(take))
+        buffered = Data(buffered.dropFirst(take))
+        return out
+    }
+
+    func readLine() -> String? {
+        let delimiter = Data("\r\n".utf8)
+        while true {
+            if let range = buffered.range(of: delimiter) {
+                let line = buffered[..<range.lowerBound]
+                buffered = Data(buffered[range.upperBound...])
+                return String(data: line, encoding: .utf8)
+            }
+            if !readMore() { return nil }
+        }
+    }
+
+    func readBody(headers: [(name: String, value: String)]) -> Data {
+        let dict = Dictionary(headers.map { ($0.name.lowercased(), $0.value) },
+                              uniquingKeysWith: { first, _ in first })
+        if (dict["transfer-encoding"] ?? "").lowercased().contains("chunked") {
+            var body = Data()
+            while let line = readLine(),
+                  let size = Int(line.trimmingCharacters(in: .whitespaces), radix: 16) {
+                if size == 0 {
+                    _ = readLine()
+                    break
+                }
+                body.append(readExact(size))
+                _ = readExact(2)
+                if body.count > 8 * 1024 * 1024 { break }
+            }
+            return body
+        }
+        if let lengthText = dict["content-length"], let length = Int(lengthText) {
+            return readExact(min(length, 8 * 1024 * 1024))
+        }
+        // 无长度：读到连接关闭（上游已要求 Connection: close）
+        var body = buffered
+        buffered = Data()
+        while readMore() {
+            body.append(buffered)
+            buffered = Data()
+            if body.count > 8 * 1024 * 1024 { break }
+        }
+        return body
+    }
+}
+
+final class SocketReader: ByteReader {
+    let fd: Int32
+    var buffered: Data = Data()
+    init(fd: Int32) { self.fd = fd }
+    func readMore() -> Bool {
+        var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+        let n = recv(fd, &buffer, buffer.count, 0)
+        guard n > 0 else { return false }
+        buffered.append(contentsOf: buffer[..<n])
+        return true
+    }
+}
+
+final class TLSReader: ByteReader {
+    let tls: TLSConnection
+    var buffered: Data
+    init(tls: TLSConnection, initial: Data = Data()) {
+        self.tls = tls
+        self.buffered = initial
+    }
+    func readMore() -> Bool {
+        guard let data = tls.read(max: 32 * 1024), !data.isEmpty else { return false }
+        buffered.append(data)
+        return true
+    }
+}
+
+// MARK: - SecureTransport 封装
+
+final class TLSConnection: @unchecked Sendable {
+    private let fd: Int32
+    private let isServer: Bool
+    private var context: SSLContext?
+    private var retainedSelf: Unmanaged<TLSConnection>?
+
+    init(fd: Int32, isServer: Bool) {
+        self.fd = fd
+        self.isServer = isServer
+    }
+
+    func startServer(identity: SecIdentity) -> Bool {
+        guard let ctx = SSLNewContext(false, .serverSide, .streamType) else { return false }
+        context = ctx
+        SSLSetCertificate(ctx, [identity] as CFArray)
+        SSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
+        return handshake(ctx)
+    }
+
+    func startClient(host: String) -> Bool {
+        guard let ctx = SSLNewContext(false, .clientSide, .streamType) else { return false }
+        context = ctx
+        SSLSetPeerDomainName(ctx, host, host.utf8.count)
+        SSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
+        return handshake(ctx)
+    }
+
+    private func handshake(_ ctx: SSLContext) -> Bool {
+        retainedSelf = Unmanaged.passRetained(self)
+        SSLSetConnection(ctx, retainedSelf!.toOpaque())
+        SSLSetIOFuncs(ctx, { connection, data, length in
+            let conn = Unmanaged<TLSConnection>.fromOpaque(connection).takeUnretainedValue()
+            let requested = length.pointee
+            let n = recv(conn.fd, data, requested, 0)
+            if n > 0 {
+                length.pointee = n
+                return n == requested ? errSecSuccess : errSSLWouldBlock
+            }
+            length.pointee = 0
+            return n == 0 ? errSSLClosedGraceful : errSSLClosedAbort
+        }, { connection, data, length in
+            let conn = Unmanaged<TLSConnection>.fromOpaque(connection).takeUnretainedValue()
+            let requested = length.pointee
+            let n = send(conn.fd, data, requested, 0)
+            if n > 0 {
+                length.pointee = n
+                return n == requested ? errSecSuccess : errSSLWouldBlock
+            }
+            length.pointee = 0
+            return errSSLClosedAbort
+        })
+        var status: OSStatus = errSSLWouldBlock
+        var attempts = 0
+        while status == errSSLWouldBlock && attempts < 200 {
+            status = SSLHandshake(ctx)
+            attempts += 1
+        }
+        return status == errSecSuccess
+    }
+
+    func read(max: Int) -> Data? {
+        guard let context else { return nil }
+        var buffer = [UInt8](repeating: 0, count: max)
+        var processed = 0
+        let status = SSLRead(context, &buffer, max, &processed)
+        if processed > 0 {
+            return Data(buffer[..<processed])
+        }
+        _ = status
+        return nil
+    }
+
+    @discardableResult
+    func write(_ data: Data) -> Bool {
+        guard let context else { return false }
+        var sent = 0
+        while sent < data.count {
+            var processed = 0
+            let status = data.withUnsafeBytes { raw -> OSStatus in
+                SSLWrite(context, raw.baseAddress!.advanced(by: sent),
+                         data.count - sent, &processed)
+            }
+            if processed > 0 { sent += processed }
+            if status != errSecSuccess && status != errSSLWouldBlock {
+                return sent == data.count
+            }
+            if processed == 0 && status == errSSLWouldBlock {
+                usleep(10_000)
+            }
+        }
+        return true
+    }
+
+    func close() {
+        if let context {
+            SSLClose(context)
+            self.context = nil
+        }
+        retainedSelf?.release()
+        retainedSelf = nil
+    }
+}
+
+// MARK: - JS 脚本（Surge 子集：$request/$response/$done）
+
+enum ScriptRunner {
+    static func run(
+        script: ModuleScript, url: String, status: Int,
+        headers: [(name: String, value: String)], body: String
+    ) -> String? {
+        guard script.code.count <= 200_000,
+              let context = JSContext() else { return nil }
+        var resultBody: String?
+        var doneCalled = false
+        let done: @convention(block) (JSValue?) -> Void = { value in
+            doneCalled = true
+            if let value, value.isObject,
+               let bodyValue = value.objectForKeyedSubscript("body"),
+               bodyValue.isString {
+                resultBody = bodyValue.toString()
+            }
+        }
+        context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
+                                    uniquingKeysWith: { first, _ in first })
+        context.setObject(
+            ["url": url, "method": "GET", "headers": headerDict],
+            forKeyedSubscript: "$request" as NSString)
+        context.setObject(
+            ["status": status, "headers": headerDict, "body": body],
+            forKeyedSubscript: "$response" as NSString)
+        context.exceptionHandler = { _, exception in
+            TunnelLog.log("[mitm] 脚本 \(script.name) 异常：\(exception?.toString() ?? "?")")
+        }
+        context.evaluateScript(script.code)
+        return doneCalled ? resultBody : nil
+    }
+}

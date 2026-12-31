@@ -283,6 +283,9 @@ protocol AgentToolDataSource: Sendable {
     func explainDNS(domain: String, type: String) async throws -> DNSExplainResult
     func queryDNS(domain: String, type: String) async throws -> DNSQueryResult
     func readLogs(source: String, maxLines: Int) async -> (appLog: String, tunnelLog: String)
+    func moduleSummaries() async -> [[String: Any]]
+    func saveModule(id: String, text: String, enable: Bool) async -> [String: Any]
+    func setModuleEnabled(id: String, enabled: Bool) async -> [String: Any]
 
     // 以下写方法仅在用户手动确认 WriteProposal 后由 AgentToolRegistry.confirmProposal 调用
     func applySetMode(_ mode: ProxyMode) async throws
@@ -295,11 +298,11 @@ protocol AgentToolDataSource: Sendable {
     ) async throws
 }
 
-// MARK: - 共用工具注册表（14 个只读工具 + 5 个受控写提案工具，供 MCP 与 App 内 AI 助手共用）
+// MARK: - 共用工具注册表（16 个只读工具 + 5 个受控写提案工具 + 2 个模块写工具，供 MCP 与 App 内 AI 助手共用）
 
 final class AgentToolRegistry: @unchecked Sendable {
     static let allDefinitions: [AgentToolDefinition] = [
-        // --- 只读工具（14 个） ---
+        // --- 只读工具（16 个） ---
         AgentToolDefinition(
             name: "get_connection_status",
             title: "获取连接状态",
@@ -413,6 +416,23 @@ final class AgentToolRegistry: @unchecked Sendable {
             inputSchemaJSON: #"{"type":"object","properties":{"proposal_id":{"type":"string","description":"写提案 ID，例如 chg-1a2b3c4d"}},"required":["proposal_id"],"additionalProperties":false}"#
         ),
 
+        AgentToolDefinition(
+            name: "list_modules",
+            title: "列出改包模块",
+            description: "列出梦屿模块与 MITM 改包状态：模块名、启用状态、URL/Body 改写与脚本数量、MITM 域名、CA 是否已生成、改包开关。写模块前先查，避免重复创建。",
+            scope: .status,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "get_mitm_capture",
+            title: "读取 MITM 抓包记录",
+            description: "读取最近的 MITM 抓包记录（[mitm] 日志：方法、URL、状态、字节、已应用改写、JSON 响应样本脱敏截断）。写去广告模块前先让用户打开目标 App 产生流量，再用本工具看真实接口与广告字段；改完启用后用本工具验证改写是否命中。",
+            scope: .logs,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回条数，默认 60，上限 200"}},"additionalProperties":false}"#
+        ),
+
         // --- 受控写提案工具（5 个：全部必须经预览 + 用户手动确认才生效，绝不静默直写） ---
         AgentToolDefinition(
             name: "propose_set_mode",
@@ -436,7 +456,7 @@ final class AgentToolRegistry: @unchecked Sendable {
             description: "向当前配置 YAML 的 rules 顶部插入一条或多条 Clash 分流规则（如 DOMAIN-SUFFIX,icloud.com,DIRECT），自动走全量语法与配置预检校验并生成 Diff 预览，用户确认后自动备份快照并生效。",
             scope: .writeConfig,
             isWrite: true,
-            inputSchemaJSON: #"{"type":"object","properties":{"rules":{"type":"array","items":{"type":"string"},"description":"待添加的 Clash 规则数组，例如 [\"DOMAIN-SUFFIX,icloud.com,DIRECT\"]"},"reason":{"type":"string","description":"可选变更说明"}},"required":["rules"],"additionalProperties":false}"#
+            inputSchemaJSON: #"{"type":"object","properties":{"rules":{"type":"array","items":{"type":"string"},"description":"待添加的 Clash 规则数组，例如 ["DOMAIN-SUFFIX,icloud.com,DIRECT"]"},"reason":{"type":"string","description":"可选变更说明"}},"required":["rules"],"additionalProperties":false}"#
         ),
         AgentToolDefinition(
             name: "propose_update_config",
@@ -445,6 +465,22 @@ final class AgentToolRegistry: @unchecked Sendable {
             scope: .writeConfig,
             isWrite: true,
             inputSchemaJSON: #"{"type":"object","properties":{"yaml":{"type":"string","description":"完整的目标 Clash YAML 正文"},"name":{"type":"string","description":"可选新配置名称，留空保持原名"},"reason":{"type":"string","description":"可选变更说明"}},"required":["yaml"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "write_module",
+            title: "写改包模块",
+            description: "保存一个梦屿改包模块（Surge 风格子集：[URL Rewrite] reject/reject-dict/reject-array/redirect、[Body Rewrite] json-del/json-set/regex-replace、[Script]+[Script Code 名称] JS 用 $response/$done、[MITM] hostname 清单）。默认保存为未启用草稿；仅当用户在对话中明确要求自动化去广告时才传 enable=true 直接启用（仅 App 内 AI 助手可启用，MCP 调用强制草稿）。启用后需断开重连 VPN 生效，必须如实告诉用户。先用 get_mitm_capture 看真实流量再写，不要凭空编域名。",
+            scope: .writeConfig,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"模块 ID，英文小写加连字符，如 bilibili-adblock"},"text":{"type":"string","description":"模块全文，含 #!name= 与各段"},"enable":{"type":"boolean","description":"是否直接启用，仅用户明确要求自动化时传 true"}},"required":["id","text"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "set_module_enabled",
+            title: "启用/停用模块",
+            description: "启用或停用已保存的改包模块。仅 App 内 AI 助手可执行且需用户明确要求；变更后需断开重连 VPN 生效。",
+            scope: .writeConfig,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"],"additionalProperties":false}"#
         ),
         AgentToolDefinition(
             name: "propose_rollback_config",
@@ -508,6 +544,18 @@ final class AgentToolRegistry: @unchecked Sendable {
         }
 
         do {
+            if name == "write_module" || name == "set_module_enabled" {
+                let payload = try await executeModuleWrite(
+                    name: name, arguments: arguments, caller: caller)
+                let text = encodeJSON(payload)
+                activityLog.record(
+                    caller: caller, toolName: name, arguments: arguments,
+                    outcome: .ok, detail: String(text.prefix(200)),
+                    durationMs: elapsedMs(since: started)
+                )
+                return AgentToolCallResult(
+                    isError: false, text: text, permissionDenied: false)
+            }
             if def.isWrite {
                 let proposal = try await buildWriteProposal(
                     name: name,
@@ -659,6 +707,52 @@ final class AgentToolRegistry: @unchecked Sendable {
             detail: "用户拒绝了变更提案「\(proposal.title)」",
             durationMs: 0
         )
+    }
+
+    // MARK: - 模块写工具（草稿默认未启用；启用仅限 App 内 AI 助手且用户明确要求自动化）
+
+    private func executeModuleWrite(
+        name: String, arguments: [String: Any], caller: ToolCallerKind
+    ) async throws -> [String: Any] {
+        if name == "write_module" {
+            guard let id = (arguments["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+                  let text = arguments["text"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 id 或 text")
+            }
+            let parsed = ModuleEngine.parse(id: id, text: text)
+            if parsed.mitmHostnames.isEmpty
+                && (!parsed.urlRewrites.isEmpty || !parsed.bodyRewrites.isEmpty
+                    || !parsed.scripts.isEmpty) {
+                throw ClashAPIError.invalidPayload(
+                    "模块含改写/脚本但缺 [MITM] hostname 清单，改包不会生效；补上目标域名再保存。")
+            }
+            let requestedEnable = (arguments["enable"] as? Bool) ?? false
+            let enable = requestedEnable && caller == .aiAssistant
+            var result = await dataSource.saveModule(id: id, text: text, enable: enable)
+            result["parseErrors"] = parsed.parseErrors
+            result["mitmHostnames"] = parsed.mitmHostnames
+            if requestedEnable && !enable {
+                result["note"] = "MCP 调用不能直接启用模块，已保存为未启用草稿，请用户在模块页确认启用。"
+            } else if enable {
+                result["note"] = "模块已启用，需断开重连 VPN 后改包生效；重连后让用户打开目标 App，再用 get_mitm_capture 验证。"
+            } else {
+                result["note"] = "模块已保存为未启用草稿，请用户在「工具 → 模块与改包」确认启用后断开重连。"
+            }
+            return result
+        }
+        guard let id = (arguments["id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+              let enabled = arguments["enabled"] as? Bool else {
+            throw ClashAPIError.invalidPayload("缺少必需参数 id 或 enabled")
+        }
+        guard caller == .aiAssistant else {
+            throw ClashAPIError.invalidPayload("MCP 调用不能启用/停用模块，请用户在模块页操作。")
+        }
+        var result = await dataSource.setModuleEnabled(id: id, enabled: enabled)
+        result["note"] = "已\(enabled ? "启用" : "停用")，需断开重连 VPN 生效。"
+        return result
     }
 
     // MARK: - 写提案构造与校验（不产生任何副作用）
@@ -976,6 +1070,23 @@ final class AgentToolRegistry: @unchecked Sendable {
                 "nextStep": pending.isEmpty
                     ? "当前活跃连接未发现未拦截的广告/追踪域名，不要重复提议已拦截规则；可让用户打开目标 App 产生广告流量后再分析。"
                     : "向用户汇报候选与证据，优先高置信项；用户同意后用 propose_add_rules 提交 suggestedRules 预览确认，不要直接宣称已拦截。",
+            ]
+
+        case "list_modules":
+            let items = await dataSource.moduleSummaries()
+            return ["count": items.count, "modules": items]
+
+        case "get_mitm_capture":
+            let limit = clampInt(arguments["limit"], defaultValue: 60, min: 1, max: 200)
+            let logs = await dataSource.readLogs(source: "tunnel", maxLines: 400)
+            let lines = logs.tunnelLog.split(separator: "\n").map(String.init)
+                .filter { $0.contains("[mitm]") }
+            return [
+                "count": min(lines.count, limit),
+                "capture": Array(lines.suffix(limit)),
+                "hint": lines.isEmpty
+                    ? "暂无抓包记录：确认已安装信任 CA、改包开关与模块已启用、断开重连过，并让用户打开目标 App 产生流量。"
+                    : "根据样本里的接口与广告字段写模块，启用后重连再用本工具验证改写命中。",
             ]
 
         case "get_proxy_groups":

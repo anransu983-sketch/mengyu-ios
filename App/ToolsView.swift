@@ -16,6 +16,7 @@ enum MengYuToolCategory: String, CaseIterable, Identifiable {
 
 enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
     case aiAssistant
+    case modules
     case mcp
     case analytics
     case rules
@@ -28,6 +29,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .aiAssistant: return "AI 助手"
+        case .modules: return "模块与改包"
         case .mcp: return "MCP 服务"
         case .analytics: return "流量与连接分析"
         case .rules: return "规则与命中"
@@ -40,6 +42,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
     var subtitle: String {
         switch self {
         case .aiAssistant: return "OpenAI 兼容接口对话与实时网络诊断"
+        case .modules: return "MITM 抓包改包、AI 写模块去广告"
         case .mcp: return "向 Claude Code / Codex / Antigravity 暴露只读工具"
         case .analytics: return "实时速率、活跃连接、出口与域名统计"
         case .rules: return "已加载分流规则与实时命中排行"
@@ -52,6 +55,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
     var icon: String {
         switch self {
         case .aiAssistant: return "sparkles"
+        case .modules: return "puzzlepiece.extension"
         case .mcp: return "network.badge.shield.half.filled"
         case .analytics: return "chart.bar.xaxis"
         case .rules: return "list.bullet.rectangle"
@@ -63,7 +67,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 
     var category: MengYuToolCategory {
         switch self {
-        case .aiAssistant, .mcp: return .aiLink
+        case .aiAssistant, .modules, .mcp: return .aiLink
         case .analytics: return .analytics
         case .rules, .ruleMatch, .dns: return .diagnostics
         case .logs: return .logs
@@ -73,6 +77,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
     var accentColor: Color {
         switch self {
         case .aiAssistant: return .purple
+        case .modules: return .pink
         case .mcp: return .mint
         case .analytics: return .blue
         case .rules: return .indigo
@@ -124,6 +129,8 @@ struct ToolDestinationView: View {
         switch tool {
         case .aiAssistant:
             AIAssistantView(hub: hub, providerStore: aiStore)
+        case .modules:
+            ModulesView()
         case .mcp:
             MCPView(hub: hub)
         case .analytics:

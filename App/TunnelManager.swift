@@ -221,7 +221,7 @@ final class TunnelManager: ObservableObject {
 
         proto.providerBundleIdentifier = extensionBundleID
         proto.serverAddress = "梦屿"
-        proto.providerConfiguration = [
+        var providerConfig: [String: Any] = [
             "configYAML": configYAML,
             "configName": configName,
             "loopbackEnabled": NSNumber(value: loopback),
@@ -229,6 +229,11 @@ final class TunnelManager: ObservableObject {
             "ipcPort": NSNumber(value: SharedState.ipcPort),
             "controllerPort": NSNumber(value: SharedState.controllerPort),
         ]
+        if let mitmPayload = ModuleStore.shared.extensionPayload() {
+            providerConfig["mitmPayload"] = mitmPayload
+            AppLog.log("[连接] MITM 改包已启用，模块载荷 \(mitmPayload.utf8.count) 字节")
+        }
+        proto.providerConfiguration = providerConfig
         manager.protocolConfiguration = proto
         manager.localizedDescription = "梦屿"
         manager.isEnabled = true

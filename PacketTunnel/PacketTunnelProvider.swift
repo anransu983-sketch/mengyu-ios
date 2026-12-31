@@ -21,6 +21,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var platform: PlatformInterface?
     private var bridge: PacketFlowBridge?
     private var ipcServer: LocalIPCServer?
+    private var mitmProxy: MITMProxy?
+    private var mitmEnabled = false
     private let lock = NSLock()
     private let coreQueue = DispatchQueue(
         label: "com.suanran.mengyu.core-start", qos: .userInitiated)
@@ -44,6 +46,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             + "配置字节=\(configBytes) AppGroup=\(SharedState.appGroupAvailable)")
 
         startLocalIPCIfConfigured(providerConfig)
+        startMITMIfConfigured(providerConfig)
 
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -78,6 +81,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason) async {
         breadcrumb("[tunnel] stopTunnel reason=\(reason.rawValue)")
         stopLocalIPC()
+        lock.withLock { mitmProxy }?.stop()
+        lock.withLock { mitmProxy = nil }
         let (service, bridge) = lock.withLock { () -> (ClashBoxService?, PacketFlowBridge?) in
             let s = self.service
             let b = self.bridge
@@ -139,6 +144,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return s
         }
         server?.stop()
+    }
+
+    private func startMITMIfConfigured(_ providerConfig: [String: Any]?) {
+        guard let payloadText = providerConfig?["mitmPayload"] as? String,
+              let data = payloadText.data(using: .utf8),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let caCertB64 = payload["caCert"] as? String,
+              let caKeyB64 = payload["caKey"] as? String,
+              let caCert = Data(base64Encoded: caCertB64),
+              let caKey = Data(base64Encoded: caKeyB64),
+              let moduleItems = payload["modules"] as? [[String: Any]] else {
+            mitmEnabled = false
+            return
+        }
+        let modules = moduleItems.compactMap { item -> MengYuModule? in
+            guard let id = item["id"] as? String,
+                  let text = item["text"] as? String else { return nil }
+            return ModuleEngine.parse(id: id, text: text)
+        }
+        guard !modules.isEmpty else {
+            mitmEnabled = false
+            return
+        }
+        let proxy = MITMProxy(
+            port: SharedState.mitmPort,
+            config: MITMProxy.Configuration(
+                modules: modules,
+                ca: CACertificateMaterial(certificateDER: caCert, privateKeyData: caKey),
+                upstreamPort: SharedState.httpPort))
+        do {
+            try proxy.start()
+            lock.withLock { mitmProxy = proxy }
+            mitmEnabled = true
+            breadcrumb("[tunnel] MITM 改包代理已启动，模块 \(modules.map { $0.name }.joined(separator: ","))")
+        } catch {
+            mitmEnabled = false
+            breadcrumb("[tunnel] MITM 改包代理启动失败，降级直连内核代理：\(error.localizedDescription)")
+        }
     }
 
     // MARK: - 内核启动
@@ -320,15 +363,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = ipv6
         }
 
-        // 本地回环：系统 HTTP/HTTPS 代理指向隧道内本地入站（127.0.0.1:3080）
-        if loopbackEnabled {
+        // 系统 HTTP/HTTPS 代理：MITM 开启时指向改包代理(3099，再转发内核 3080)，
+        // 否则回环开启时指向隧道内本地入站（127.0.0.1:3080）。
+        if loopbackEnabled || mitmEnabled {
+            let proxyPort = mitmEnabled ? Int(SharedState.mitmPort) : SharedState.httpPort
             let proxy = NEProxySettings()
             proxy.httpEnabled = true
             proxy.httpServer = NEProxyServer(
-                address: "127.0.0.1", port: SharedState.httpPort)
+                address: "127.0.0.1", port: proxyPort)
             proxy.httpsEnabled = true
             proxy.httpsServer = NEProxyServer(
-                address: "127.0.0.1", port: SharedState.httpPort)
+                address: "127.0.0.1", port: proxyPort)
             proxy.exceptionList = ["localhost", "127.0.0.1"]
             proxy.matchDomains = [""]
             settings.proxySettings = proxy
