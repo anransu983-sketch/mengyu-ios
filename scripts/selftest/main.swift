@@ -781,6 +781,18 @@ do {
           && AdTrafficAnalyzer.classify(host: "www.adidas.com") == nil)
 }
 
+
+// 多模态附件消息：图片走 image_url 内容数组，纯文本保持字符串
+do {
+    var msg = OpenAIChatMessage(role: .user, content: "分析这个附件")
+    msg.imageDataURLs = ["data:image/jpeg;base64,AAAA"]
+    let obj = msg.toJSONObject()
+    let parts = obj["content"] as? [[String: Any]]
+    check("图片消息内容数组", parts?.count == 2 && parts?.last?["type"] as? String == "image_url")
+    let plain = OpenAIChatMessage(role: .user, content: "你好").toJSONObject()
+    check("纯文本消息不变", plain["content"] as? String == "你好")
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

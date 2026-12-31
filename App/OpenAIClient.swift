@@ -79,10 +79,21 @@ struct OpenAIChatMessage: Sendable {
     var toolCalls: [OpenAIToolCall] = []
     var toolCallID: String?
     var toolName: String?
+    /// 图片/视频帧 data URL（多模态视觉模型）；为空时走纯文本 content。
+    var imageDataURLs: [String] = []
 
     func toJSONObject() -> [String: Any] {
         var obj: [String: Any] = ["role": role.rawValue]
-        if let content {
+        if !imageDataURLs.isEmpty {
+            var parts: [[String: Any]] = []
+            if let content, !content.isEmpty {
+                parts.append(["type": "text", "text": content])
+            }
+            for url in imageDataURLs {
+                parts.append(["type": "image_url", "image_url": ["url": url]])
+            }
+            obj["content"] = parts
+        } else if let content {
             obj["content"] = content
         } else if role == .assistant && !toolCalls.isEmpty {
             obj["content"] = NSNull()

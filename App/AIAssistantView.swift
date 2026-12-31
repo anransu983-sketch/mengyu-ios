@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 // MARK: - 聊天消息模型
 
@@ -21,11 +23,13 @@ struct AIChatBubble: Identifiable, Equatable {
     let id: UUID
     let timestamp: Date
     let kind: Kind
+    var attachment: AIAttachmentMeta?
 
-    init(id: UUID = UUID(), timestamp: Date = Date(), kind: Kind) {
+    init(id: UUID = UUID(), timestamp: Date = Date(), kind: Kind, attachment: AIAttachmentMeta? = nil) {
         self.id = id
         self.timestamp = timestamp
         self.kind = kind
+        self.attachment = attachment
     }
 }
 
@@ -271,6 +275,11 @@ struct AIAssistantView: View {
     @State private var confirmClearChat = false
     @State private var consolidatingMemory = false
     @State private var refreshingBalance = false
+    @State private var pendingAttachment: AIPreparedAttachment?
+    @State private var photoPickerItem: PhotosPickerItem?
+    @State private var showingPhotoPicker = false
+    @State private var showingFileImporter = false
+    @State private var preparingAttachment = false
 
     private let quickPrompts: [String] = [
         "检查当前连接状态、出站模式和扩展内存占用",
@@ -563,13 +572,20 @@ struct AIAssistantView: View {
         case .user(let text):
             HStack {
                 Spacer(minLength: 44)
-                Text(text)
-                    .font(.subheadline)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 14))
-                    .textSelection(.enabled)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if let attachment = bubble.attachment {
+                        attachmentCard(attachment)
+                    }
+                    if !text.isEmpty {
+                        Text(text)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 14))
+                            .textSelection(.enabled)
+                    }
+                }
             }
 
         case .assistant(let text, let reasoning, let usage):
@@ -683,8 +699,76 @@ struct AIAssistantView: View {
         }
     }
 
+    @ViewBuilder
+    private func attachmentCard(_ meta: AIAttachmentMeta) -> some View {
+        HStack(spacing: 8) {
+            if let thumb = AIAttachmentProcessor.loadThumbnail(fileName: meta.thumbFile) {
+                Image(uiImage: thumb)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                Image(systemName: meta.kind == "video" ? "film" : "doc.text")
+                    .font(.title3)
+                    .frame(width: 40, height: 40)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(meta.name)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(meta.detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(8)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+    }
+
     private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        VStack(spacing: 8) {
+            if let pending = pendingAttachment {
+                HStack(spacing: 8) {
+                    attachmentCard(pending.meta)
+                    Button {
+                        pendingAttachment = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !pending.imageDataURLs.isEmpty {
+                        Text("需视觉模型")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.orange)
+                    }
+                }
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                Menu {
+                    Button {
+                        showingPhotoPicker = true
+                    } label: {
+                        Label("图片 / 视频", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("文件（文本/PDF/配置/日志）", systemImage: "doc")
+                    }
+                } label: {
+                    if preparingAttachment {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .disabled(busy || preparingAttachment)
             TextField("向梦屿 AI 助手提问或提议改规则…", text: $inputText, axis: .vertical)
                 .lineLimit(1...4)
                 .padding(.horizontal, 12)
@@ -711,16 +795,74 @@ struct AIAssistantView: View {
                 }
                 .disabled(!canSend)
             }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .photosPicker(isPresented: $showingPhotoPicker, selection: $photoPickerItem,
+                      matching: .any(of: [.images, .videos]))
+        .fileImporter(isPresented: $showingFileImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: false) { result in
+            handleFileImport(result)
+        }
+        .onChange(of: photoPickerItem) { _, item in
+            guard let item else { return }
+            Task { await handlePhotoPick(item) }
+        }
     }
 
     private var canSend: Bool {
-        !busy && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !busy && (!inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || pendingAttachment != nil)
+    }
+
+    private func handlePhotoPick(_ item: PhotosPickerItem) async {
+        preparingAttachment = true
+        defer {
+            preparingAttachment = false
+            photoPickerItem = nil
+        }
+        do {
+            let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+            if isVideo {
+                guard let movie = try await item.loadTransferable(type: PickedMovie.self) else {
+                    throw AIAttachmentError.unreadable("视频读取失败。")
+                }
+                pendingAttachment = try await AIAttachmentProcessor.prepareVideo(
+                    url: movie.url, name: movie.url.lastPathComponent)
+            } else {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    throw AIAttachmentError.unreadable("图片读取失败。")
+                }
+                pendingAttachment = try AIAttachmentProcessor.prepareImage(
+                    data: data, name: "图片.jpg")
+            }
+        } catch {
+            appendBubble(AIChatBubble(kind: .error("附件处理失败：\(error.localizedDescription)")))
+        }
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            preparingAttachment = true
+            Task {
+                defer { preparingAttachment = false }
+                do {
+                    pendingAttachment = try AIAttachmentProcessor.prepareFile(url: url)
+                } catch {
+                    appendBubble(AIChatBubble(kind: .error("附件处理失败：\(error.localizedDescription)")))
+                }
+            }
+        case .failure(let error):
+            appendBubble(AIChatBubble(kind: .error("文件选择失败：\(error.localizedDescription)")))
+        }
     }
 
     private func clearChat() {
+        loadMemoryIfNeeded()
         runningTask?.cancel()
         runningTask = nil
         busy = false
@@ -763,7 +905,11 @@ struct AIAssistantView: View {
                     outputPreview: saved.outputPreview, proposalID: saved.proposalID)
             default: kind = .error(saved.text)
             }
-            return AIChatBubble(id: saved.id, timestamp: saved.timestamp, kind: kind)
+            let meta = saved.attachmentName.map {
+                AIAttachmentMeta(kind: saved.attachmentKind ?? "file", name: $0,
+                                 detail: saved.attachmentDetail ?? "", thumbFile: saved.thumbFile)
+            }
+            return AIChatBubble(id: saved.id, timestamp: saved.timestamp, kind: kind, attachment: meta)
         }
     }
 
@@ -773,6 +919,7 @@ struct AIAssistantView: View {
     }
 
     private func appendBubble(_ bubble: AIChatBubble) {
+        loadMemoryIfNeeded()
         bubbles.append(bubble)
         guard memoryState.retainEnabled else { return }
         var saved = AIPersistedBubble(id: bubble.id, timestamp: bubble.timestamp, kind: "error")
@@ -795,6 +942,12 @@ struct AIAssistantView: View {
         case .error(let text):
             saved.kind = "error"
             saved.text = AIMemoryEngine.cleaned(text, limit: 1000)
+        }
+        if let attachment = bubble.attachment {
+            saved.attachmentName = attachment.name
+            saved.attachmentKind = attachment.kind
+            saved.attachmentDetail = attachment.detail
+            saved.thumbFile = attachment.thumbFile
         }
         memoryState.bubbles.append(saved)
         persistMemory()
@@ -876,8 +1029,10 @@ struct AIAssistantView: View {
     }
 
     private func sendCurrentMessage() {
-        let prompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        let typedPrompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachment = pendingAttachment
+        guard !typedPrompt.isEmpty || attachment != nil else { return }
+        let prompt = typedPrompt.isEmpty ? "分析这个附件" : typedPrompt
         guard let provider = activeProvider, isProviderReady else {
             showingProviderSheet = true
             return
@@ -888,9 +1043,12 @@ struct AIAssistantView: View {
         }
 
         inputText = ""
+        pendingAttachment = nil
         loadMemoryIfNeeded()
-        appendBubble(AIChatBubble(kind: .user(prompt)))
-        appendTurn(role: "user", content: prompt)
+        appendBubble(AIChatBubble(kind: .user(prompt), attachment: attachment?.meta))
+        // 轮次只存附件说明与文件文本，图片不进历史重复发送；本轮请求单独带图。
+        let turnContent = attachment.map { "\(prompt)\n\($0.promptText)" } ?? prompt
+        appendTurn(role: "user", content: turnContent)
         if memoryState.retainEnabled, memoryState.autoLearnEnabled {
             let learned = AIMemoryEngine.extractExplicitMemories(from: prompt)
             if !learned.isEmpty {
@@ -912,7 +1070,11 @@ struct AIAssistantView: View {
                     content: turn.content))
             }
         } else {
-            initialHistory.append(OpenAIChatMessage(role: .user, content: prompt))
+            initialHistory.append(OpenAIChatMessage(role: .user, content: turnContent))
+        }
+        if let attachment, !attachment.imageDataURLs.isEmpty,
+           let lastUserIndex = initialHistory.lastIndex(where: { $0.role == .user }) {
+            initialHistory[lastUserIndex].imageDataURLs = attachment.imageDataURLs
         }
 
         let profileID = provider.id
@@ -1030,7 +1192,9 @@ struct AIAssistantView: View {
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    appendBubble(AIChatBubble(kind: .error(error.localizedDescription)))
+                    let hint = attachment?.imageDataURLs.isEmpty == false
+                        ? "\n（当前模型可能不支持图片/视频帧分析，换视觉模型再试；文件文本不受影响。）" : ""
+                    appendBubble(AIChatBubble(kind: .error(error.localizedDescription + hint)))
                     return
                 }
             }

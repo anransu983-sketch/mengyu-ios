@@ -43,6 +43,10 @@ struct AIPersistedBubble: Identifiable, Codable, Equatable, Sendable {
     var isError: Bool = false
     var outputPreview: String = ""
     var proposalID: String?
+    var attachmentName: String?
+    var attachmentKind: String?
+    var attachmentDetail: String?
+    var thumbFile: String?
 }
 
 struct AIPersistedTurn: Identifiable, Codable, Equatable, Sendable {
