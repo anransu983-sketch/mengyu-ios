@@ -275,10 +275,13 @@ final class TunnelManager: ObservableObject {
         }
         do {
             let data = try await Self.sendMessage(session, payload: Data("log".utf8))
-            guard let data,
-                  let object = try? JSONSerialization.jsonObject(with: data),
+            guard let data else {
+                AppLog.log("[隧道回传] 扩展回了 nil（\(reason)）")
+                return
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: data),
                   let dict = object as? [String: Any] else {
-                AppLog.log("[隧道回传] 扩展回了空/不可解析响应（\(reason)）")
+                AppLog.log("[隧道回传] 扩展回了不可解析响应（\(reason)，\(data.count) 字节）")
                 return
             }
             let status = dict["status"] as? String ?? "?"
