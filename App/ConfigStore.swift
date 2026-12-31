@@ -1,33 +1,309 @@
 import Foundation
 
-/// 配置导入：订阅 URL / 文件 / 粘贴 Clash YAML / 粘贴节点链接。
+/// 单份已保存配置的元数据（正文独立存 `profiles/<id>.yaml`，避免索引文件膨胀）。
+struct ConfigProfile: Identifiable, Codable, Equatable {
+    var id: String
+    var name: String
+    /// 订阅来源地址（仅本地沙盒保存用于一键更新；日志与诊断严禁打印完整地址或 token，仅记 host）。
+    var sourceURL: String?
+    var updatedAt: Date
+    var byteCount: Int
+    var nodeCount: Int
+    var groupCount: Int
+    var fileName: String
+
+    var sourceHost: String? {
+        guard let sourceURL, let url = URL(string: sourceURL) else { return nil }
+        return url.host
+    }
+}
+
+struct ProfileCatalog: Codable, Equatable {
+    var activeID: String?
+    var profiles: [ConfigProfile]
+}
+
+/// 纯 Foundation 多配置仓库（可注入临时目录供 CI selftest 独立验证）。
+struct ProfileRepository {
+    let directory: URL
+
+    init(directory: URL = SharedState.sandboxDirectory.appendingPathComponent("profiles", isDirectory: true)) {
+        self.directory = directory
+    }
+
+    private var indexURL: URL { directory.appendingPathComponent("index.json") }
+
+    func fileURL(for profile: ConfigProfile) -> URL {
+        directory.appendingPathComponent(profile.fileName)
+    }
+
+    private func ensureDirectory() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    func loadCatalog() -> ProfileCatalog {
+        guard let data = try? Data(contentsOf: indexURL) else {
+            return ProfileCatalog(activeID: nil, profiles: [])
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard var catalog = try? decoder.decode(ProfileCatalog.self, from: data) else {
+            return ProfileCatalog(activeID: nil, profiles: [])
+        }
+        // 清理已丢失正文的孤立条目
+        catalog.profiles = catalog.profiles.filter {
+            FileManager.default.fileExists(atPath: fileURL(for: $0).path)
+        }
+        if let activeID = catalog.activeID,
+           !catalog.profiles.contains(where: { $0.id == activeID }) {
+            catalog.activeID = catalog.profiles.first?.id
+        }
+        return catalog
+    }
+
+    func saveCatalog(_ catalog: ProfileCatalog) throws {
+        try ensureDirectory()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(catalog)
+        try data.write(to: indexURL, options: .atomic)
+    }
+
+    func readYAML(for profile: ConfigProfile) -> String? {
+        try? String(contentsOf: fileURL(for: profile), encoding: .utf8)
+    }
+
+    func migrateLegacyIfNeeded(legacyYAML: String?, legacyName: String) -> ProfileCatalog {
+        var catalog = loadCatalog()
+        if !catalog.profiles.isEmpty { return catalog }
+        guard let legacyYAML,
+              !legacyYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return catalog
+        }
+        let name = legacyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let (_, updated) = try? addProfile(
+            name: name.isEmpty ? "默认配置" : name,
+            yaml: legacyYAML,
+            sourceURL: nil,
+            activate: true
+        ) {
+            catalog = updated
+        }
+        return catalog
+    }
+
+    func addProfile(
+        name: String,
+        yaml: String,
+        sourceURL: String?,
+        activate: Bool = true
+    ) throws -> (ConfigProfile, ProfileCatalog) {
+        try ensureDirectory()
+        var catalog = loadCatalog()
+        let id = UUID().uuidString.lowercased()
+        let cleanName = uniqueName(desired: name, existing: catalog.profiles.map(\.name))
+        let report = ConfigInspect.inspect(yaml)
+        let profile = ConfigProfile(
+            id: id,
+            name: cleanName,
+            sourceURL: normalizeSourceURL(sourceURL),
+            updatedAt: Date(),
+            byteCount: yaml.utf8.count,
+            nodeCount: report.proxyCount ?? 0,
+            groupCount: report.groupCount,
+            fileName: "\(id).yaml"
+        )
+        try yaml.write(to: fileURL(for: profile), atomically: true, encoding: .utf8)
+        catalog.profiles.insert(profile, at: 0)
+        if activate || catalog.activeID == nil {
+            catalog.activeID = profile.id
+        }
+        try saveCatalog(catalog)
+        return (profile, catalog)
+    }
+
+    func updateProfile(
+        id: String,
+        name: String,
+        yaml: String,
+        sourceURL: String?
+    ) throws -> (ConfigProfile, ProfileCatalog) {
+        try ensureDirectory()
+        var catalog = loadCatalog()
+        guard let index = catalog.profiles.firstIndex(where: { $0.id == id }) else {
+            throw NSError(
+                domain: "MengYu", code: 20,
+                userInfo: [NSLocalizedDescriptionKey: "找不到要保存的配置，可能已被删除"])
+        }
+        let otherNames = catalog.profiles.enumerated().compactMap { $0.offset == index ? nil : $0.element.name }
+        let cleanName = uniqueName(desired: name, existing: otherNames)
+        let report = ConfigInspect.inspect(yaml)
+        var profile = catalog.profiles[index]
+        profile.name = cleanName
+        profile.sourceURL = normalizeSourceURL(sourceURL)
+        profile.updatedAt = Date()
+        profile.byteCount = yaml.utf8.count
+        profile.nodeCount = report.proxyCount ?? 0
+        profile.groupCount = report.groupCount
+        try yaml.write(to: fileURL(for: profile), atomically: true, encoding: .utf8)
+        catalog.profiles[index] = profile
+        try saveCatalog(catalog)
+        return (profile, catalog)
+    }
+
+    func selectProfile(id: String) throws -> (ConfigProfile, ProfileCatalog) {
+        var catalog = loadCatalog()
+        guard let profile = catalog.profiles.first(where: { $0.id == id }) else {
+            throw NSError(
+                domain: "MengYu", code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "找不到该配置"])
+        }
+        catalog.activeID = profile.id
+        try saveCatalog(catalog)
+        return (profile, catalog)
+    }
+
+    func deleteProfile(id: String) throws -> ProfileCatalog {
+        var catalog = loadCatalog()
+        if let index = catalog.profiles.firstIndex(where: { $0.id == id }) {
+            let removed = catalog.profiles.remove(at: index)
+            try? FileManager.default.removeItem(at: fileURL(for: removed))
+        }
+        if catalog.activeID == id {
+            catalog.activeID = catalog.profiles.first?.id
+        }
+        try saveCatalog(catalog)
+        return catalog
+    }
+
+    private func normalizeSourceURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func uniqueName(desired: String, existing: [String]) -> String {
+        let base = desired.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = base.isEmpty ? "未命名配置" : base
+        let taken = Set(existing)
+        if !taken.contains(root) { return root }
+        var suffix = 2
+        while taken.contains("\(root) \(suffix)") {
+            suffix += 1
+        }
+        return "\(root) \(suffix)"
+    }
+}
+
+/// 配置管理与导入：多份配置持久化保存/切换/编辑/删除，以及订阅 URL / 文件 / 粘贴导入。
 ///
 /// 0.1.2 起配置主存储在主 App 沙盒，App Group 只作镜像；
 /// 连接时经 providerConfiguration 把全文传给隧道扩展。
 /// App Group 权益缺失不再阻断导入与连接。
 @MainActor
 final class ConfigStore: ObservableObject {
+    @Published var profiles: [ConfigProfile] = []
+    @Published var activeProfileID: String?
     @Published var configName: String = SharedState.configName
     @Published var hasConfig: Bool = false
     @Published var busy = false
+    @Published var updatingProfileID: String?
     @Published var message: String?
     @Published var messageIsError = false
-    /// 导入成功计数：导入页观察它自动关闭并刷新主页。
+    /// 导入/保存成功计数：导入页观察它自动关闭并刷新列表。
     @Published var importSuccessCount = 0
     /// 成功/失败反馈计数：界面观察它弹醒目提示，不靠 Form 底部小字。
     @Published var feedbackCount = 0
     /// 最近一次失败的脱敏诊断（复制给开发者排查用，不含订阅地址与节点凭据）。
     @Published var lastDiagnostic: String?
 
+    private let repository = ProfileRepository()
+
+    var activeProfile: ConfigProfile? {
+        guard let activeProfileID else { return profiles.first }
+        return profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first
+    }
+
+    nonisolated static let starterYAMLTemplate = """
+    proxies:
+      - name: 示例节点
+        type: ss
+        server: example.com
+        port: 8388
+        cipher: aes-128-gcm
+        password: replace-with-your-password
+        udp: true
+    proxy-groups:
+      - name: 代理
+        type: select
+        proxies:
+          - 示例节点
+          - DIRECT
+    rules:
+      - MATCH,代理
+    """
+
     init() { refresh() }
 
     func refresh() {
-        configName = SharedState.configName
-        hasConfig = Self.currentYAML() != nil
+        let catalog = repository.migrateLegacyIfNeeded(
+            legacyYAML: Self.legacyRawYAML(),
+            legacyName: SharedState.configName
+        )
+        apply(catalog: catalog, syncMirror: true)
     }
 
-    /// 当前配置全文：沙盒优先，App Group 镜像兜底（0.1.1 旧配置在 Group 里）。
+    private func apply(catalog: ProfileCatalog, syncMirror: Bool) {
+        profiles = catalog.profiles
+        activeProfileID = catalog.activeID ?? catalog.profiles.first?.id
+        if let active = activeProfile,
+           let yaml = repository.readYAML(for: active),
+           !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            configName = active.name
+            hasConfig = true
+            if syncMirror {
+                mirrorActiveYAML(yaml, name: active.name)
+            }
+        } else {
+            configName = ""
+            hasConfig = false
+            if syncMirror {
+                clearActiveMirror()
+            }
+        }
+    }
+
+    private func mirrorActiveYAML(_ yaml: String, name: String) {
+        try? yaml.write(to: SharedState.sandboxConfigURL, atomically: true, encoding: .utf8)
+        if let mirror = SharedState.configFileURL {
+            try? yaml.write(to: mirror, atomically: true, encoding: .utf8)
+        }
+        SharedState.configName = name
+    }
+
+    private func clearActiveMirror() {
+        try? FileManager.default.removeItem(at: SharedState.sandboxConfigURL)
+        if let mirror = SharedState.configFileURL {
+            try? FileManager.default.removeItem(at: mirror)
+        }
+        SharedState.configName = ""
+    }
+
+    /// 当前配置全文：优先从激活配置档案读取，回退沙盒/App Group 镜像。
     nonisolated static func currentYAML() -> String? {
+        let repo = ProfileRepository()
+        let catalog = repo.loadCatalog()
+        if let activeID = catalog.activeID,
+           let active = catalog.profiles.first(where: { $0.id == activeID }),
+           let text = repo.readYAML(for: active),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        return legacyRawYAML()
+    }
+
+    nonisolated private static func legacyRawYAML() -> String? {
         if let text = try? String(contentsOf: SharedState.sandboxConfigURL, encoding: .utf8),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return text
@@ -40,9 +316,183 @@ final class ConfigStore: ObservableObject {
         return nil
     }
 
+    func yamlText(for profile: ConfigProfile) -> String {
+        repository.readYAML(for: profile) ?? ""
+    }
+
+    // MARK: - 配置选择 / 新建 / 编辑 / 删除
+
+    func selectProfile(_ profile: ConfigProfile) {
+        do {
+            let (selected, catalog) = try repository.selectProfile(id: profile.id)
+            apply(catalog: catalog, syncMirror: true)
+            AppLog.log("[配置] 切换配置「\(selected.name)」\(selected.byteCount) 字节，节点 \(selected.nodeCount)")
+            message = "已切换到「\(selected.name)」（若已连接请重连生效）"
+            messageIsError = false
+            lastDiagnostic = nil
+            feedbackCount += 1
+        } catch {
+            fail(error, source: "切换配置", content: nil)
+        }
+    }
+
+    /// 新建并保存配置（支持 Clash YAML 或节点链接，校验失败不落盘）。
+    @discardableResult
+    func createProfile(name: String, rawText: String, sourceURL: String? = nil) -> Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            fail("请先填写配置名称", source: "新建配置", content: nil)
+            return false
+        }
+        let trimmedBody = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty else {
+            fail("配置内容不能为空", source: "新建配置", content: nil)
+            return false
+        }
+        do {
+            let normalized = try Self.normalize(trimmedBody)
+            let (profile, catalog) = try repository.addProfile(
+                name: trimmedName,
+                yaml: normalized.yaml,
+                sourceURL: sourceURL,
+                activate: true
+            )
+            apply(catalog: catalog, syncMirror: true)
+            AppLog.log("[配置] 新建保存「\(profile.name)」\(profile.byteCount) 字节，节点 \(profile.nodeCount)")
+            var text = "已保存新配置「\(profile.name)」"
+            if profile.nodeCount > 0 { text += "，\(profile.nodeCount) 个节点" }
+            if let blocker = ConfigInspect.inspect(normalized.yaml).connectBlocker {
+                text += "（提示：\(blocker)）"
+            }
+            message = text
+            messageIsError = false
+            lastDiagnostic = nil
+            importSuccessCount += 1
+            feedbackCount += 1
+            return true
+        } catch {
+            fail(error, source: "新建配置", content: trimmedBody)
+            return false
+        }
+    }
+
+    /// 保存修改后的已有配置（拒绝空内容、HTML 或非 Clash JSON，避免误覆盖写坏）。
+    @discardableResult
+    func saveEditedProfile(id: String, name: String, yamlText: String, sourceURL: String?) -> Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            fail("配置名称不能为空", source: "编辑配置", content: nil)
+            return false
+        }
+        let trimmedBody = yamlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty else {
+            fail("配置内容不能为空", source: "编辑配置", content: nil)
+            return false
+        }
+        guard trimmedBody.utf8.count <= Self.maxFileBytes else {
+            fail(ImportError.fileTooLarge(trimmedBody.utf8.count), source: "编辑配置", content: nil)
+            return false
+        }
+        let inspected = ConfigInspect.inspect(trimmedBody)
+        let finalYAML: String
+        switch inspected.format {
+        case .clashYAML:
+            finalYAML = yamlText
+        case .linkList, .base64:
+            do {
+                finalYAML = try Self.normalize(trimmedBody).yaml
+            } catch {
+                fail(error, source: "编辑配置", content: trimmedBody)
+                return false
+            }
+        case .singboxJSON, .jsonUnknown, .html, .unknown:
+            fail(ImportError.unrecognized, source: "编辑配置", content: trimmedBody)
+            return false
+        }
+
+        do {
+            let (updated, catalog) = try repository.updateProfile(
+                id: id,
+                name: trimmedName,
+                yaml: finalYAML,
+                sourceURL: sourceURL
+            )
+            apply(catalog: catalog, syncMirror: true)
+            AppLog.log(
+                "[配置] 编辑保存「\(updated.name)」\(updated.byteCount) 字节，"
+                + "节点 \(updated.nodeCount)，策略组 \(updated.groupCount)")
+            var text = "已保存修改「\(updated.name)」"
+            if updated.nodeCount > 0 { text += "（\(updated.nodeCount) 个节点）" }
+            if let blocker = ConfigInspect.inspect(finalYAML).connectBlocker {
+                text += "。注意：\(blocker)"
+            } else if updated.id == activeProfileID {
+                text += "，若已连接请重连生效"
+            }
+            message = text
+            messageIsError = false
+            lastDiagnostic = nil
+            feedbackCount += 1
+            return true
+        } catch {
+            fail(error, source: "编辑配置", content: nil)
+            return false
+        }
+    }
+
+    func deleteProfile(_ profile: ConfigProfile) {
+        do {
+            let catalog = try repository.deleteProfile(id: profile.id)
+            apply(catalog: catalog, syncMirror: true)
+            AppLog.log("[配置] 删除配置「\(profile.name)」剩余 \(catalog.profiles.count) 份")
+            message = "已删除配置「\(profile.name)」"
+            messageIsError = false
+            lastDiagnostic = nil
+            feedbackCount += 1
+        } catch {
+            fail(error, source: "删除配置", content: nil)
+        }
+    }
+
+    /// 刷新单份来自订阅 URL 的配置（失败不覆盖原正文）。
+    func refreshSubscription(profile: ConfigProfile) async {
+        guard let rawURL = profile.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: rawURL),
+              url.scheme == "http" || url.scheme == "https" else {
+            fail("该配置没有有效的订阅 URL", source: "更新订阅", content: nil)
+            return
+        }
+        updatingProfileID = profile.id
+        busy = true
+        defer {
+            updatingProfileID = nil
+            busy = false
+        }
+        AppLog.log("[配置] 开始刷新订阅「\(profile.name)」host=\(url.host ?? "?")")
+        do {
+            let normalized = try await Self.fetchAndNormalizeSubscription(url)
+            let (updated, catalog) = try repository.updateProfile(
+                id: profile.id,
+                name: profile.name,
+                yaml: normalized.yaml,
+                sourceURL: rawURL
+            )
+            apply(catalog: catalog, syncMirror: true)
+            AppLog.log("[配置] 订阅刷新成功「\(updated.name)」\(updated.byteCount) 字节，节点 \(updated.nodeCount)")
+            var text = "已更新「\(updated.name)」"
+            if updated.nodeCount > 0 { text += "，\(updated.nodeCount) 个节点" }
+            if updated.id == activeProfileID { text += "，重连后生效" }
+            message = text
+            messageIsError = false
+            lastDiagnostic = nil
+            feedbackCount += 1
+        } catch {
+            fail(error, source: "更新订阅", content: nil)
+        }
+    }
+
     // MARK: - 订阅 URL
 
-    func importSubscription(urlString: String) async {
+    func importSubscription(urlString: String, customName: String? = nil) async {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), url.scheme == "http" || url.scheme == "https" else {
             fail("订阅地址不是合法的 http(s) URL", source: "订阅URL", content: trimmed)
@@ -52,20 +502,27 @@ final class ConfigStore: ObservableObject {
         defer { busy = false }
         AppLog.log("[导入] 开始订阅下载 host=\(url.host ?? "?") AppGroup=\(SharedState.appGroupAvailable)")
         do {
-            let text = try await Self.downloadSubscription(url)
-            AppLog.log("[导入] 下载完成 \(text.utf8.count) 字节，\(ConfigInspect.inspect(text).summary)，首行类型=\(Self.classifyFirstLine(text))")
-            do {
-                try save(normalized: try Self.normalize(text), name: url.host ?? "订阅")
-            } catch let error as ImportError where error.isUnrecognizedContent {
-                // 内容识别不了：多半机场按 UA/flag 返回了别的格式，带 flag=clashmeta 重试一次
-                guard let retryURL = Self.urlAddingClashFlag(url) else { throw error }
-                AppLog.log("[导入] 内容未识别，带 flag=clashmeta 重试")
-                let retryText = try await Self.downloadSubscription(retryURL)
-                AppLog.log("[导入] 重试下载完成 \(retryText.utf8.count) 字节，\(ConfigInspect.inspect(retryText).summary)，首行类型=\(Self.classifyFirstLine(retryText))")
-                try save(normalized: try Self.normalize(retryText), name: url.host ?? "订阅")
-            }
+            let normalized = try await Self.fetchAndNormalizeSubscription(url)
+            let chosenName = customName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = (chosenName?.isEmpty == false) ? chosenName! : (url.host ?? "订阅")
+            try saveImported(normalized: normalized, name: finalName, sourceURL: trimmed)
         } catch {
             fail(error, source: "订阅URL", content: nil)
+        }
+    }
+
+    nonisolated private static func fetchAndNormalizeSubscription(_ url: URL) async throws -> Normalized {
+        let text = try await downloadSubscription(url)
+        AppLog.log("[导入] 下载完成 \(text.utf8.count) 字节，\(ConfigInspect.inspect(text).summary)，首行类型=\(classifyFirstLine(text))")
+        do {
+            return try normalize(text)
+        } catch let error as ImportError where error.isUnrecognizedContent {
+            // 内容识别不了：多半机场按 UA/flag 返回了别的格式，带 flag=clashmeta 重试一次
+            guard let retryURL = urlAddingClashFlag(url) else { throw error }
+            AppLog.log("[导入] 内容未识别，带 flag=clashmeta 重试")
+            let retryText = try await downloadSubscription(retryURL)
+            AppLog.log("[导入] 重试下载完成 \(retryText.utf8.count) 字节，\(ConfigInspect.inspect(retryText).summary)，首行类型=\(classifyFirstLine(retryText))")
+            return try normalize(retryText)
         }
     }
 
@@ -110,9 +567,11 @@ final class ConfigStore: ObservableObject {
 
     // MARK: - 粘贴 / 文件
 
-    func importPasted(_ text: String) {
+    func importPasted(_ text: String, customName: String? = nil) {
         AppLog.log("[导入] 开始粘贴导入 \(text.utf8.count) 字节，首行类型=\(Self.classifyFirstLine(text))")
-        importText(text, name: "粘贴导入", source: "粘贴")
+        let trimmed = customName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = (trimmed?.isEmpty == false) ? trimmed! : "粘贴导入"
+        importText(text, name: finalName, source: "粘贴")
     }
 
     /// 文件导入（fileImporter / 其他 App 分享打开）：与粘贴走同一条解析链，
@@ -143,7 +602,7 @@ final class ConfigStore: ObservableObject {
 
     private func importText(_ text: String, name: String, source: String) {
         do {
-            try save(normalized: try Self.normalize(text), name: name)
+            try saveImported(normalized: try Self.normalize(text), name: name, sourceURL: nil)
         } catch {
             fail(error, source: source, content: text)
         }
@@ -151,21 +610,20 @@ final class ConfigStore: ObservableObject {
 
     // MARK: - 落盘
 
-    private func save(normalized: Normalized, name: String) throws {
-        // 沙盒主存：永远可写，写失败才是真失败
-        try normalized.yaml.write(
-            to: SharedState.sandboxConfigURL, atomically: true, encoding: .utf8)
-        // App Group 镜像：最佳努力，失败不阻断
-        if let mirror = SharedState.configFileURL {
-            try? normalized.yaml.write(to: mirror, atomically: true, encoding: .utf8)
-        }
-        SharedState.configName = name
+    private func saveImported(normalized: Normalized, name: String, sourceURL: String?) throws {
+        let (profile, catalog) = try repository.addProfile(
+            name: name,
+            yaml: normalized.yaml,
+            sourceURL: sourceURL,
+            activate: true
+        )
+        apply(catalog: catalog, syncMirror: true)
         AppLog.log(
-            "[导入] 保存成功「\(name)」\(normalized.yaml.utf8.count) 字节"
+            "[导入] 保存成功「\(profile.name)」\(profile.byteCount) 字节"
             + "，节点 \(normalized.nodeCount)，跳过 \(normalized.skipped.count)"
+            + "，共 \(catalog.profiles.count) 份配置"
             + "，路径=沙盒\(SharedState.appGroupAvailable ? "+AppGroup镜像" : "（AppGroup不可用）")")
-        refresh()
-        var text = "已导入配置「\(name)」"
+        var text = "已导入并保存配置「\(profile.name)」"
         if normalized.nodeCount > 0 { text += "，\(normalized.nodeCount) 个节点" }
         if !normalized.skipped.isEmpty {
             let schemes = Array(Set(normalized.skipped)).sorted().joined(separator: "/")

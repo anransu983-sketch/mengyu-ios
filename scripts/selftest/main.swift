@@ -231,6 +231,35 @@ check("保留MATCH规则", injectedNoGeo.contains("MATCH,示例"))
 let injectedWithGeo = ConfigInjector.inject(userYAML: geoYAML, loopbackEnabled: false, geodata: .all)
 check("有geodata时保留GEOIP CN", injectedWithGeo.contains("GEOIP,CN,DIRECT"))
 
+// 13. ProfileRepository：迁移旧配置、多份保存/重名去重、编辑更新、切换、删除
+do {
+    let testDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mengyu-selftest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: testDir) }
+    let repo = ProfileRepository(directory: testDir)
+    let migrated = repo.migrateLegacyIfNeeded(legacyYAML: yamlSample, legacyName: "旧配置")
+    check("旧配置迁移", migrated.profiles.count == 1 && migrated.profiles[0].name == "旧配置")
+    check("旧配置自动激活", migrated.activeID == migrated.profiles[0].id)
+
+    let (added, afterAdd) = try! repo.addProfile(
+        name: "旧配置", yaml: multiYAML, sourceURL: "https://example.com/sub", activate: true)
+    check("重名自动编号", added.name == "旧配置 2", added.name)
+    check("多份并存", afterAdd.profiles.count == 2 && afterAdd.activeID == added.id)
+    check("节点计数写入元数据", added.nodeCount == 2 && added.sourceHost == "example.com")
+
+    let (edited, afterEdit) = try! repo.updateProfile(
+        id: added.id, name: "自建主力", yaml: yamlSample, sourceURL: nil)
+    check("编辑更新名称与正文", edited.name == "自建主力" && edited.nodeCount == 1 && edited.sourceURL == nil)
+    check("编辑后读回一致", repo.readYAML(for: edited) == yamlSample && afterEdit.profiles.count == 2)
+
+    let firstID = migrated.profiles[0].id
+    let (switched, afterSwitch) = try! repo.selectProfile(id: firstID)
+    check("切换配置", switched.id == firstID && afterSwitch.activeID == firstID)
+
+    let afterDelete = try! repo.deleteProfile(id: firstID)
+    check("删除当前配置自动回退", afterDelete.profiles.count == 1 && afterDelete.activeID == added.id)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

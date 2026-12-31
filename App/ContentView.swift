@@ -6,21 +6,89 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var tunnel = TunnelManager()
     @StateObject private var store = ConfigStore()
+    @State private var selectedTab = 0
     @State private var loopback = SharedState.loopbackEnabled
     @State private var showingImport = false
-    @State private var showingLog = false
     @State private var showingNoConfigAlert = false
+    @State private var editingActiveProfile: ConfigProfile?
 
     var body: some View {
+        TabView(selection: $selectedTab) {
+            homeTab
+                .tabItem {
+                    Label("首页", systemImage: "house.fill")
+                }
+                .tag(0)
+
+            ProfilesView(store: store, showingImport: $showingImport)
+                .tabItem {
+                    Label("配置", systemImage: "slider.horizontal.3")
+                }
+                .tag(1)
+
+            LogView(tunnel: tunnel)
+                .tabItem {
+                    Label("日志", systemImage: "doc.text")
+                }
+                .tag(2)
+        }
+        .alert("先导入或新建配置", isPresented: $showingNoConfigAlert) {
+            Button("去导入") { showingImport = true }
+            Button("去配置页") { selectedTab = 1 }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("还没有配置。导入订阅 URL、配置文件，或在「配置」页新建保存后，再打开连接。")
+        }
+        .fullScreenCover(isPresented: $showingImport) {
+            ImportView(store: store)
+        }
+        .fullScreenCover(item: $editingActiveProfile) { profile in
+            ProfileEditorView(store: store, profile: profile)
+        }
+        .alert("连接不了", isPresented: Binding(
+            get: { tunnel.alertMessage != nil },
+            set: { if !$0 { tunnel.alertMessage = nil } }
+        )) {
+            Button("去配置页") {
+                tunnel.alertMessage = nil
+                selectedTab = 1
+            }
+            Button("好", role: .cancel) { tunnel.alertMessage = nil }
+        } message: {
+            Text(tunnel.alertMessage ?? "")
+        }
+        .onAppear { store.refresh() }
+        .onOpenURL { url in
+            // 从「文件」App / 其他 App 分享打开的配置文件
+            if url.isFileURL {
+                AppLog.log("[导入] 分享打开文件 ext=\(url.pathExtension)")
+                store.importFile(at: url)
+                selectedTab = 1
+            }
+        }
+    }
+
+    private var homeTab: some View {
         NavigationStack {
             List {
                 Section {
-                    HStack {
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 10, height: 10)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(statusText).font(.headline)
-                            Text(store.hasConfig
-                                 ? "配置：\(store.configName.isEmpty ? "未命名" : store.configName)"
-                                 : "还没有配置，先导入订阅或节点")
+                            HStack(spacing: 8) {
+                                Text(statusText)
+                                    .font(.headline)
+                                if tunnel.status == .connected, let connectedDate = tunnel.connectedDate {
+                                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                                        Text(Self.formatDuration(from: connectedDate, to: context.date))
+                                            .font(.subheadline.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            Text(activeProfileSubtitle)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             if !SharedState.coreVersion.isEmpty {
@@ -34,7 +102,6 @@ struct ContentView: View {
                             get: { tunnel.isOn },
                             set: { value in
                                 if value && !store.hasConfig {
-                                    // 无配置不吞点击：弹提示并直达导入页
                                     showingNoConfigAlert = true
                                 } else {
                                     Task {
@@ -49,6 +116,8 @@ struct ContentView: View {
                         ))
                         .labelsHidden()
                     }
+                    .padding(.vertical, 4)
+
                     if let error = tunnel.lastError {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
@@ -64,12 +133,40 @@ struct ContentView: View {
                     }
                 }
 
-                Section("配置") {
-                    Button {
-                        showingImport = true
-                    } label: {
-                        Label(store.hasConfig ? "重新导入配置" : "导入订阅 / 节点 / YAML",
-                              systemImage: "square.and.arrow.down")
+                Section("当前配置") {
+                    if let active = store.activeProfile {
+                        Button {
+                            selectedTab = 1
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(active.name)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text("\(active.nodeCount) 节点 · \(active.groupCount) 策略组 · \(ProfilesView.formatBytes(active.byteCount))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("共 \(store.profiles.count) 份")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        Button {
+                            editingActiveProfile = active
+                        } label: {
+                            Label("修改编辑当前配置", systemImage: "pencil")
+                        }
+                    } else {
+                        Button {
+                            showingImport = true
+                        } label: {
+                            Label("导入订阅 / 节点 / YAML", systemImage: "square.and.arrow.down")
+                        }
                     }
                 }
 
@@ -85,48 +182,25 @@ struct ContentView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-
-                Section {
-                    Button {
-                        showingLog = true
-                    } label: {
-                        Label("日志", systemImage: "doc.text")
-                    }
-                }
             }
             .navigationTitle("梦屿")
-            .alert("先导入订阅/节点", isPresented: $showingNoConfigAlert) {
-                Button("去导入") { showingImport = true }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("还没有配置。导入订阅 URL、配置文件或粘贴节点后，再打开连接。")
-            }
-            .fullScreenCover(isPresented: $showingImport) {
-                ImportView(store: store)
-            }
-            .sheet(isPresented: $showingLog) {
-                LogView(tunnel: tunnel)
-            }
-            .alert("连接不了", isPresented: Binding(
-                get: { tunnel.alertMessage != nil },
-                set: { if !$0 { tunnel.alertMessage = nil } }
-            )) {
-                Button("去重新导入") {
-                    tunnel.alertMessage = nil
-                    showingImport = true
-                }
-                Button("好", role: .cancel) { tunnel.alertMessage = nil }
-            } message: {
-                Text(tunnel.alertMessage ?? "")
-            }
-            .onAppear { store.refresh() }
-            .onOpenURL { url in
-                // 从「文件」App / 其他 App 分享打开的配置文件
-                if url.isFileURL {
-                    AppLog.log("[导入] 分享打开文件 ext=\(url.pathExtension)")
-                    store.importFile(at: url)
-                }
-            }
+        }
+    }
+
+    private var activeProfileSubtitle: String {
+        if let active = store.activeProfile {
+            return "配置：\(active.name)"
+        }
+        return store.hasConfig
+            ? "配置：\(store.configName.isEmpty ? "未命名" : store.configName)"
+            : "还没有配置，先在配置页导入或新建"
+    }
+
+    private var statusDotColor: Color {
+        switch tunnel.status {
+        case .connected: return .green
+        case .connecting, .reasserting, .disconnecting: return .orange
+        default: return .secondary.opacity(0.5)
         }
     }
 
@@ -140,6 +214,14 @@ struct ContentView: View {
         case .invalid: return "未连接"
         @unknown default: return "未知状态"
         }
+    }
+
+    private static func formatDuration(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
     }
 }
 
@@ -156,7 +238,9 @@ struct ImportView: View {
     @ObservedObject var store: ConfigStore
     @Environment(\.dismiss) private var dismiss
     @State private var urlString = ""
+    @State private var urlCustomName = ""
     @State private var pasted = ""
+    @State private var pastedCustomName = ""
     @State private var showingFileImporter = false
     @State private var showingErrorAlert = false
 
@@ -168,10 +252,16 @@ struct ImportView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    Button(store.busy ? "下载中…" : "下载并导入") {
-                        Task { await store.importSubscription(urlString: urlString) }
+                    TextField("配置名称（可选，留空取域名）", text: $urlCustomName)
+                    Button(store.busy ? "下载中…" : "下载并保存配置") {
+                        Task {
+                            await store.importSubscription(
+                                urlString: urlString,
+                                customName: urlCustomName
+                            )
+                        }
                     }
-                    .disabled(store.busy || urlString.isEmpty)
+                    .disabled(store.busy || urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Section("从文件导入") {
                     Button {
@@ -179,16 +269,19 @@ struct ImportView: View {
                     } label: {
                         Label("选择配置文件", systemImage: "doc.badge.plus")
                     }
-                    Text("支持 Clash YAML、节点链接列表、base64 订阅文件（.yaml / .yml / .txt / .conf / .json，上限 10MB）。配置名取文件名。")
+                    Text("支持 Clash YAML、节点链接列表、base64 订阅文件（.yaml / .yml / .txt / .conf / .json，上限 10MB）。配置名取文件名并独立保存。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
                 Section("粘贴节点链接或 Clash YAML") {
+                    TextField("配置名称（可选，默认「粘贴导入」）", text: $pastedCustomName)
                     TextEditor(text: $pasted)
                         .frame(minHeight: 140)
                         .font(.system(.footnote, design: .monospaced))
-                    Button("导入粘贴内容") {
-                        store.importPasted(pasted)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button("导入并保存配置") {
+                        store.importPasted(pasted, customName: pastedCustomName)
                     }
                     .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -211,7 +304,7 @@ struct ImportView: View {
             }
             .navigationTitle("导入配置")
             .onChange(of: store.importSuccessCount) { _, _ in
-                // 导入成功自动关闭导入页，主页横幅显示结果
+                // 导入成功自动关闭导入页，配置页与主页显示结果
                 dismiss()
             }
             .onChange(of: store.feedbackCount) { _, _ in

@@ -18,6 +18,7 @@ import WidgetKit
 @MainActor
 final class TunnelManager: ObservableObject {
     @Published var status: NEVPNStatus = .invalid
+    @Published var connectedDate: Date?
     @Published var lastError: String?
     /// 连接前预检拦截提示（ContentView 弹窗展示）。
     @Published var alertMessage: String?
@@ -94,6 +95,7 @@ final class TunnelManager: ObservableObject {
                     .providerBundleIdentifier == SharedState.tunnelBundleID
             }
             status = manager?.connection.status ?? .invalid
+            connectedDate = status == .connected ? manager?.connection.connectedDate : nil
             let existing = managers.map {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?
                     .providerBundleIdentifier ?? "?"
@@ -214,6 +216,7 @@ final class TunnelManager: ObservableObject {
             return
         }
         status = connection.status
+        connectedDate = connection.status == .connected ? (connection.connectedDate ?? Date()) : nil
         AppLog.log("[连接] 状态变化：\(Self.statusName(connection.status))")
         WidgetCenter.shared.reloadAllTimelines()
         switch connection.status {
