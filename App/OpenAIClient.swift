@@ -223,6 +223,18 @@ enum OpenAIClient {
         return try decodeModelList(data)
     }
 
+    /// 已知纯文本模型（发图片只会报错）：DeepSeek 全系（vl 除外）等。
+    static func isLikelyTextOnlyModel(_ model: String) -> Bool {
+        let name = model.lowercased()
+        if name.contains("vl") || name.contains("vision")
+            || name.contains("gpt-4o") || name.contains("gpt-5")
+            || name.contains("claude") || name.contains("gemini") {
+            return false
+        }
+        return name.contains("deepseek") || name.contains("qwen3-coder")
+            || name.contains("glm-4") && !name.contains("v")
+    }
+
     static func chatCompletion(
         baseURL: String,
         apiKey: String,
@@ -242,8 +254,21 @@ enum OpenAIClient {
             throw OpenAIClientError.invalidBaseURL
         }
 
+        // 纯文本模型收到图片会整轮报错或断连：剥掉图片，换成文字说明让模型如实回应。
+        var effectiveMessages = messages
+        if isLikelyTextOnlyModel(cleanModel),
+           effectiveMessages.contains(where: { !$0.imageDataURLs.isEmpty }) {
+            effectiveMessages = effectiveMessages.map { message in
+                var copy = message
+                if !copy.imageDataURLs.isEmpty {
+                    copy.imageDataURLs = []
+                    copy.content += "\n（用户附带了图片/视频帧，但当前模型不支持视觉，图片未发送；请如实说明看不到图片，并基于工具数据继续。）"
+                }
+                return copy
+            }
+        }
         let bodyData = try buildChatRequestBody(
-            model: cleanModel, messages: messages, tools: tools, temperature: temperature)
+            model: cleanModel, messages: effectiveMessages, tools: tools, temperature: temperature)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 90
@@ -251,11 +276,26 @@ enum OpenAIClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = bodyData
 
-        let (data, response) = try await session.data(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw OpenAIClientError.httpError(http.statusCode, extractAPIError(data))
+        // VPN 断开重连会杀掉在途请求（network connection was lost），自动重试两次。
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw OpenAIClientError.httpError(http.statusCode, extractAPIError(data))
+                }
+                return try decodeChatReply(data)
+            } catch let error as URLError
+            where [.networkConnectionLost, .cannotConnectToHost,
+                   .notConnectedToInternet, .timedOut].contains(error.code) {
+                lastError = error
+                if attempt < 2 {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(attempt + 1) * 1_500_000_000)
+                }
+            }
         }
-        return try decodeChatReply(data)
+        throw lastError ?? OpenAIClientError.invalidBaseURL
     }
 
     /// 按服务商真实接口查询服务端余额（支持 DeepSeek / OpenRouter / 硅基流动 / 常见中转计费接口，不支持时如实说明）。
