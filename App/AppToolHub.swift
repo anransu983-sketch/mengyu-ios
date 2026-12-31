@@ -66,8 +66,11 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
 
     func activeProfileDetail() async -> ActiveProfileDetail? {
         await MainActor.run {
-            guard let store, let active = store.activeProfile,
-                  let yaml = store.yaml(for: active) else {
+            guard let store, let active = store.activeProfile else {
+                return nil
+            }
+            let yaml = store.yamlText(for: active)
+            guard !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return nil
             }
             return ActiveProfileDetail(id: active.id, name: active.name, yaml: yaml)
