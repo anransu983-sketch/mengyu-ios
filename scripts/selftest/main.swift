@@ -260,6 +260,58 @@ do {
     check("删除当前配置自动回退", afterDelete.profiles.count == 1 && afterDelete.activeID == added.id)
 }
 
+// 14. LocalIPCServer：只监听 127.0.0.1、强制 Bearer 鉴权、返回状态与日志快照
+do {
+    let secret = "selftest-ipc-token-0110"
+    let server = LocalIPCServer(port: 0, secret: secret) {
+        LocalIPCServer.Snapshot(
+            status: "running",
+            coreVersion: "v1.19.35-clash.2",
+            log: "[tunnel] selftest ok"
+        )
+    }
+    try! server.start()
+    defer { server.stop() }
+    check("LocalIPC绑定端口", server.boundPort > 0, "port=\(server.boundPort)")
+
+    func syncGet(path: String, auth: String?) -> (Int, Data) {
+        let url = URL(string: "http://127.0.0.1:\(server.boundPort)\(path)")!
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3
+        if let auth { req.setValue(auth, forHTTPHeaderField: "Authorization") }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
+        let sem = DispatchSemaphore(value: 0)
+        var statusCode = -1
+        var body = Data()
+        session.dataTask(with: req) { data, resp, _ in
+            statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            body = data ?? Data()
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 4)
+        session.invalidateAndCancel()
+        return (statusCode, body)
+    }
+
+    let (noAuthCode, _) = syncGet(path: "/status", auth: nil)
+    check("LocalIPC无令牌拒绝", noAuthCode == 403, "code=\(noAuthCode)")
+
+    let (badAuthCode, _) = syncGet(path: "/status", auth: "Bearer wrong-token")
+    check("LocalIPC错令牌拒绝", badAuthCode == 403, "code=\(badAuthCode)")
+
+    let (okCode, okBody) = syncGet(path: "/status", auth: "Bearer \(secret)")
+    let json = (try? JSONSerialization.jsonObject(with: okBody)) as? [String: String]
+    check("LocalIPC鉴权通过", okCode == 200, "code=\(okCode)")
+    check("LocalIPC返回快照",
+          json?["status"] == "running"
+          && json?["coreVersion"] == "v1.19.35-clash.2"
+          && json?["log"] == "[tunnel] selftest ok"
+          && json?["channel"] == "loopback-ipc",
+          "\(json ?? [:])")
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

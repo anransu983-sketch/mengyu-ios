@@ -1,24 +1,25 @@
 import Foundation
 import NetworkExtension
+import Security
 import WidgetKit
 
-/// 主 App 侧 VPN 管理：装载/保存隧道配置、起停、状态观察、失败原因抓取。
+/// 主 App 侧 VPN 管理：装载/保存隧道配置、起停、状态观察、首连瞬断单次重试、失败原因与日志抓取。
 ///
 /// 0.1.2 起连接时把配置全文 + 名称 + 回环开关经 providerConfiguration
 /// 传给隧道扩展，App Group 缺失也能连接；App Group 镜像只是兜底通道。
 ///
-/// 0.1.4：连接失败不再静默——
-/// - providerBundleIdentifier 运行时从 PlugIns 里的实际 appex 读，不写死
-///   （签名工具可能改 bundle ID，写死会导致扩展拉不起来且无日志）；
-/// - NEVPNStatusDidChange 全状态记日志，断开后 fetchLastDisconnectError
-///   记日志并在主页红色显示中文原因；
-/// - 连接后/失败后 sendProviderMessage 向扩展拉日志，扩展没跑起来
-///   明确记「扩展无响应」；
-/// - 连接前配置预检（ConfigInspect），格式不对/没节点弹窗明示。
+/// 0.1.10：
+/// - 覆盖安装后首连常因系统残留旧扩展会话缓存 0 秒弹回 NEVPNConnectionErrorDomain 12，
+///   识别 2.5 秒内首连错误 12 瞬断后自动等待 0.6 秒重载偏好并最多重试一次（绝不死循环）；
+/// - 重签环境下 sendProviderMessage 可能被系统直接回 nil，新增 127.0.0.1 本地回环 IPC
+///   自动兜底通道（每次连接经 providerConfiguration 下发随机 Bearer 令牌，令牌绝不进日志），
+///   确保无 App Group 时也能稳定回传隧道日志与内核版本。
 @MainActor
 final class TunnelManager: ObservableObject {
     @Published var status: NEVPNStatus = .invalid
     @Published var connectedDate: Date?
+    @Published var coreVersion: String = SharedState.coreVersion
+    @Published var isRetryingStaleSession = false
     @Published var lastError: String?
     /// 连接前预检拦截提示（ContentView 弹窗展示）。
     @Published var alertMessage: String?
@@ -29,9 +30,23 @@ final class TunnelManager: ObservableObject {
     private var connectAttemptAt: Date?
     private var sawConnecting = false
     private var userStopped = false
+    /// 覆盖装后首连瞬断自动重试门闩：每次用户主动点击连接最多自动重试 1 次。
+    private var staleSessionRetryUsed = false
+    /// 本地回环 IPC 鉴权令牌与端口（仅存内存与系统受保护的 providerConfiguration，绝不打日志）。
+    private var ipcSecret: String?
+    private var ipcPort: UInt16 = SharedState.ipcPort
 
     /// 运行时发现的隧道扩展 bundle ID（读不到时回退写死值）。
     private(set) lazy var extensionBundleID: String = Self.discoverExtensionBundleID()
+
+    /// 绕过系统 HTTP 代理的本地回环 URLSession（确保 127.0.0.1 直连扩展，不被 NEProxySettings 劫持）。
+    private static let loopbackSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 3
+        config.timeoutIntervalForResource = 4
+        return URLSession(configuration: config)
+    }()
 
     init() {
         observer = NotificationCenter.default.addObserver(
@@ -49,7 +64,9 @@ final class TunnelManager: ObservableObject {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
-    var isOn: Bool { status == .connected || status == .connecting || status == .reasserting }
+    var isOn: Bool {
+        isRetryingStaleSession || status == .connected || status == .connecting || status == .reasserting
+    }
 
     // MARK: - 扩展 bundle ID 发现
 
@@ -96,6 +113,7 @@ final class TunnelManager: ObservableObject {
             }
             status = manager?.connection.status ?? .invalid
             connectedDate = status == .connected ? manager?.connection.connectedDate : nil
+            syncIPCConfigFromManager()
             let existing = managers.map {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?
                     .providerBundleIdentifier ?? "?"
@@ -109,9 +127,22 @@ final class TunnelManager: ObservableObject {
                     "[连接] 注意：已有配置的扩展 ID=\(proto.providerBundleIdentifier ?? "nil")"
                     + " 与实际 appex=\(wanted) 不一致，连接时将改写")
             }
+            if status == .connected {
+                scheduleExtensionLogFetch(after: 0.5, reason: "启动已连接")
+            }
         } catch {
             lastError = "读取 VPN 配置失败：\(ConfigStore.friendlyErrorText(error))"
             AppLog.log("[连接] 读取 VPN 配置失败：\(Self.describe(error))")
+        }
+    }
+
+    private func syncIPCConfigFromManager() {
+        let cfg = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let secret = cfg?["ipcSecret"] as? String, !secret.isEmpty {
+            ipcSecret = secret
+        }
+        if let port = (cfg?["ipcPort"] as? NSNumber)?.uint16Value, port > 0 {
+            ipcPort = port
         }
     }
 
@@ -121,6 +152,7 @@ final class TunnelManager: ObservableObject {
         lastError = nil
         if !enabled {
             userStopped = true
+            isRetryingStaleSession = false
             connectAttemptAt = nil
             AppLog.log("[连接] 用户断开")
             manager?.connection.stopVPNTunnel()
@@ -143,6 +175,8 @@ final class TunnelManager: ObservableObject {
         }
         userStopped = false
         sawConnecting = false
+        staleSessionRetryUsed = false
+        isRetryingStaleSession = false
         connectAttemptAt = Date()
         AppLog.log(
             "[连接] 开始连接「\(configName)」配置 \(configYAML.utf8.count) 字节，"
@@ -160,7 +194,7 @@ final class TunnelManager: ObservableObject {
             lastError = "VPN 操作失败：\(Self.friendlyVPNError(error))"
             AppLog.log("[连接] VPN 操作失败：\(Self.describe(error))")
             connectAttemptAt = nil
-            await fetchDisconnectErrorAndExtensionLog()
+            await fetchDisconnectErrorAndExtensionLog(attemptDuration: nil)
         }
     }
 
@@ -171,12 +205,18 @@ final class TunnelManager: ObservableObject {
         let manager = self.manager ?? NETunnelProviderManager()
         let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
             ?? NETunnelProviderProtocol()
+        let secret = Self.generateSessionSecret()
+        ipcSecret = secret
+        ipcPort = SharedState.ipcPort
+
         proto.providerBundleIdentifier = extensionBundleID
         proto.serverAddress = "梦屿"
         proto.providerConfiguration = [
             "configYAML": configYAML,
             "configName": configName,
             "loopbackEnabled": NSNumber(value: loopback),
+            "ipcSecret": secret,
+            "ipcPort": NSNumber(value: SharedState.ipcPort),
         ]
         manager.protocolConfiguration = proto
         manager.localizedDescription = "梦屿"
@@ -186,12 +226,14 @@ final class TunnelManager: ObservableObject {
             AppLog.log("[连接] saveToPreferences 成功（带配置全文 \(configYAML.utf8.count) 字节）")
         } catch {
             // 配置太大时 providerConfiguration 可能超偏好上限：
-            // 退回只传名称/开关，扩展读 App Group 镜像配置。
+            // 退回只传名称/开关/IPC 令牌，扩展读 App Group 镜像配置。
             AppLog.log(
                 "[连接] 带全文保存 VPN 偏好失败（\(Self.describe(error))），退回镜像通道")
             proto.providerConfiguration = [
                 "configName": configName,
                 "loopbackEnabled": NSNumber(value: loopback),
+                "ipcSecret": secret,
+                "ipcPort": NSNumber(value: SharedState.ipcPort),
             ]
             manager.protocolConfiguration = proto
             try await manager.saveToPreferences()
@@ -223,41 +265,89 @@ final class TunnelManager: ObservableObject {
         case .connecting, .reasserting:
             sawConnecting = true
         case .connected:
+            isRetryingStaleSession = false
             connectAttemptAt = nil
+            lastError = nil
             AppLog.log("[连接] 已连接")
-            scheduleExtensionLogFetch(after: 2, reason: "已连接")
+            scheduleExtensionLogFetch(after: 1.5, reason: "已连接")
         case .disconnected, .invalid:
-            let wasAttempt = connectAttemptAt != nil
+            let attemptStartedAt = connectAttemptAt
             connectAttemptAt = nil
-            if wasAttempt, !userStopped {
+            if let attemptStartedAt, !userStopped {
+                let elapsed = Date().timeIntervalSince(attemptStartedAt)
                 AppLog.log(
-                    "[连接] 连接尝试失败弹回（见过 connecting=\(sawConnecting)），抓取失败原因")
-                Task { await fetchDisconnectErrorAndExtensionLog() }
+                    "[连接] 连接尝试失败弹回（见过 connecting=\(sawConnecting)，耗时 \(String(format: "%.2f", elapsed))s），抓取失败原因")
+                Task { await fetchDisconnectErrorAndExtensionLog(attemptDuration: elapsed) }
             }
         default:
             break
         }
     }
 
-    /// 断开/失败后：fetchLastDisconnectError + 向扩展拉日志，两样都记。
-    func fetchDisconnectErrorAndExtensionLog() async {
+    /// 断开/失败后：抓取断开原因；若符合「覆盖装后首连 2.5 秒内错误 12 瞬断」特征则自动重试 1 次。
+    func fetchDisconnectErrorAndExtensionLog(attemptDuration: TimeInterval?) async {
+        var disconnectError: Error?
         if let connection = manager?.connection {
-            let error = await withCheckedContinuation { (continuation: CheckedContinuation<Error?, Never>) in
+            disconnectError = await withCheckedContinuation { (continuation: CheckedContinuation<Error?, Never>) in
                 connection.fetchLastDisconnectError { continuation.resume(returning: $0) }
             }
-            if let error {
+            if let error = disconnectError {
                 AppLog.log("[连接] 断开原因：\(Self.describe(error))")
-                if !userStopped {
-                    lastError = "连接失败：\(Self.friendlyVPNError(error))"
-                }
             } else {
                 AppLog.log("[连接] 断开原因：系统未提供（fetchLastDisconnectError 为空）")
-                if !userStopped, lastError == nil {
-                    lastError = "连接失败，系统没给原因；看日志页 App 段最后一截，或把日志发给开发者"
-                }
             }
         } else {
             AppLog.log("[连接] 无 manager，抓不到断开原因")
+        }
+
+        if let attemptDuration,
+           let nsError = disconnectError as NSError?,
+           nsError.domain == "NEVPNConnectionErrorDomain",
+           nsError.code == 12,
+           attemptDuration < 2.5,
+           !staleSessionRetryUsed,
+           !userStopped,
+           let manager {
+            staleSessionRetryUsed = true
+            isRetryingStaleSession = true
+            AppLog.log(
+                "[连接] 检测到首连瞬断（错误 12，耗时 \(String(format: "%.2f", attemptDuration))s，"
+                + "多为覆盖装后系统旧扩展会话缓存），0.6 秒后自动重载偏好并重试一次")
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !userStopped, status != .connected, status != .connecting else {
+                isRetryingStaleSession = false
+                return
+            }
+            do {
+                try await manager.loadFromPreferences()
+                if !manager.isEnabled {
+                    manager.isEnabled = true
+                    try await manager.saveToPreferences()
+                    try await manager.loadFromPreferences()
+                }
+                sawConnecting = false
+                connectAttemptAt = Date()
+                try manager.connection.startVPNTunnel()
+                AppLog.log("[连接] 自动重试 startVPNTunnel 已调用")
+                scheduleExtensionLogFetch(after: 3, reason: "自动重试后")
+                return
+            } catch {
+                isRetryingStaleSession = false
+                connectAttemptAt = nil
+                AppLog.log("[连接] 自动重试失败：\(Self.describe(error))")
+                lastError = "连接失败（自动重试仍失败）：\(Self.friendlyVPNError(error))"
+                await fetchExtensionLog(reason: "重试失败后")
+                return
+            }
+        }
+
+        isRetryingStaleSession = false
+        if let error = disconnectError {
+            if !userStopped {
+                lastError = "连接失败：\(Self.friendlyVPNError(error))"
+            }
+        } else if !userStopped, lastError == nil {
+            lastError = "连接失败，系统没给原因；看日志页 App 段最后一截，或把日志发给开发者"
         }
         await fetchExtensionLog(reason: "失败后")
     }
@@ -269,44 +359,84 @@ final class TunnelManager: ObservableObject {
         }
     }
 
-    /// sendProviderMessage 向扩展要状态+日志；扩展没跑起来明确记无响应。
-    /// 拉到的隧道日志写入沙盒 tunnel.log，日志页「隧道」段能看到。
+    /// 优先用 sendProviderMessage，若系统返回 nil/失败则自动切 127.0.0.1 本地回环 IPC 通道拉状态+日志。
     func fetchExtensionLog(reason: String) async {
-        guard let session = manager?.connection as? NETunnelProviderSession else {
-            AppLog.log("[隧道回传] 无隧道会话（\(reason)），扩展无响应")
+        // 通道 1：NETunnelProviderSession.sendProviderMessage
+        if let session = manager?.connection as? NETunnelProviderSession {
+            do {
+                let data = try await Self.sendMessage(session, payload: Data("log".utf8))
+                if let data,
+                   let object = try? JSONSerialization.jsonObject(with: data),
+                   let dict = object as? [String: Any] {
+                    applyExtensionPayload(dict, reason: reason, defaultChannel: "provider-message")
+                    return
+                }
+                if let data {
+                    AppLog.log("[隧道回传] sendProviderMessage 回了不可解析数据（\(reason)，\(data.count) 字节），尝试本地回环通道")
+                } else {
+                    AppLog.log("[隧道回传] sendProviderMessage 回了 nil（\(reason)），尝试本地回环通道")
+                }
+            } catch {
+                AppLog.log("[隧道回传] sendProviderMessage 异常（\(reason)）：\(Self.describe(error))，尝试本地回环通道")
+            }
+        }
+
+        // 通道 2：本地回环 HTTP IPC（127.0.0.1:<ipcPort>/status，Bearer 鉴权）
+        if let dict = await fetchViaLoopbackIPC(reason: reason) {
+            applyExtensionPayload(dict, reason: reason, defaultChannel: "loopback-ipc")
             return
         }
+        AppLog.log("[隧道回传] 两条通道均未拿到扩展日志（\(reason)，当前状态=\(Self.statusName(status))）")
+    }
+
+    private func fetchViaLoopbackIPC(reason: String) async -> [String: Any]? {
+        if ipcSecret == nil {
+            syncIPCConfigFromManager()
+        }
+        guard let secret = ipcSecret, !secret.isEmpty else {
+            AppLog.log("[隧道回传] 本地回环通道无会话令牌（\(reason)）")
+            return nil
+        }
+        guard let url = URL(string: "http://127.0.0.1:\(ipcPort)/status") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 3
+        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
         do {
-            let data = try await Self.sendMessage(session, payload: Data("log".utf8))
-            guard let data else {
-                AppLog.log("[隧道回传] 扩展回了 nil（\(reason)）")
-                return
+            let (data, response) = try await Self.loopbackSession.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                AppLog.log("[隧道回传] 本地回环通道 HTTP \(http.statusCode)（\(reason)）")
+                return nil
             }
             guard let object = try? JSONSerialization.jsonObject(with: data),
                   let dict = object as? [String: Any] else {
-                AppLog.log("[隧道回传] 扩展回了不可解析响应（\(reason)，\(data.count) 字节）")
-                return
+                AppLog.log("[隧道回传] 本地回环通道返回不可解析 JSON（\(reason)，\(data.count) 字节）")
+                return nil
             }
-            let status = dict["status"] as? String ?? "?"
-            let core = dict["coreVersion"] as? String ?? "?"
-            let log = dict["log"] as? String ?? ""
-            AppLog.log("[隧道回传] 扩展响应（\(reason)）status=\(status) 内核=\(core) 日志 \(log.count) 字")
-            if !log.isEmpty {
-                let file = SharedState.sandboxLogURL
-                let stamp = ISO8601DateFormatter().string(from: Date())
-                let block = "\n[\(stamp)] [隧道回传 \(reason)]\n\(log)\n"
-                if let handle = try? FileHandle(forWritingTo: file) {
-                    defer { try? handle.close() }
-                    _ = try? handle.seekToEnd()
-                    try? handle.write(contentsOf: Data(block.utf8))
-                } else {
-                    try? Data(block.utf8).write(to: file)
-                }
-            }
+            return dict
         } catch {
-            AppLog.log(
-                "[隧道回传] 扩展无响应（\(reason)）：\(Self.describe(error))。"
-                + "扩展进程可能没拉起来（bundle ID/权益/签名）或已崩溃退出")
+            AppLog.log("[隧道回传] 本地回环通道不可达（\(reason)）：\(Self.describe(error))")
+            return nil
+        }
+    }
+
+    private func applyExtensionPayload(_ dict: [String: Any], reason: String, defaultChannel: String) {
+        let status = dict["status"] as? String ?? "?"
+        let core = dict["coreVersion"] as? String ?? "?"
+        let log = dict["log"] as? String ?? ""
+        let channel = dict["channel"] as? String ?? defaultChannel
+        if !core.isEmpty, core != "?" {
+            coreVersion = core
+            SharedState.coreVersion = core
+        }
+        AppLog.log(
+            "[隧道回传] 扩展响应（\(reason)，通道=\(channel)）"
+            + "status=\(status) 内核=\(core) 日志 \(log.count) 字")
+        if !log.isEmpty {
+            let file = SharedState.sandboxLogURL
+            let stamp = ISO8601DateFormatter().string(from: Date())
+            let header = "[\(stamp)] [隧道回传 \(reason) 通道=\(channel) status=\(status) 内核=\(core)]\n"
+            try? Data((header + log + "\n").utf8).write(to: file, options: .atomic)
         }
     }
 
@@ -324,14 +454,22 @@ final class TunnelManager: ObservableObject {
                 if gate.claim() { continuation.resume(throwing: error) }
                 return
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
                 if gate.claim() {
                     continuation.resume(throwing: NSError(
                         domain: "MengYu", code: 10,
-                        userInfo: [NSLocalizedDescriptionKey: "等扩展响应超时（5 秒）"]))
+                        userInfo: [NSLocalizedDescriptionKey: "等扩展响应超时（2.5 秒）"]))
                 }
             }
         }
+    }
+
+    nonisolated private static func generateSessionSecret() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
     }
 
     // MARK: - 文案

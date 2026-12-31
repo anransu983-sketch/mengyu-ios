@@ -91,8 +91,8 @@ struct ContentView: View {
                             Text(activeProfileSubtitle)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            if !SharedState.coreVersion.isEmpty {
-                                Text("内核：\(SharedState.coreVersion)")
+                            if !tunnel.coreVersion.isEmpty {
+                                Text("内核：\(tunnel.coreVersion)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -197,6 +197,7 @@ struct ContentView: View {
     }
 
     private var statusDotColor: Color {
+        if tunnel.isRetryingStaleSession { return .orange }
         switch tunnel.status {
         case .connected: return .green
         case .connecting, .reasserting, .disconnecting: return .orange
@@ -205,6 +206,7 @@ struct ContentView: View {
     }
 
     private var statusText: String {
+        if tunnel.isRetryingStaleSession { return "自动重试连接中…" }
         switch tunnel.status {
         case .connected: return "已连接"
         case .connecting: return "连接中…"

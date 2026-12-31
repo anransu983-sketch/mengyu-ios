@@ -20,6 +20,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var service: ClashBoxService?
     private var platform: PlatformInterface?
     private var bridge: PacketFlowBridge?
+    private var ipcServer: LocalIPCServer?
     private let lock = NSLock()
     private let coreQueue = DispatchQueue(
         label: "com.suanran.mengyu.core-start", qos: .userInitiated)
@@ -36,10 +37,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration
         let configBytes = (providerConfig?["configYAML"] as? String)?.utf8.count ?? -1
+        let safeKeys = (providerConfig?.keys.sorted() ?? []).map { $0 == "ipcSecret" ? "ipcSecret(已脱敏)" : $0 }
         breadcrumb(
             "[tunnel] startTunnel 进入 bundle=\(Bundle.main.bundleIdentifier ?? "?") "
-            + "providerConfiguration键=\(providerConfig?.keys.sorted() ?? []) "
+            + "providerConfiguration键=\(safeKeys) "
             + "配置字节=\(configBytes) AppGroup=\(SharedState.appGroupAvailable)")
+
+        startLocalIPCIfConfigured(providerConfig)
 
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -66,12 +70,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "[tunnel] 启动失败 \(nsError.domain) \(nsError.code)："
                 + "\(error.localizedDescription)")
             SharedState.tunnelRunning = false
+            stopLocalIPC()
             throw error
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason) async {
         breadcrumb("[tunnel] stopTunnel reason=\(reason.rawValue)")
+        stopLocalIPC()
         let (service, bridge) = lock.withLock { () -> (ClashBoxService?, PacketFlowBridge?) in
             let s = self.service
             let b = self.bridge
@@ -98,8 +104,41 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "status": status,
             "coreVersion": ClashVersion(),
             "log": TunnelLog.snapshot(),
+            "channel": "provider-message",
         ]
         completionHandler?(try? JSONSerialization.data(withJSONObject: payload))
+    }
+
+    private func startLocalIPCIfConfigured(_ providerConfig: [String: Any]?) {
+        stopLocalIPC()
+        guard let secret = providerConfig?["ipcSecret"] as? String, !secret.isEmpty else {
+            return
+        }
+        let portNum = (providerConfig?["ipcPort"] as? NSNumber)?.uint16Value ?? SharedState.ipcPort
+        let server = LocalIPCServer(port: portNum, secret: secret) { [weak self] in
+            let status = self?.lock.withLock { self?.service?.status() } ?? "starting"
+            return LocalIPCServer.Snapshot(
+                status: status,
+                coreVersion: ClashVersion(),
+                log: TunnelLog.snapshot()
+            )
+        }
+        do {
+            try server.start()
+            lock.withLock { self.ipcServer = server }
+            breadcrumb("[tunnel] 本地回环 IPC 已监听 127.0.0.1:\(server.boundPort)")
+        } catch {
+            breadcrumb("[tunnel] 本地回环 IPC 启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func stopLocalIPC() {
+        let server = lock.withLock { () -> LocalIPCServer? in
+            let s = self.ipcServer
+            self.ipcServer = nil
+            return s
+        }
+        server?.stop()
     }
 
     // MARK: - 内核启动

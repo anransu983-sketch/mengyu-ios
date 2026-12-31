@@ -86,6 +86,7 @@ enum SharedState {
 
     static let httpPort = 3080
     static let socksPort = 3090
+    static let ipcPort: UInt16 = 3091
     static let loopbackAddress = "10.7.0.1"
 
     // MARK: - 运行状态（扩展写，主 App 与小组件读）
@@ -96,8 +97,14 @@ enum SharedState {
     }
 
     static var coreVersion: String {
-        get { defaults?.string(forKey: "coreVersion") ?? "" }
-        set { defaults?.set(newValue, forKey: "coreVersion") }
+        get {
+            if let value = defaults?.string(forKey: "coreVersion"), !value.isEmpty { return value }
+            return UserDefaults.standard.string(forKey: "coreVersion") ?? ""
+        }
+        set {
+            defaults?.set(newValue, forKey: "coreVersion")
+            UserDefaults.standard.set(newValue, forKey: "coreVersion")
+        }
     }
 
     // MARK: - 日志（App Group 优先，沙盒兜底）
@@ -127,7 +134,7 @@ enum SharedState {
     }
 
     static func readLog() -> String {
-        // App Group 日志与本进程沙盒日志都读，合并展示（沙盒那份可能是降级期写的）
+        // App Group 日志与本进程沙盒回传日志都读，优先展示有效内容
         var parts: [String] = []
         if let url = logFileURL,
            let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
@@ -135,7 +142,7 @@ enum SharedState {
         }
         if logFileURL == nil,
            let text = try? String(contentsOf: sandboxLogURL, encoding: .utf8), !text.isEmpty {
-            parts.append("[日志降级] App Group 不可用，以下为主 App 沙盒日志，隧道日志不在内\n" + text)
+            parts.append(text)
         }
         return parts.joined(separator: "\n")
     }
