@@ -192,6 +192,45 @@ check("inspect 链接列表", linkReport.format == .linkList && linkReport.proxy
 check("inspect html", ConfigInspect.inspect(html).format == .html)
 check("inspect base64", ConfigInspect.inspect(folded).format == .base64)
 
+// 12. ConfigInjector：未预置 GeoData 时清理 GEOIP(非LAN)/GEOSITE/IP-ASN 与 DNS geosite/geoip
+let geoYAML = """
+geodata-mode: true
+dns:
+  enable: true
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    geosite:
+      - gfw
+  fake-ip-filter:
+    - '*.lan'
+    - 'geosite:cn'
+proxies:
+  - name: 示例
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: placeholder
+rules:
+  - DOMAIN-SUFFIX,google.com,示例
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - GEOSITE,cn,DIRECT
+  - IP-ASN,13335,DIRECT
+  - MATCH,示例
+"""
+let injectedNoGeo = ConfigInjector.inject(userYAML: geoYAML, loopbackEnabled: false, geodata: .none)
+check("保留GEOIP LAN", injectedNoGeo.contains("GEOIP,LAN,DIRECT,no-resolve"))
+check("剔除GEOIP CN", !injectedNoGeo.contains("GEOIP,CN,DIRECT"))
+check("剔除GEOSITE", !injectedNoGeo.contains("GEOSITE,cn,DIRECT"))
+check("剔除IP-ASN", !injectedNoGeo.contains("IP-ASN,13335,DIRECT"))
+check("关闭fallback geoip", injectedNoGeo.contains("geoip: false") && !injectedNoGeo.contains("geoip: true"))
+check("剔除fake-ip geosite", !injectedNoGeo.contains("geosite:cn") && injectedNoGeo.contains("*.lan"))
+check("保留MATCH规则", injectedNoGeo.contains("MATCH,示例"))
+let injectedWithGeo = ConfigInjector.inject(userYAML: geoYAML, loopbackEnabled: false, geodata: .all)
+check("有geodata时保留GEOIP CN", injectedWithGeo.contains("GEOIP,CN,DIRECT"))
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

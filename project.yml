@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.1.7"
-    CURRENT_PROJECT_VERSION: "8"
+    MARKETING_VERSION: "0.1.8"
+    CURRENT_PROJECT_VERSION: "9"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Manual
@@ -74,14 +74,60 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.suanran.mengyu
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        REMOVE_HEADERS_FROM_EMBEDDED_FRAMEWORKS: true
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
         OTHER_LDFLAGS:
           - "-Wl,-sectcreate,__TEXT,__entitlements,$(SRCROOT)/App/MengYu.entitlements"
     dependencies:
+      - target: Clash
+        embed: true
       - target: PacketTunnel
         embed: true
       - target: MengYuWidget
         embed: true
       - sdk: NetworkExtension.framework
+  Clash:
+    type: framework
+    platform: iOS
+    sources:
+      - path: ClashCore
+    settings:
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: true
+          STRIP_INSTALLED_PRODUCT: true
+          STRIP_STYLE: non-global
+      base:
+        PRODUCT_NAME: Clash
+        PRODUCT_BUNDLE_IDENTIFIER: com.suanran.mengyu.core
+        GENERATE_INFOPLIST_FILE: true
+        DEFINES_MODULE: true
+        MODULEMAP_FILE: ClashCore/module.modulemap
+        SKIP_INSTALL: true
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        CLASH_CORE_ARCHIVE: $(SRCROOT)/Vendor/Clash.xcframework/ios-arm64/Clash.framework/Clash
+        OTHER_LDFLAGS:
+          - -Wl,-force_load,$(CLASH_CORE_ARCHIVE)
+          - -lresolv
+    preBuildScripts:
+      - name: Copy Clash core public headers
+        shell: /bin/sh
+        script: |
+          set -eu
+          src="$SRCROOT/Vendor/Clash.xcframework/ios-arm64/Clash.framework/Headers"
+          dst="$TARGET_BUILD_DIR/$PUBLIC_HEADERS_FOLDER_PATH"
+          mkdir -p "$dst"
+          for h in ref.h Clash.objc.h Universe.objc.h Clash.h; do
+            cp -f "$src/$h" "$dst/$h"
+          done
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(PUBLIC_HEADERS_FOLDER_PATH)/ref.h
+          - $(TARGET_BUILD_DIR)/$(PUBLIC_HEADERS_FOLDER_PATH)/Clash.objc.h
+          - $(TARGET_BUILD_DIR)/$(PUBLIC_HEADERS_FOLDER_PATH)/Universe.objc.h
+          - $(TARGET_BUILD_DIR)/$(PUBLIC_HEADERS_FOLDER_PATH)/Clash.h
   PacketTunnel:
     type: app-extension
     platform: iOS
@@ -107,6 +153,9 @@ targets:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
     settings:
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.suanran.mengyu.tunnel
         LD_RUNPATH_SEARCH_PATHS:
@@ -114,13 +163,11 @@ targets:
           - "@executable_path/Frameworks"
           - "@executable_path/../../Frameworks"
         OTHER_LDFLAGS:
-          - -lresolv
           - "-Wl,-sectcreate,__TEXT,__entitlements,$(SRCROOT)/PacketTunnel/PacketTunnel.entitlements"
     dependencies:
-      # mihomo 内核静态 xcframework，由 scripts/fetch-core.sh 下载校验后放入 Vendor/
-      - framework: Vendor/Clash.xcframework
+      # 对齐上游 Clash-Client：内核通过动态框架 Clash.framework 共享，不静态塞进扩展二进制
+      - target: Clash
         embed: false
-        link: true
       - sdk: NetworkExtension.framework
   MengYuWidget:
     type: app-extension
