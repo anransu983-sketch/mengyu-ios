@@ -592,8 +592,8 @@ typealias SSLContextRef = UnsafeMutableRawPointer
 typealias SSLReadFunc = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutablePointer<Int>) -> OSStatus
 typealias SSLWriteFunc = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer, UnsafeMutablePointer<Int>) -> OSStatus
 
-@_silgen_name("SSLNewContext")
-func stSSLNewContext(_ isDatagram: Bool, _ side: Int32, _ type: Int32) -> SSLContextRef?
+@_silgen_name("SSLCreateContext")
+func stSSLCreateContext(_ allocator: UnsafeRawPointer?, _ side: Int32, _ type: Int32) -> SSLContextRef?
 @_silgen_name("SSLSetIOFuncs")
 @discardableResult
 func stSSLSetIOFuncs(_ ctx: SSLContextRef, _ read: SSLReadFunc, _ write: SSLWriteFunc) -> OSStatus
@@ -635,7 +635,7 @@ final class TLSConnection: @unchecked Sendable {
 
     func startServer(identity: SecIdentity) -> Bool {
         // kSSLServerSide = 0, kSSLStreamType = 0
-        guard let ctx = stSSLNewContext(false, 0, 0) else { return false }
+        guard let ctx = stSSLCreateContext(nil, 0, 0) else { return false }
         context = ctx
         stSSLSetCertificate(ctx, [identity] as CFArray)
         stSSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
@@ -644,7 +644,7 @@ final class TLSConnection: @unchecked Sendable {
 
     func startClient(host: String) -> Bool {
         // kSSLClientSide = 1
-        guard let ctx = stSSLNewContext(false, 1, 0) else { return false }
+        guard let ctx = stSSLCreateContext(nil, 1, 0) else { return false }
         context = ctx
         host.withCString { cString in
             _ = stSSLSetPeerDomainName(ctx, cString, host.utf8.count)
