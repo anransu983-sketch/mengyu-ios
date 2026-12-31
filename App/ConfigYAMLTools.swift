@@ -87,7 +87,7 @@ enum ConfigYAMLTools {
         return ValidationOutcome(
             normalizedYAML: normalized.yaml,
             summary: report.summary,
-            nodeCount: report.proxyCount,
+            nodeCount: report.proxyCount ?? 0,
             groupCount: report.groupCount,
             byteCount: normalized.yaml.utf8.count
         )
@@ -285,7 +285,7 @@ final class ConfigSnapshotStore: @unchecked Sendable {
             reason: reason,
             createdAt: Date(),
             byteCount: yaml.utf8.count,
-            nodeCount: report.proxyCount,
+            nodeCount: report.proxyCount ?? 0,
             groupCount: report.groupCount,
             fileName: fileName
         )
