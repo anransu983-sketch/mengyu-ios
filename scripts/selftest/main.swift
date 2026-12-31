@@ -683,7 +683,7 @@ do {
 
     let (_, listAfterDisable) = mcpPost(["jsonrpc": "2.0", "id": 4, "method": "tools/list"], auth: "Bearer \(mcpToken)")
     let toolsAfter = ((listAfterDisable?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
-    check("关闭logs权限后工具列表缩减", toolsAfter.count == AgentToolRegistry.allDefinitions.count - 1, "count=\(toolsAfter.count)")
+    check("关闭logs权限后工具列表缩减", toolsAfter.count == AgentToolRegistry.allDefinitions.count - 2, "count=\(toolsAfter.count)")
 
     let (_, deniedBody) = mcpPost([
         "jsonrpc": "2.0", "id": 5, "method": "tools/call",

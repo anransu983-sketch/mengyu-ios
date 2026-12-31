@@ -211,7 +211,10 @@ enum ModuleEngine {
 
     static func hostnameMatches(_ host: String, patterns: [String]) -> Bool {
         let h = host.lowercased()
-        for raw in patterns {
+        // 否定项优先：-safe.example.com 应压过 *.example.com
+        let ordered = patterns.filter { $0.hasPrefix("-") }
+            + patterns.filter { !$0.hasPrefix("-") }
+        for raw in ordered {
             var pattern = raw.lowercased()
             var negate = false
             if pattern.hasPrefix("-") {
