@@ -6,14 +6,244 @@ import UIKit
 struct AIChatBubble: Identifiable, Equatable {
     enum Kind: Equatable {
         case user(String)
-        case assistant(String)
-        case toolCall(name: String, argsSummary: String, outcome: String, isError: Bool, outputPreview: String)
+        case assistant(text: String, reasoning: String, usage: OpenAITokenUsage?)
+        case toolCall(
+            name: String,
+            argsSummary: String,
+            outcome: String,
+            isError: Bool,
+            outputPreview: String,
+            proposalID: String?
+        )
         case error(String)
     }
 
     let id = UUID()
     let timestamp = Date()
     let kind: Kind
+}
+
+// MARK: - 轻量原生 Markdown 渲染器（支持标题、加粗/行内代码、列表、代码块、表格）
+
+struct MarkdownMessageView: View {
+    let text: String
+
+    private enum Block: Identifiable {
+        case heading(Int, String)
+        case codeBlock(String, String)
+        case table([String], [[String]])
+        case bullet(String)
+        case paragraph(String)
+
+        var id: String {
+            switch self {
+            case .heading(let l, let s): return "h\(l)-\(s)"
+            case .codeBlock(let lang, let c): return "code-\(lang)-\(c.hashValue)"
+            case .table(let h, let r): return "tbl-\(h.joined())-\(r.count)"
+            case .bullet(let s): return "li-\(s.hashValue)"
+            case .paragraph(let s): return "p-\(s.hashValue)"
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(parseBlocks(text).enumerated()), id: \.offset) { _, block in
+                renderBlock(block)
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func renderBlock(_ block: Block) -> some View {
+        switch block {
+        case .heading(let level, let content):
+            inlineMarkdown(content)
+                .font(level <= 2 ? .headline : .subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.top, 2)
+
+        case .codeBlock(let lang, let code):
+            VStack(alignment: .leading, spacing: 4) {
+                if !lang.isEmpty {
+                    Text(lang)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(code)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+
+        case .table(let headers, let rows):
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    GridRow {
+                        ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
+                            inlineMarkdown(h)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    Divider()
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            ForEach(0..<headers.count, id: \.self) { col in
+                                let cell = col < row.count ? row[col] : ""
+                                inlineMarkdown(cell)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+
+        case .bullet(let content):
+            HStack(alignment: .top, spacing: 6) {
+                Text("•")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.secondary)
+                inlineMarkdown(content)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+            }
+
+        case .paragraph(let content):
+            inlineMarkdown(content)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+        }
+    }
+
+    private func inlineMarkdown(_ raw: String) -> Text {
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    private func parseBlocks(_ raw: String) -> [Block] {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var blocks: [Block] = []
+        var i = 0
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            let joined = paragraphBuffer.joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                blocks.append(.paragraph(joined))
+            }
+            paragraphBuffer.removeAll()
+        }
+
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // 代码块 ```
+            if trimmed.hasPrefix("```") {
+                flushParagraph()
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                i += 1
+                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                    codeLines.append(lines[i])
+                    i += 1
+                }
+                if i < lines.count { i += 1 }
+                blocks.append(.codeBlock(lang, codeLines.joined(separator: "\n")))
+                continue
+            }
+
+            // 空行分隔段落
+            if trimmed.isEmpty {
+                flushParagraph()
+                i += 1
+                continue
+            }
+
+            // 标题 # / ## / ###
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(3, String(trimmed.dropFirst(4))))
+                i += 1
+                continue
+            }
+            if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(2, String(trimmed.dropFirst(3))))
+                i += 1
+                continue
+            }
+            if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(1, String(trimmed.dropFirst(2))))
+                i += 1
+                continue
+            }
+
+            // Markdown 表格（当前行含 | 且下一行是分隔线 |---|）
+            if trimmed.contains("|"),
+               i + 1 < lines.count,
+               isTableSeparator(lines[i + 1]) {
+                flushParagraph()
+                let headers = splitTableRow(trimmed)
+                i += 2
+                var rows: [[String]] = []
+                while i < lines.count {
+                    let rowTrim = lines[i].trimmingCharacters(in: .whitespaces)
+                    if rowTrim.isEmpty || !rowTrim.contains("|") { break }
+                    rows.append(splitTableRow(rowTrim))
+                    i += 1
+                }
+                blocks.append(.table(headers, rows))
+                continue
+            }
+
+            // 无序列表 - / *
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushParagraph()
+                blocks.append(.bullet(String(trimmed.dropFirst(2))))
+                i += 1
+                continue
+            }
+
+            paragraphBuffer.append(line)
+            i += 1
+        }
+        flushParagraph()
+        return blocks
+    }
+
+    private func isTableSeparator(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.contains("-") && t.contains("|") else { return false }
+        let allowed = CharacterSet(charactersIn: "|-: ")
+        return t.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private func splitTableRow(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") { s.removeLast() }
+        return s.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
 }
 
 // MARK: - App 内 AI 助手聊天页（共用 AgentToolRegistry，跑在主 App，不进隧道扩展）
@@ -24,26 +254,30 @@ struct AIAssistantView: View {
 
     @State private var bubbles: [AIChatBubble] = []
     @State private var history: [OpenAIChatMessage] = []
+    @State private var sessionUsage: OpenAITokenUsage = .zero
     @State private var inputText = ""
     @State private var busy = false
     @State private var runningTask: Task<Void, Never>?
     @State private var showingProviderSheet = false
+    @State private var refreshingBalance = false
 
     private let quickPrompts: [String] = [
         "检查当前连接状态、出站模式和扩展内存占用",
         "查看策略组与节点延迟，帮我分析当前出口情况",
+        "把 icloud.com 和 apple.com 添加为 DIRECT 直连分流规则",
         "看看最近命中最高的规则和活跃连接流量分布",
-        "诊断 www.google.com 的规则匹配与 DNS 上游解析",
     ]
 
     private static let systemPrompt = """
     你是「梦屿」iOS 代理软件的内置网络诊断与配置助手，运行在主 App 内。
-    你可以调用提供的只读工具实时查询 VPN 连接状态、配置摘要、流量与扩展内存、活跃连接、策略组与单节点延迟、规则列表与命中排行、规则匹配诊断、DNS 解析追踪以及脱敏后的运行日志。
+    你与对外 MCP 服务端共用同一套工具注册表：
+    - 只读诊断工具：查 VPN 连接状态、配置摘要、流量与扩展内存、活跃连接、策略组与单节点延迟、规则列表与命中排行、规则匹配诊断、DNS 上游追踪、运行日志、配置回滚快照。
+    - 受控写提案工具（propose_set_mode / propose_select_proxy / propose_add_rules / propose_update_config / propose_rollback_config）：这些工具会先走全量配置预检校验并生成变更预览，绝不会静默直接生效，必须由用户在梦屿 App 弹窗里点击「确认生效」后才真正写入并自动保存回滚快照。
     规则：
-    1. 回答基于工具返回的真实数据，不要臆造节点、延迟或日志；如果 VPN 未连接，明确告知用户。
-    2. 当前阶段仅开放只读诊断工具；若用户要求修改配置/切节点/加规则，可以给出清晰建议步骤，并说明受控写工具将在下一版支持预览确认后生效。
+    1. 回答严格基于工具返回的真实数据，不要臆造节点、延迟或日志；如果 VPN 未连接，明确告知用户。
+    2. 当用户明确希望切节点、切模式、加分流规则、改配置或回滚时，先用只读工具核对现状，再调用对应的 propose_* 工具提交预览；返回 pending_confirmation 后，清晰告诉用户「已在 App 弹出变更预览，请确认后生效」，不要宣称已经生效。
     3. 严禁要求或回显明文密码、API Key、订阅 token 或节点凭据。
-    4. 使用简洁、清晰的中文回答。
+    4. 使用简洁、清晰的中文和结构化 Markdown 回答。
     """
 
     private var activeProvider: AIProviderProfile? {
@@ -55,10 +289,19 @@ struct AIAssistantView: View {
         return !p.baseURL.isEmpty && !p.model.isEmpty && providerStore.hasAPIKey(for: p.id)
     }
 
+    private var activeAlerts: [String] {
+        activeProvider?.activeAlerts() ?? []
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部档案条
+            // 顶部档案与额度条
             providerHeaderBar
+
+            // 阈值提醒横幅
+            if !activeAlerts.isEmpty {
+                thresholdWarningBanner
+            }
 
             Divider()
 
@@ -133,31 +376,53 @@ struct AIAssistantView: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: isProviderReady ? "sparkles" : "exclamationmark.circle")
-                    .foregroundStyle(isProviderReady ? Color.accentColor : .orange)
+                    .foregroundStyle(isProviderReady ? Color.accentColor : Color.orange)
                 VStack(alignment: .leading, spacing: 2) {
                     if let p = activeProvider {
-                        Text("\(p.name) · \(p.model.isEmpty ? "未选模型" : p.model)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(
-                            providerStore.hasAPIKey(for: p.id)
-                                ? "已绑定 Keychain 密钥 · 开放 \(hub.enabledToolCount) 个共用只读工具"
-                                : "缺少 API Key，点此配置"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(providerStore.hasAPIKey(for: p.id) ? Color.secondary : Color.orange)
+                        HStack(spacing: 6) {
+                            Text("\(p.name) · \(p.model.isEmpty ? "未选模型" : p.model)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if let quota = p.lastQuota, let rem = quota.remainingBalance {
+                                Text(String(format: "余额 %.2f %@", rem, quota.currency))
+                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        (p.thresholds.lowBalanceAlertEnabled && rem <= p.thresholds.lowBalanceThreshold
+                                         ? Color.red : Color.green).opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(
+                                        p.thresholds.lowBalanceAlertEnabled && rem <= p.thresholds.lowBalanceThreshold
+                                            ? Color.red : Color.green
+                                    )
+                            }
+                        }
+                        if providerStore.hasAPIKey(for: p.id) {
+                            let sessionText = sessionUsage.totalTokens > 0
+                                ? "本轮 \(sessionUsage.totalTokens) · 今日 \(p.usage.todayTokens) tokens"
+                                : "今日 \(p.usage.todayTokens) tokens / \(p.usage.todayRequests) 次 · 工具 \(hub.enabledToolCount) 个"
+                            Text(sessionText)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.secondary)
+                        } else {
+                            Text("缺少 API Key，点此配置")
+                                .font(.caption2)
+                                .foregroundStyle(Color.orange)
+                        }
                     } else {
                         Text("尚未配置 OpenAI 兼容接口档案")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                         Text("点此选择服务商预置、填写 Keychain 密钥并拉取模型列表")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.secondary)
                     }
                 }
                 Spacer()
-                Text("切换")
+                Text("档案/额度")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Color.accentColor)
             }
@@ -168,11 +433,41 @@ struct AIAssistantView: View {
         .buttonStyle(.plain)
     }
 
+    private var thresholdWarningBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(activeAlerts, id: \.self) { msg in
+                    Text(msg)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+            }
+            Spacer()
+            Button {
+                Task { await quickRefreshQuota() }
+            } label: {
+                if refreshingBalance {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Text("刷新余额")
+                        .font(.caption2.weight(.semibold))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.14))
+    }
+
     private var emptyWelcomeCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("梦屿 AI 诊断助手")
+            Text("梦屿 AI 诊断与配置助手")
                 .font(.headline)
-            Text("助手运行在主 App 内（不占隧道扩展内存），与 MCP 服务端共用同一套只读工具、权限开关与敏感数据脱敏策略。")
+            Text("助手跑在主 App 内（不占隧道扩展内存），与 MCP 共用只读工具与受控写工具；所有修改必须经预检校验、Diff 预览和你手动确认后才会生效，并自动留存快照支持一键回滚。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
@@ -229,43 +524,101 @@ struct AIAssistantView: View {
                     .textSelection(.enabled)
             }
 
-        case .assistant(let text):
-            HStack {
-                Text(text)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-                    .textSelection(.enabled)
-                Spacer(minLength: 28)
-            }
+        case .assistant(let text, let reasoning, let usage):
+            VStack(alignment: .leading, spacing: 6) {
+                if !reasoning.isEmpty {
+                    DisclosureGroup {
+                        Text(reasoning)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                            .textSelection(.enabled)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "brain.head.profile")
+                                .font(.caption)
+                                .foregroundStyle(.purple)
+                            Text("思考过程（\(reasoning.count) 字）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
 
-        case .toolCall(let name, let args, let outcome, let isError, let preview):
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !args.isEmpty && args != "{}" {
-                        Text("参数：\(args)")
+                if !text.isEmpty {
+                    MarkdownMessageView(text: text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+
+                if let usage, usage.totalTokens > 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "gauge.with.dots.needle.33percent")
+                            .font(.caption2)
+                        Text(usage.shortSummary)
+                            .font(.caption2.monospacedDigit())
+                    }
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .toolCall(let name, let args, let outcome, let isError, let preview, let proposalID):
+            VStack(alignment: .leading, spacing: 6) {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !args.isEmpty && args != "{}" {
+                            Text("参数：\(args)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(preview)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
-                    Text(preview)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    .padding(.top, 4)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isError ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver.fill")
+                            .font(.caption)
+                            .foregroundStyle(isError ? Color.orange : Color.teal)
+                        Text(name)
+                            .font(.caption.monospaced().weight(.semibold))
+                        Spacer()
+                        Text(outcome)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(isError ? Color.orange : Color.green)
+                    }
                 }
-                .padding(.top, 4)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver.fill")
-                        .font(.caption)
-                        .foregroundStyle(isError ? .orange : .teal)
-                    Text(name)
-                        .font(.caption.monospaced().weight(.semibold))
-                    Spacer()
-                    Text(outcome)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(isError ? .orange : .green)
+
+                if let proposalID, let proposal = hub.proposals.first(where: { $0.id == proposalID }) {
+                    HStack(spacing: 8) {
+                        Text("变更状态：\(proposal.status.displayTitle)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(proposal.status == .pending ? Color.orange : Color.secondary)
+                        Spacer()
+                        if proposal.status == .pending {
+                            Button("预览并确认") {
+                                hub.presentingProposal = proposal
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        } else if let snapID = proposal.snapshotIDBeforeApply {
+                            Button("一键回滚") {
+                                Task { await hub.startRollbackPreview(snapshotID: snapID) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             }
             .padding(.horizontal, 10)
@@ -284,7 +637,7 @@ struct AIAssistantView: View {
 
     private var composerBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField("向梦屿 AI 助手提问…", text: $inputText, axis: .vertical)
+            TextField("向梦屿 AI 助手提问或提议改规则…", text: $inputText, axis: .vertical)
                 .lineLimit(1...4)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -325,6 +678,18 @@ struct AIAssistantView: View {
         busy = false
         bubbles = []
         history = []
+        sessionUsage = .zero
+    }
+
+    private func quickRefreshQuota() async {
+        guard let provider = activeProvider else { return }
+        let key = providerStore.apiKey(for: provider.id)
+        guard !key.isEmpty else { return }
+        refreshingBalance = true
+        defer { refreshingBalance = false }
+        if let quota = try? await OpenAIClient.fetchServerQuota(baseURL: provider.baseURL, apiKey: key) {
+            providerStore.updateQuota(profileID: provider.id, quota: quota)
+        }
     }
 
     private func sendCurrentMessage() {
@@ -346,9 +711,11 @@ struct AIAssistantView: View {
         }
         history.append(OpenAIChatMessage(role: .user, content: prompt))
 
-        let apiKey = providerStore.apiKey(for: provider.id)
+        let profileID = provider.id
+        let apiKey = providerStore.apiKey(for: profileID)
         let baseURL = provider.baseURL
         let model = provider.model
+        let temperature = provider.temperature
         busy = true
 
         runningTask = Task {
@@ -357,6 +724,10 @@ struct AIAssistantView: View {
                 runningTask = nil
             }
             let maxRounds = 6
+            var turnUsage = OpenAITokenUsage.zero
+            var turnHasUsage = false
+            var collectedReasoning: [String] = []
+
             for _ in 0..<maxRounds {
                 if Task.isCancelled { return }
                 let toolDefs = registry.availableDefinitions().map { $0.openAIDescriptor() }
@@ -366,9 +737,20 @@ struct AIAssistantView: View {
                         apiKey: apiKey,
                         model: model,
                         messages: history,
-                        tools: toolDefs
+                        tools: toolDefs,
+                        temperature: temperature
                     )
                     if Task.isCancelled { return }
+
+                    providerStore.recordUsage(profileID: profileID, usage: reply.usage)
+                    if let u = reply.usage {
+                        turnUsage.accumulate(u)
+                        sessionUsage.accumulate(u)
+                        turnHasUsage = true
+                    }
+                    if !reply.reasoning.isEmpty {
+                        collectedReasoning.append(reply.reasoning)
+                    }
 
                     history.append(OpenAIChatMessage(
                         role: .assistant,
@@ -376,12 +758,24 @@ struct AIAssistantView: View {
                         toolCalls: reply.toolCalls
                     ))
 
-                    if !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        bubbles.append(AIChatBubble(kind: .assistant(reply.content)))
+                    if reply.toolCalls.isEmpty {
+                        let mergedReasoning = collectedReasoning.joined(separator: "\n\n")
+                        bubbles.append(AIChatBubble(kind: .assistant(
+                            text: reply.content,
+                            reasoning: mergedReasoning,
+                            usage: turnHasUsage ? turnUsage : nil
+                        )))
+                        return
                     }
 
-                    if reply.toolCalls.isEmpty {
-                        return
+                    // 工具调用轮里若模型同时输出了思考/文字，先展示
+                    if !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        bubbles.append(AIChatBubble(kind: .assistant(
+                            text: reply.content,
+                            reasoning: reply.reasoning,
+                            usage: nil
+                        )))
+                        collectedReasoning.removeAll()
                     }
 
                     for call in reply.toolCalls {
@@ -392,14 +786,24 @@ struct AIAssistantView: View {
                             arguments: parsedArgs,
                             caller: .aiAssistant
                         )
-                        let outcome = result.permissionDenied ? "权限拒绝" : (result.isError ? "失败" : "已返回")
+                        let outcome: String
+                        if result.proposalID != nil {
+                            outcome = "待确认"
+                        } else if result.permissionDenied {
+                            outcome = "权限拒绝"
+                        } else if result.isError {
+                            outcome = "失败"
+                        } else {
+                            outcome = "已返回"
+                        }
                         let preview = String(result.text.prefix(1200))
                         bubbles.append(AIChatBubble(kind: .toolCall(
                             name: call.name,
                             argsSummary: SensitiveMasker.maskText(call.argumentsJSON),
                             outcome: outcome,
                             isError: result.isError,
-                            outputPreview: preview
+                            outputPreview: preview,
+                            proposalID: result.proposalID
                         )))
                         history.append(OpenAIChatMessage(
                             role: .tool,
@@ -434,37 +838,47 @@ struct AIProviderListSheet: View {
                 if store.profiles.isEmpty {
                     Section {
                         ContentUnavailableView {
-                            Label("暂无接口档案", systemImage: "cpu")
+                            Label("暂无 API 档案", systemImage: "cpu")
                         } description: {
-                            Text("添加任意 OpenAI 兼容服务商（如 OpenAI、DeepSeek、OpenRouter、硅基流动或自建代理）。API Key 仅存于 Keychain。")
+                            Text("添加任意 OpenAI 兼容服务商（如 DeepSeek、OpenAI、OpenRouter、硅基流动或自建接口）。API Key 仅存于 Keychain，用量与额度按档案分开记。")
                         } actions: {
-                            Button("新建接口档案") { showingNewEditor = true }
+                            Button("新增 API 档案") { showingNewEditor = true }
                                 .buttonStyle(.borderedProminent)
                         }
                     }
                 } else {
-                    Section("已保存档案（点击启用）") {
+                    Section {
                         ForEach(store.profiles) { profile in
                             let isActive = store.activeProfile?.id == profile.id
+                            let alerts = profile.activeAlerts()
                             HStack(spacing: 10) {
                                 Button {
                                     store.selectProfile(id: profile.id)
                                 } label: {
                                     HStack(spacing: 10) {
                                         Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                            .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(profile.name)
-                                                .font(.body.weight(isActive ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
-                                            Text("\(profile.model.isEmpty ? "未设模型" : profile.model) · Key: \(store.maskedAPIKey(for: profile.id))")
-                                                .font(.caption2.monospaced())
+                                            HStack(spacing: 6) {
+                                                Text(profile.name)
+                                                    .font(.body.weight(isActive ? .semibold : .regular))
+                                                    .foregroundStyle(.primary)
+                                                if !alerts.isEmpty {
+                                                    Image(systemName: "exclamationmark.triangle.fill")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.orange)
+                                                }
+                                            }
+                                            Text("\(profile.model.isEmpty ? "未设模型" : profile.model) · 今日 \(profile.usage.todayTokens) tokens")
+                                                .font(.caption2.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
-                                            Text(profile.baseURL)
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
-                                                .lineLimit(1)
+                                            if let quota = profile.lastQuota {
+                                                Text(quota.summaryText)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
                                         }
                                     }
                                     .contentShape(Rectangle())
@@ -473,7 +887,7 @@ struct AIProviderListSheet: View {
 
                                 Spacer()
 
-                                Button("编辑") {
+                                Button("配置") {
                                     editingProfile = profile
                                 }
                                 .buttonStyle(.bordered)
@@ -487,6 +901,10 @@ struct AIProviderListSheet: View {
                                 }
                             }
                         }
+                    } header: {
+                        Text("API 档案")
+                    } footer: {
+                        Text("每份档案独立保存 Base URL、Key、模型、温度、用量与剩余额度提醒阈值，切换立即生效。")
                     }
                 }
 
@@ -494,13 +912,13 @@ struct AIProviderListSheet: View {
                     Button {
                         showingNewEditor = true
                     } label: {
-                        Label("添加 OpenAI 兼容接口档案", systemImage: "plus.circle")
+                        Label("新增 API 档案", systemImage: "plus.circle")
                     }
                 } footer: {
-                    Text("API Key 仅保存在系统 Keychain 本机区，不进入应用日志与配置备份。")
+                    Text("API Key 仅保存在本机 Keychain，默认打码显示，不进日志、不进备份导出。")
                 }
             }
-            .navigationTitle("AI 接口档案")
+            .navigationTitle("AI 助手档案")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -522,15 +940,36 @@ struct AIProviderEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
-    @State private var baseURL = "https://api.openai.com/v1"
+    @State private var baseURL = "https://api.deepseek.com/v1"
     @State private var apiKeyInput = ""
+    @State private var revealSavedKey = false
     @State private var clearKey = false
     @State private var model = ""
+    @State private var temperature: Double = 0.3
     @State private var fetchedModels: [String] = []
+    @State private var modelsFetchedAt: Date?
     @State private var modelFilter = ""
     @State private var fetchingModels = false
     @State private var fetchStatus: String?
     @State private var fetchIsError = false
+
+    @State private var testingConn = false
+    @State private var connTestStatus: String?
+    @State private var connTestIsError = false
+
+    @State private var queryingQuota = false
+    @State private var quotaStatus: String?
+    @State private var quotaIsError = false
+
+    @State private var lowBalanceAlertEnabled = true
+    @State private var lowBalanceThresholdText = "5.0"
+    @State private var monthlyTokenAlertEnabled = false
+    @State private var monthlyTokenThresholdText = "1000000"
+
+    private var currentProfile: AIProviderProfile? {
+        guard let existing else { return nil }
+        return store.profiles.first(where: { $0.id == existing.id }) ?? existing
+    }
 
     private var filteredModels: [String] {
         let q = modelFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -538,7 +977,7 @@ struct AIProviderEditorView: View {
         return fetchedModels.filter { $0.lowercased().contains(q) }
     }
 
-    private var effectiveKeyForFetch: String {
+    private var effectiveKey: String {
         let typed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty { return typed }
         if !clearKey, let existing {
@@ -550,7 +989,7 @@ struct AIProviderEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("服务商预置") {
+                Section("常用服务商") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(AIProviderPreset.all) { preset in
@@ -568,40 +1007,50 @@ struct AIProviderEditorView: View {
                     }
                 }
 
-                Section("接口信息") {
+                Section {
                     TextField("档案名称（如 DeepSeek）", text: $name)
-                    TextField("Base URL（如 https://api.openai.com/v1）", text: $baseURL)
+                    TextField("Base URL（如 https://api.deepseek.com/v1）", text: $baseURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                }
 
-                Section {
-                    SecureField(
-                        existing != nil && store.hasAPIKey(for: existing!.id) && !clearKey
-                            ? "已保存（\(store.maskedAPIKey(for: existing!.id))），留空保持不变"
-                            : "输入 API Key（sk-...）",
-                        text: $apiKeyInput
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    HStack {
+                        if revealSavedKey && apiKeyInput.isEmpty, let existing, !clearKey, store.hasAPIKey(for: existing.id) {
+                            Text(store.apiKey(for: existing.id))
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        } else {
+                            SecureField(
+                                existing != nil && store.hasAPIKey(for: existing!.id) && !clearKey
+                                    ? "API Key（已保存 \(store.maskedAPIKey(for: existing!.id))，留空不改）"
+                                    : "输入 API Key（sk-...）",
+                                text: $apiKeyInput
+                            )
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        }
+                        if let existing, store.hasAPIKey(for: existing.id), !clearKey, apiKeyInput.isEmpty {
+                            Button {
+                                revealSavedKey.toggle()
+                            } label: {
+                                Image(systemName: revealSavedKey ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
 
                     if let existing, store.hasAPIKey(for: existing.id), !clearKey {
                         Button(role: .destructive) {
                             clearKey = true
+                            revealSavedKey = false
                             apiKeyInput = ""
                         } label: {
-                            Text("清除已保存的 Keychain 密钥")
+                            Text("清除已保存的 API Key")
                         }
                     }
-                } header: {
-                    Text("API Key（Keychain 存储）")
-                } footer: {
-                    Text("密钥只写入系统 Keychain 本机区，不进日志、不进备份。")
-                }
 
-                Section("模型设置（支持拉取列表或手动填写）") {
-                    TextField("模型名称（手动填写，如 gpt-4o-mini）", text: $model)
+                    TextField("模型名称（可手动填写）", text: $model)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
@@ -614,24 +1063,31 @@ struct AIProviderEditorView: View {
                             } else {
                                 Image(systemName: "arrow.down.circle")
                             }
-                            Text(fetchingModels ? "正在拉取模型列表…" : "从接口拉取模型列表 (/models)")
+                            Text(fetchingModels ? "正在拉取模型列表…" : "刷新接口模型列表 (/models)")
                         }
                     }
-                    .disabled(fetchingModels || effectiveKeyForFetch.isEmpty)
+                    .disabled(fetchingModels || effectiveKey.isEmpty)
 
                     if let fetchStatus {
                         Text(fetchStatus)
                             .font(.caption)
-                            .foregroundStyle(fetchIsError ? .red : .green)
+                            .foregroundStyle(fetchIsError ? Color.red : Color.green)
+                    } else if !fetchedModels.isEmpty {
+                        let stamp = modelsFetchedAt.map {
+                            DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .short)
+                        } ?? "已缓存"
+                        Text("接口模型 \(fetchedModels.count) 个（\(stamp)）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     if !fetchedModels.isEmpty {
-                        if fetchedModels.count > 8 {
-                            TextField("筛选模型名称", text: $modelFilter)
+                        if fetchedModels.count > 6 {
+                            TextField("搜索挑选模型", text: $modelFilter)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
-                        ForEach(filteredModels.prefix(40), id: \.self) { item in
+                        ForEach(filteredModels.prefix(30), id: \.self) { item in
                             Button {
                                 model = item
                             } label: {
@@ -648,47 +1104,170 @@ struct AIProviderEditorView: View {
                             }
                         }
                     }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(format: "温度 %.1f", temperature))
+                            .font(.subheadline)
+                        Slider(value: $temperature, in: 0.0...1.5, step: 0.1)
+                    }
+                } header: {
+                    Text("OpenAI 兼容接口")
+                } footer: {
+                    Text("API Key 只存本机 Keychain，默认打码、点眼睛才临时显示，离开页面自动隐藏；不进日志、不进备份导出。")
+                }
+
+                Section {
+                    Button {
+                        Task { await testConnection() }
+                    } label: {
+                        HStack {
+                            if testingConn { ProgressView().controlSize(.small) }
+                            Text(testingConn ? "正在测试连接…" : "测试连接")
+                        }
+                    }
+                    .disabled(testingConn || effectiveKey.isEmpty)
+
+                    if let connTestStatus {
+                        Text(connTestStatus)
+                            .font(.caption)
+                            .foregroundStyle(connTestIsError ? Color.red : Color.green)
+                    }
+                }
+
+                Section {
+                    if let cur = currentProfile {
+                        LabeledContent("今日用量", value: "\(cur.usage.todayTokens) tokens / \(cur.usage.todayRequests) 次")
+                        LabeledContent("本月用量", value: "\(cur.usage.monthTokens) tokens / \(cur.usage.monthRequests) 次")
+                        if let quota = cur.lastQuota {
+                            LabeledContent("服务端额度", value: quota.summaryText)
+                        }
+                    } else {
+                        LabeledContent("今日用量", value: "0 tokens / 0 次")
+                        LabeledContent("本月用量", value: "0 tokens / 0 次")
+                    }
+
+                    Button {
+                        Task { await queryServerQuota() }
+                    } label: {
+                        HStack {
+                            if queryingQuota { ProgressView().controlSize(.small) }
+                            Text(queryingQuota ? "正在查询服务端额度…" : "查询服务端额度")
+                        }
+                    }
+                    .disabled(queryingQuota || effectiveKey.isEmpty)
+
+                    if let quotaStatus {
+                        Text(quotaStatus)
+                            .font(.caption)
+                            .foregroundStyle(quotaIsError ? Color.orange : Color.green)
+                    }
+
+                    if let cur = currentProfile {
+                        Button(role: .destructive) {
+                            store.resetUsage(profileID: cur.id)
+                        } label: {
+                            Text("本地统计清零")
+                        }
+                    }
+                } header: {
+                    Text("额度与消耗")
+                } footer: {
+                    Text("本地统计按接口真实返回的 usage 累计；服务端额度按服务商适配（DeepSeek / OpenRouter / 硅基流动 / 兼容计费接口），不支持的端点会如实说明。")
+                }
+
+                Section("额度提醒") {
+                    Toggle("余额低于阈值提醒", isOn: $lowBalanceAlertEnabled)
+                    if lowBalanceAlertEnabled {
+                        HStack {
+                            Text("余额阈值")
+                            Spacer()
+                            TextField("5.0", text: $lowBalanceThresholdText)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 100)
+                        }
+                    }
+
+                    Toggle("本月用量超阈值提醒", isOn: $monthlyTokenAlertEnabled)
+                    if monthlyTokenAlertEnabled {
+                        HStack {
+                            Text("用量阈值（tokens）")
+                            Spacer()
+                            TextField("1000000", text: $monthlyTokenThresholdText)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 120)
+                        }
+                    }
                 }
             }
-            .navigationTitle(existing == nil ? "新建接口档案" : "编辑接口档案")
+            .navigationTitle(existing == nil ? "新增 API 档案" : "编辑 API 档案")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        _ = store.saveProfile(
-                            id: existing?.id,
-                            name: name,
-                            baseURL: baseURL,
-                            model: model,
-                            newAPIKey: apiKeyInput.isEmpty ? nil : apiKeyInput,
-                            clearAPIKey: clearKey,
-                            cachedModels: fetchedModels,
-                            activate: true
-                        )
-                        dismiss()
+                    Button("保存配置") {
+                        saveAndClose()
                     }
                     .disabled(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .onAppear {
-                if let existing {
-                    name = existing.name
-                    baseURL = existing.baseURL
-                    model = existing.model
-                    fetchedModels = existing.cachedModels
+                if let cur = currentProfile {
+                    name = cur.name
+                    baseURL = cur.baseURL
+                    model = cur.model
+                    temperature = cur.temperature
+                    fetchedModels = cur.cachedModels
+                    modelsFetchedAt = cur.modelsFetchedAt
+                    lowBalanceAlertEnabled = cur.thresholds.lowBalanceAlertEnabled
+                    lowBalanceThresholdText = String(format: "%.1f", cur.thresholds.lowBalanceThreshold)
+                    monthlyTokenAlertEnabled = cur.thresholds.monthlyTokenAlertEnabled
+                    monthlyTokenThresholdText = String(cur.thresholds.monthlyTokenThreshold)
                 }
             }
+            .onDisappear {
+                revealSavedKey = false
+            }
         }
+    }
+
+    private func buildThresholdSettings() -> AIQuotaThresholdSettings {
+        let lowBal = Double(lowBalanceThresholdText.trimmingCharacters(in: .whitespaces)) ?? 5.0
+        let monthTok = Int(monthlyTokenThresholdText.trimmingCharacters(in: .whitespaces)) ?? 1_000_000
+        return AIQuotaThresholdSettings(
+            lowBalanceAlertEnabled: lowBalanceAlertEnabled,
+            lowBalanceThreshold: max(0, lowBal),
+            monthlyTokenAlertEnabled: monthlyTokenAlertEnabled,
+            monthlyTokenThreshold: max(0, monthTok)
+        )
+    }
+
+    private func saveAndClose() {
+        _ = store.saveProfile(
+            id: existing?.id,
+            name: name,
+            baseURL: baseURL,
+            model: model,
+            temperature: temperature,
+            newAPIKey: apiKeyInput.isEmpty ? nil : apiKeyInput,
+            clearAPIKey: clearKey,
+            cachedModels: fetchedModels,
+            modelsFetchedAt: modelsFetchedAt,
+            thresholds: buildThresholdSettings(),
+            activate: true
+        )
+        dismiss()
     }
 
     private func loadModels() async {
         fetchingModels = true
         defer { fetchingModels = false }
         do {
-            let models = try await OpenAIClient.fetchModels(baseURL: baseURL, apiKey: effectiveKeyForFetch)
+            let models = try await OpenAIClient.fetchModels(baseURL: baseURL, apiKey: effectiveKey)
             fetchedModels = models
+            modelsFetchedAt = Date()
             fetchIsError = false
             fetchStatus = "拉取成功：共 \(models.count) 个模型"
             if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let first = models.first {
@@ -697,6 +1276,38 @@ struct AIProviderEditorView: View {
         } catch {
             fetchIsError = true
             fetchStatus = error.localizedDescription
+        }
+    }
+
+    private func testConnection() async {
+        testingConn = true
+        defer { testingConn = false }
+        let start = Date()
+        do {
+            let models = try await OpenAIClient.fetchModels(baseURL: baseURL, apiKey: effectiveKey)
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            connTestIsError = false
+            connTestStatus = "连接正常（\(ms) ms，识别到 \(models.count) 个可用模型）"
+        } catch {
+            connTestIsError = true
+            connTestStatus = "连接失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func queryServerQuota() async {
+        queryingQuota = true
+        defer { queryingQuota = false }
+        do {
+            let info = try await OpenAIClient.fetchServerQuota(baseURL: baseURL, apiKey: effectiveKey)
+            quotaIsError = false
+            quotaStatus = "查询成功：\(info.summaryText)"
+            if let existing {
+                store.updateQuota(profileID: existing.id, quota: info)
+                store.updateThresholds(profileID: existing.id, thresholds: buildThresholdSettings())
+            }
+        } catch {
+            quotaIsError = true
+            quotaStatus = error.localizedDescription
         }
     }
 }

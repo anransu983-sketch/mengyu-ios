@@ -9,8 +9,17 @@ enum ToolPermissionScope: String, CaseIterable, Identifiable, Codable, Sendable 
     case rules
     case dns
     case logs
+    case writeRuntime
+    case writeConfig
 
     var id: String { rawValue }
+
+    var isWriteScope: Bool {
+        switch self {
+        case .writeRuntime, .writeConfig: return true
+        default: return false
+        }
+    }
 
     var title: String {
         switch self {
@@ -20,17 +29,21 @@ enum ToolPermissionScope: String, CaseIterable, Identifiable, Codable, Sendable 
         case .rules: return "规则列表、命中与诊断"
         case .dns: return "DNS 查询与追踪"
         case .logs: return "运行日志（已脱敏）"
+        case .writeRuntime: return "受控写：切换模式与策略组"
+        case .writeConfig: return "受控写：加规则、改配置与回滚"
         }
     }
 
     var description: String {
         switch self {
-        case .status: return "读取 VPN 状态、运行时长、内核版本、配置列表摘要"
+        case .status: return "读取 VPN 状态、运行时长、内核版本、配置摘要与快照列表"
         case .traffic: return "读取实时速率、累计流量、扩展内存与活跃连接"
         case .proxies: return "读取策略组与节点列表，触发单节点延迟测试"
         case .rules: return "读取规则命中排行、规则列表与域名规则匹配诊断"
         case .dns: return "查询内核 DNS 解析结果、上游应答与缓存状态"
         case .logs: return "读取 App 日志与隧道内核日志尾部（默认脱敏）"
+        case .writeRuntime: return "提交切换出站模式或策略组节点提案（必须人工确认后才生效）"
+        case .writeConfig: return "提交新增分流规则、编辑配置或快照回滚提案（走全量校验+预览确认）"
         }
     }
 }
@@ -53,6 +66,7 @@ enum ToolCallerKind: String, Codable, Sendable {
 
 enum ToolActivityOutcome: String, Codable, Sendable {
     case ok
+    case pending
     case denied
     case error
 }
@@ -146,6 +160,10 @@ final class ToolActivityLog: @unchecked Sendable {
     private static func summarizeArguments(_ args: [String: Any]) -> String {
         guard !args.isEmpty else { return "{}" }
         let pairs = args.keys.sorted().map { key -> String in
+            if key == "yaml" {
+                let len = (args[key] as? String)?.utf8.count ?? 0
+                return "yaml=(\(len)字节)"
+            }
             let raw = "\(args[key] ?? "")"
             let safe = SensitiveMasker.maskText(String(raw.prefix(60)))
             return "\(key)=\(safe)"
@@ -207,9 +225,17 @@ struct AgentToolCallResult: Sendable {
     let isError: Bool
     let text: String
     let permissionDenied: Bool
+    let proposalID: String?
+
+    init(isError: Bool, text: String, permissionDenied: Bool, proposalID: String? = nil) {
+        self.isError = isError
+        self.text = text
+        self.permissionDenied = permissionDenied
+        self.proposalID = proposalID
+    }
 }
 
-// MARK: - 运行时数据提供协议（主 App 接真实内核/沙盒，selftest 可注入轻量桩数据）
+// MARK: - 运行时数据提供与受控执行协议
 
 struct ToolRuntimeStatusSnapshot: Sendable {
     var vpnStatus: String
@@ -235,9 +261,16 @@ struct ToolProfileSummary: Sendable {
     var updatedAtISO: String
 }
 
+struct ActiveProfileDetail: Sendable {
+    var id: String
+    var name: String
+    var yaml: String
+}
+
 protocol AgentToolDataSource: Sendable {
     func runtimeStatus() async -> ToolRuntimeStatusSnapshot
     func profileSummaries() async -> [ToolProfileSummary]
+    func activeProfileDetail() async -> ActiveProfileDetail?
     func fetchMode() async throws -> ProxyMode
     func fetchTraffic() async throws -> TrafficSnapshot
     func fetchMemory() async throws -> MemorySnapshot
@@ -250,12 +283,23 @@ protocol AgentToolDataSource: Sendable {
     func explainDNS(domain: String, type: String) async throws -> DNSExplainResult
     func queryDNS(domain: String, type: String) async throws -> DNSQueryResult
     func readLogs(source: String, maxLines: Int) async -> (appLog: String, tunnelLog: String)
+
+    // 以下写方法仅在用户手动确认 WriteProposal 后由 AgentToolRegistry.confirmProposal 调用
+    func applySetMode(_ mode: ProxyMode) async throws
+    func applySelectProxy(group: String, node: String) async throws
+    func applyUpdatedConfig(
+        profileID: String,
+        newName: String,
+        newYAML: String,
+        reconnectIfConnected: Bool
+    ) async throws
 }
 
-// MARK: - 共用工具注册表（11 个只读工具，供 MCP 与 App 内 AI 助手共用）
+// MARK: - 共用工具注册表（13 个只读工具 + 5 个受控写提案工具，供 MCP 与 App 内 AI 助手共用）
 
 final class AgentToolRegistry: @unchecked Sendable {
     static let allDefinitions: [AgentToolDefinition] = [
+        // --- 只读工具（13 个） ---
         AgentToolDefinition(
             name: "get_connection_status",
             title: "获取连接状态",
@@ -344,20 +388,85 @@ final class AgentToolRegistry: @unchecked Sendable {
             isWrite: false,
             inputSchemaJSON: #"{"type":"object","properties":{"source":{"type":"string","enum":["app","tunnel","both"],"description":"日志来源，默认 both"},"max_lines":{"type":"integer","description":"每个来源最多返回行数，默认 80，上限 300"}},"additionalProperties":false}"#
         ),
+        AgentToolDefinition(
+            name: "list_config_snapshots",
+            title: "获取配置回滚快照列表",
+            description: "列出历次受控修改配置前自动保存的快照（含 snapshot_id、配置名、原因、时间与节点数），供回滚使用。",
+            scope: .status,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "get_write_proposal_status",
+            title: "查询写提案确认状态",
+            description: "查询已提交的受控写提案当前状态（pending 待确认 / applied 已生效 / rejected 已拒绝 / failed 失败）。",
+            scope: .status,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{"proposal_id":{"type":"string","description":"写提案 ID，例如 chg-1a2b3c4d"}},"required":["proposal_id"],"additionalProperties":false}"#
+        ),
+
+        // --- 受控写提案工具（5 个：全部必须经预览 + 用户手动确认才生效，绝不静默直写） ---
+        AgentToolDefinition(
+            name: "propose_set_mode",
+            title: "提议切换出站模式",
+            description: "提交切换出站模式（rule / global / direct）的变更预览，需用户在梦屿 App 内确认后生效。",
+            scope: .writeRuntime,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"mode":{"type":"string","enum":["rule","global","direct"],"description":"目标出站模式"}},"required":["mode"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_select_proxy",
+            title: "提议切换策略组节点",
+            description: "提交切换指定手动选择（Selector）策略组当前节点的变更预览，校验合法后需用户在 App 内确认生效。",
+            scope: .writeRuntime,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"group":{"type":"string","description":"策略组名称，如 Proxy"},"node":{"type":"string","description":"该策略组内的目标节点名"}},"required":["group","node"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_add_rules",
+            title: "提议添加分流规则",
+            description: "向当前配置 YAML 的 rules 顶部插入一条或多条 Clash 分流规则（如 DOMAIN-SUFFIX,icloud.com,DIRECT），自动走全量语法与配置预检校验并生成 Diff 预览，用户确认后自动备份快照并生效。",
+            scope: .writeConfig,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"rules":{"type":"array","items":{"type":"string"},"description":"待添加的 Clash 规则数组，例如 [\"DOMAIN-SUFFIX,icloud.com,DIRECT\"]"},"reason":{"type":"string","description":"可选变更说明"}},"required":["rules"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_update_config",
+            title: "提议修改当前配置 YAML",
+            description: "提交完整的目标 Clash YAML 更新当前配置，强制走与手动导入完全相同的 ConfigStore + ConfigInspect 校验管道并生成脱敏 Diff 预览，用户确认后自动备份快照并生效。",
+            scope: .writeConfig,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"yaml":{"type":"string","description":"完整的目标 Clash YAML 正文"},"name":{"type":"string","description":"可选新配置名称，留空保持原名"},"reason":{"type":"string","description":"可选变更说明"}},"required":["yaml"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_rollback_config",
+            title: "提议回滚配置到快照",
+            description: "根据 list_config_snapshots 返回的 snapshot_id 生成回滚 Diff 预览，用户确认后自动备份当前版本并回滚恢复。",
+            scope: .writeConfig,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"snapshot_id":{"type":"string","description":"目标快照 ID"}},"required":["snapshot_id"],"additionalProperties":false}"#
+        ),
     ]
 
     private let dataSource: any AgentToolDataSource
     private let policyProvider: @Sendable () -> ToolAccessPolicy
     let activityLog: ToolActivityLog
+    let proposalStore: WriteProposalStore
+    let snapshotStore: ConfigSnapshotStore
+    var onChangeNotice: ((ChangeNotice) -> Void)?
 
     init(
         dataSource: any AgentToolDataSource,
         policyProvider: @escaping @Sendable () -> ToolAccessPolicy,
-        activityLog: ToolActivityLog
+        activityLog: ToolActivityLog,
+        proposalStore: WriteProposalStore = WriteProposalStore(),
+        snapshotStore: ConfigSnapshotStore = ConfigSnapshotStore(directory: ConfigSnapshotStore.defaultDirectory())
     ) {
         self.dataSource = dataSource
         self.policyProvider = policyProvider
         self.activityLog = activityLog
+        self.proposalStore = proposalStore
+        self.snapshotStore = snapshotStore
     }
 
     func availableDefinitions() -> [AgentToolDefinition] {
@@ -382,7 +491,7 @@ final class AgentToolRegistry: @unchecked Sendable {
 
         let policy = policyProvider()
         guard policy.allows(def.scope) else {
-            let msg = "权限被拒绝：当前未开放「\(def.scope.title)」权限，请在梦屿「工具 → MCP」中开启。"
+            let msg = "权限被拒绝：当前未开放「\(def.scope.title)」权限，请在梦屿「工具 → MCP 服务」中开启。"
             activityLog.record(
                 caller: caller, toolName: name, arguments: arguments,
                 outcome: .denied, detail: msg, durationMs: elapsedMs(since: started)
@@ -391,6 +500,33 @@ final class AgentToolRegistry: @unchecked Sendable {
         }
 
         do {
+            if def.isWrite {
+                let proposal = try await buildWriteProposal(
+                    name: name,
+                    arguments: arguments,
+                    caller: caller,
+                    mask: policy.maskSensitiveData
+                )
+                proposalStore.enqueue(proposal)
+                let responseObj: [String: Any] = [
+                    "status": "pending_confirmation",
+                    "proposalId": proposal.id,
+                    "title": proposal.title,
+                    "summary": proposal.summary,
+                    "validation": proposal.validationSummary,
+                    "diffPreview": proposal.diffPreview,
+                    "message": "已通过校验并生成变更预览，等待用户在梦屿 App 内确认后才会生效；请勿假定已生效。",
+                ]
+                let text = encodeJSON(responseObj)
+                activityLog.record(
+                    caller: caller, toolName: name, arguments: arguments,
+                    outcome: .pending, detail: "待确认 \(proposal.id)：\(proposal.title)",
+                    durationMs: elapsedMs(since: started)
+                )
+                return AgentToolCallResult(
+                    isError: false, text: text, permissionDenied: false, proposalID: proposal.id)
+            }
+
             let payload = try await executeReadTool(name: name, arguments: arguments, mask: policy.maskSensitiveData)
             let jsonText = encodeJSON(payload)
             let finalText = policy.maskSensitiveData ? SensitiveMasker.maskText(jsonText) : jsonText
@@ -408,6 +544,287 @@ final class AgentToolRegistry: @unchecked Sendable {
             return AgentToolCallResult(isError: true, text: "调用失败：\(msg)", permissionDenied: false)
         }
     }
+
+    // MARK: - 人工确认/拒绝执行（仅由 App UI 按钮调用，绝不对 MCP / AI 直接暴露）
+
+    func confirmProposal(id: String, reconnectIfConnected: Bool = true) async throws -> WriteProposal {
+        let started = Date()
+        guard let proposal = proposalStore.proposal(id: id) else {
+            throw ClashAPIError.invalidPayload("未找到提案 \(id)")
+        }
+        guard proposal.status == .pending else {
+            throw ClashAPIError.invalidPayload("提案 \(id) 当前状态为「\(proposal.status.displayTitle)」，不能重复执行")
+        }
+
+        do {
+            var backupSnapshotID: String?
+            var noticeDetail = proposal.summary
+
+            switch proposal.action {
+            case .setMode(_, let targetMode):
+                try await dataSource.applySetMode(targetMode)
+                noticeDetail = "出站模式已切换为「\(targetMode.title)」"
+
+            case .selectProxy(let group, _, let targetNode):
+                try await dataSource.applySelectProxy(group: group, node: targetNode)
+                noticeDetail = "策略组「\(group)」已切换至「\(targetNode)」"
+
+            case .updateConfig(let profileID, let oldName, let newName, let newYAML, let reason):
+                // 执行前二次走同一套配置校验（纵深防御）
+                _ = try ConfigYAMLTools.validateYAML(newYAML)
+                if let current = await dataSource.activeProfileDetail() {
+                    let snap = try snapshotStore.saveSnapshot(
+                        profileID: current.id,
+                        profileName: current.name,
+                        yaml: current.yaml,
+                        reason: "修改前自动备份（\(reason)）"
+                    )
+                    backupSnapshotID = snap.id
+                }
+                try await dataSource.applyUpdatedConfig(
+                    profileID: profileID,
+                    newName: newName.isEmpty ? oldName : newName,
+                    newYAML: newYAML,
+                    reconnectIfConnected: reconnectIfConnected
+                )
+                noticeDetail = "已更新配置「\(newName.isEmpty ? oldName : newName)」，已自动保存回滚快照"
+
+            case .rollbackConfig(_, let profileID, let profileName, let restoredYAML):
+                _ = try ConfigYAMLTools.validateYAML(restoredYAML)
+                if let current = await dataSource.activeProfileDetail() {
+                    let snap = try snapshotStore.saveSnapshot(
+                        profileID: current.id,
+                        profileName: current.name,
+                        yaml: current.yaml,
+                        reason: "回滚前自动备份"
+                    )
+                    backupSnapshotID = snap.id
+                }
+                try await dataSource.applyUpdatedConfig(
+                    profileID: profileID,
+                    newName: profileName,
+                    newYAML: restoredYAML,
+                    reconnectIfConnected: reconnectIfConnected
+                )
+                noticeDetail = "已回滚配置「\(profileName)」到选定快照"
+            }
+
+            let updated = proposalStore.markApplied(id: id, snapshotIDBeforeApply: backupSnapshotID) ?? proposal
+            activityLog.record(
+                caller: proposal.caller,
+                toolName: "\(proposal.toolName)#confirm",
+                arguments: ["proposal_id": id],
+                outcome: .ok,
+                detail: "用户确认生效：\(noticeDetail)",
+                durationMs: elapsedMs(since: started)
+            )
+            onChangeNotice?(ChangeNotice(
+                title: proposal.title,
+                detail: noticeDetail,
+                isRollbackAvailable: backupSnapshotID != nil,
+                snapshotID: backupSnapshotID
+            ))
+            return updated
+        } catch {
+            let msg = error.localizedDescription
+            proposalStore.markFailed(id: id, error: msg)
+            activityLog.record(
+                caller: proposal.caller,
+                toolName: "\(proposal.toolName)#confirm",
+                arguments: ["proposal_id": id],
+                outcome: .error,
+                detail: "确认执行失败：\(msg)",
+                durationMs: elapsedMs(since: started)
+            )
+            throw error
+        }
+    }
+
+    func rejectProposal(id: String) {
+        guard let proposal = proposalStore.proposal(id: id), proposal.status == .pending else { return }
+        proposalStore.markRejected(id: id)
+        activityLog.record(
+            caller: proposal.caller,
+            toolName: "\(proposal.toolName)#reject",
+            arguments: ["proposal_id": id],
+            outcome: .denied,
+            detail: "用户拒绝了变更提案「\(proposal.title)」",
+            durationMs: 0
+        )
+    }
+
+    // MARK: - 写提案构造与校验（不产生任何副作用）
+
+    private func buildWriteProposal(
+        name: String,
+        arguments: [String: Any],
+        caller: ToolCallerKind,
+        mask: Bool
+    ) async throws -> WriteProposal {
+        let proposalID = WriteProposalStore.makeProposalID()
+        switch name {
+        case "propose_set_mode":
+            guard let raw = (arguments["mode"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  let target = ProxyMode(rawValue: raw) else {
+                throw ClashAPIError.invalidPayload("mode 必须是 rule / global / direct")
+            }
+            let currentMode = try await dataSource.fetchMode()
+            return WriteProposal(
+                id: proposalID,
+                caller: caller,
+                toolName: name,
+                title: "切换出站模式为「\(target.title)」",
+                summary: "将实时出站模式从「\(currentMode.title)」切换为「\(target.title)」（立即生效，不断开 VPN）。",
+                validationSummary: "运行态校验通过（内核在线）",
+                diffPreview: "- mode: \(currentMode.rawValue) (\(currentMode.title))\n+ mode: \(target.rawValue) (\(target.title))",
+                action: .setMode(from: currentMode, to: target),
+                createdAt: Date(),
+                status: .pending
+            )
+
+        case "propose_select_proxy":
+            guard let groupName = (arguments["group"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !groupName.isEmpty,
+                  let nodeName = (arguments["node"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !nodeName.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 group 或 node")
+            }
+            let snap = try await dataSource.fetchProxies()
+            guard let group = snap.groups.first(where: { $0.name == groupName }) else {
+                throw ClashAPIError.invalidPayload("未找到策略组「\(groupName)」")
+            }
+            guard group.isSelectable else {
+                throw ClashAPIError.invalidPayload("策略组「\(groupName)」类型为 \(group.typeDisplayName)，仅手动选择（Selector）组支持切换节点")
+            }
+            guard group.all.contains(nodeName) else {
+                throw ClashAPIError.invalidPayload("策略组「\(groupName)」中不存在节点「\(nodeName)」")
+            }
+            return WriteProposal(
+                id: proposalID,
+                caller: caller,
+                toolName: name,
+                title: "切换策略组「\(groupName)」",
+                summary: "将策略组「\(groupName)」当前节点从「\(group.now)」切换至「\(nodeName)」（立即生效，不断开 VPN）。",
+                validationSummary: "运行态校验通过：Selector 组存在且目标节点在候选列表中",
+                diffPreview: "- \(groupName): \(group.now)\n+ \(groupName): \(nodeName)",
+                action: .selectProxy(group: groupName, from: group.now, to: nodeName),
+                createdAt: Date(),
+                status: .pending
+            )
+
+        case "propose_add_rules":
+            let rawRules: [String]
+            if let arr = arguments["rules"] as? [String] {
+                rawRules = arr
+            } else if let anyArr = arguments["rules"] as? [Any] {
+                rawRules = anyArr.compactMap { $0 as? String }
+            } else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 rules（字符串数组）")
+            }
+            guard let current = await dataSource.activeProfileDetail() else {
+                throw ClashAPIError.invalidPayload("当前没有已启用的配置档案")
+            }
+            let (updatedYAML, addedRules, validation) = try ConfigYAMLTools.insertRules(
+                into: current.yaml, rawRules: rawRules)
+            let reason = (arguments["reason"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalReason = (reason?.isEmpty == false) ? reason! : "新增 \(addedRules.count) 条分流规则"
+            let diff = ConfigYAMLTools.unifiedDiffPreview(
+                oldText: current.yaml, newText: updatedYAML, maskSensitive: mask)
+            return WriteProposal(
+                id: proposalID,
+                caller: caller,
+                toolName: name,
+                title: "添加 \(addedRules.count) 条分流规则",
+                summary: "向配置「\(current.name)」的 rules 顶部插入 \(addedRules.count) 条规则：\(addedRules.joined(separator: "；"))。确认后将先自动保存回滚快照。",
+                validationSummary: "配置预检通过：\(validation.summary)",
+                diffPreview: diff,
+                action: .updateConfig(
+                    profileID: current.id,
+                    profileName: current.name,
+                    newName: current.name,
+                    newYAML: updatedYAML,
+                    reason: finalReason
+                ),
+                createdAt: Date(),
+                status: .pending
+            )
+
+        case "propose_update_config":
+            guard let newRawYAML = arguments["yaml"] as? String,
+                  !newRawYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 yaml")
+            }
+            guard let current = await dataSource.activeProfileDetail() else {
+                throw ClashAPIError.invalidPayload("当前没有已启用的配置档案")
+            }
+            let validation = try ConfigYAMLTools.validateYAML(newRawYAML)
+            let requestedName = (arguments["name"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetName = (requestedName?.isEmpty == false) ? requestedName! : current.name
+            let reason = (arguments["reason"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalReason = (reason?.isEmpty == false) ? reason! : "受控更新配置 YAML"
+            let diff = ConfigYAMLTools.unifiedDiffPreview(
+                oldText: current.yaml, newText: validation.normalizedYAML, maskSensitive: mask)
+            return WriteProposal(
+                id: proposalID,
+                caller: caller,
+                toolName: name,
+                title: "修改配置「\(targetName)」",
+                summary: "更新配置「\(targetName)」（\(validation.nodeCount) 节点 · \(validation.groupCount) 策略组 · \(validation.byteCount) 字节）。确认后将先自动保存回滚快照。",
+                validationSummary: "配置预检通过：\(validation.summary)",
+                diffPreview: diff,
+                action: .updateConfig(
+                    profileID: current.id,
+                    profileName: current.name,
+                    newName: targetName,
+                    newYAML: validation.normalizedYAML,
+                    reason: finalReason
+                ),
+                createdAt: Date(),
+                status: .pending
+            )
+
+        case "propose_rollback_config":
+            guard let snapshotID = (arguments["snapshot_id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !snapshotID.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 snapshot_id")
+            }
+            guard let (meta, snapYAML) = snapshotStore.readYAML(for: snapshotID) else {
+                throw ClashAPIError.invalidPayload("未找到快照 \(snapshotID)")
+            }
+            guard let current = await dataSource.activeProfileDetail() else {
+                throw ClashAPIError.invalidPayload("当前没有已启用的配置档案")
+            }
+            let validation = try ConfigYAMLTools.validateYAML(snapYAML)
+            let diff = ConfigYAMLTools.unifiedDiffPreview(
+                oldText: current.yaml, newText: validation.normalizedYAML, maskSensitive: mask)
+            return WriteProposal(
+                id: proposalID,
+                caller: caller,
+                toolName: name,
+                title: "回滚配置「\(current.name)」",
+                summary: "将配置「\(current.name)」回滚到快照（原因：\(meta.reason)）。确认前会再自动备份当前版本。",
+                validationSummary: "快照预检通过：\(validation.summary)",
+                diffPreview: diff,
+                action: .rollbackConfig(
+                    snapshotID: snapshotID,
+                    profileID: current.id,
+                    profileName: current.name,
+                    restoredYAML: validation.normalizedYAML
+                ),
+                createdAt: Date(),
+                status: .pending
+            )
+
+        default:
+            throw ClashAPIError.invalidPayload("未实现的写提案工具 \(name)")
+        }
+    }
+
+    // MARK: - 只读工具执行
 
     private func executeReadTool(
         name: String,
@@ -684,6 +1101,41 @@ final class AgentToolRegistry: @unchecked Sendable {
             }
             if source == "tunnel" || source == "both" {
                 dict["tunnelLog"] = mask ? SensitiveMasker.maskText(logs.tunnelLog) : logs.tunnelLog
+            }
+            return dict
+
+        case "list_config_snapshots":
+            let fmt = ISO8601DateFormatter()
+            let snaps = snapshotStore.list().map { s -> [String: Any] in
+                [
+                    "snapshotId": s.id,
+                    "profileName": s.profileName,
+                    "reason": s.reason,
+                    "createdAt": fmt.string(from: s.createdAt),
+                    "nodeCount": s.nodeCount,
+                    "groupCount": s.groupCount,
+                    "byteCount": s.byteCount,
+                ]
+            }
+            return ["count": snaps.count, "snapshots": snaps]
+
+        case "get_write_proposal_status":
+            guard let id = (arguments["proposal_id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 proposal_id")
+            }
+            guard let p = proposalStore.proposal(id: id) else {
+                throw ClashAPIError.invalidPayload("未找到提案 \(id)")
+            }
+            var dict: [String: Any] = [
+                "proposalId": p.id,
+                "title": p.title,
+                "status": p.status.rawName,
+                "statusText": p.status.displayTitle,
+                "summary": p.summary,
+            ]
+            if let snap = p.snapshotIDBeforeApply {
+                dict["rollbackSnapshotId"] = snap
             }
             return dict
 

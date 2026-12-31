@@ -64,6 +64,16 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
         }
     }
 
+    func activeProfileDetail() async -> ActiveProfileDetail? {
+        await MainActor.run {
+            guard let store, let active = store.activeProfile,
+                  let yaml = store.yaml(for: active) else {
+                return nil
+            }
+            return ActiveProfileDetail(id: active.id, name: active.name, yaml: yaml)
+        }
+    }
+
     func fetchMode() async throws -> ProxyMode {
         try await ClashAPIClient.fetchMode(endpoint: try await requireEndpoint())
     }
@@ -125,6 +135,49 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
         return (appTail, tunnelTail)
     }
 
+    // MARK: - 受控写执行（仅经用户显式确认 WriteProposal 后触发）
+
+    func applySetMode(_ mode: ProxyMode) async throws {
+        try await ClashAPIClient.setMode(mode, endpoint: try await requireEndpoint())
+        AppLog.log("[变更] 用户确认切换出站模式为 \(mode.rawValue)")
+    }
+
+    func applySelectProxy(group: String, node: String) async throws {
+        try await ClashAPIClient.selectProxy(group: group, name: node, endpoint: try await requireEndpoint())
+        AppLog.log("[变更] 用户确认将策略组「\(group)」切换至「\(node)」")
+    }
+
+    func applyUpdatedConfig(
+        profileID: String,
+        newName: String,
+        newYAML: String,
+        reconnectIfConnected: Bool
+    ) async throws {
+        let shouldReconnect: Bool = try await MainActor.run {
+            guard let store else {
+                throw ClashAPIError.invalidPayload("配置仓库不可用")
+            }
+            let existingURL = store.profiles.first(where: { $0.id == profileID })?.sourceURL
+            let ok = store.saveEditedProfile(
+                id: profileID,
+                name: newName,
+                yamlText: newYAML,
+                sourceURL: existingURL
+            )
+            guard ok else {
+                throw ClashAPIError.invalidPayload(store.message ?? "保存配置未通过校验")
+            }
+            return reconnectIfConnected && (tunnel?.status == .connected)
+        }
+
+        if shouldReconnect, let tunnel {
+            let loopback = SharedState.loopbackEnabled
+            await tunnel.setEnabled(false, configYAML: nil, configName: newName, loopback: loopback)
+            try? await Task.sleep(nanoseconds: 850_000_000)
+            await tunnel.setEnabled(true, configYAML: newYAML, configName: newName, loopback: loopback)
+        }
+    }
+
     private static func tailLines(_ text: String, maxLines: Int) -> String {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         if lines.count <= maxLines { return text }
@@ -134,11 +187,12 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
 
 /// 主 App 统一工具与 MCP 枢纽：
 /// - 维护共用 AgentToolRegistry、细粒度权限、Keychain 令牌与活动审计日志
+/// - 维护受控写操作待确认队列（WriteProposalStore）、回滚快照（ConfigSnapshotStore）与变更通知
 /// - 驱动对外 MCPServer（仅跑在主 App，不进入隧道扩展）
-/// - 同时为 App 内 AI 助手提供同一份工具注册表与脱敏策略。
+/// - 同时为 App 内 AI 助手提供同一份工具注册表与安全确认机制。
 @MainActor
 final class AppToolHub: ObservableObject {
-    private static let policyKey = "mengyu.mcp.policy.v1"
+    private static let policyKey = "mengyu.mcp.policy.v2"
     private static let bindScopeKey = "mengyu.mcp.bindScope.v1"
     private static let portKey = "mengyu.mcp.port.v1"
     private static let tokenAccount = "mcp.bearer.token"
@@ -165,13 +219,20 @@ final class AppToolHub: ObservableObject {
     @Published var lastServerError: String?
     @Published private(set) var detectedAddresses: [MCPDetectedAddress] = []
     @Published private(set) var activityEntries: [ToolActivityEntry] = []
+    @Published private(set) var proposals: [WriteProposal] = []
+    @Published private(set) var snapshots: [ConfigSnapshotMeta] = []
+    @Published var presentingProposal: WriteProposal?
+    @Published var latestNotice: ChangeNotice?
     @Published private(set) var tokenMaskDisplay: String = ""
 
     private let policyBox: LockedValue<ToolAccessPolicy>
     private let tokenBox: LockedValue<String>
     let activityLog: ToolActivityLog
+    let proposalStore: WriteProposalStore
+    let snapshotStore: ConfigSnapshotStore
     private var server: MCPServer?
     private var registryStorage: AgentToolRegistry?
+    private weak var attachedTunnel: TunnelManager?
 
     init() {
         let initialPolicy: ToolAccessPolicy
@@ -207,9 +268,30 @@ final class AppToolHub: ObservableObject {
         let log = ToolActivityLog(fileURL: auditURL)
         self.activityLog = log
         self.activityEntries = log.list()
+
+        let pStore = WriteProposalStore()
+        self.proposalStore = pStore
+        self.proposals = pStore.all()
+
+        let sStore = ConfigSnapshotStore(directory: ConfigSnapshotStore.defaultDirectory())
+        self.snapshotStore = sStore
+        self.snapshots = sStore.list()
+
         log.onChange = { [weak self] items in
             Task { @MainActor [weak self] in
                 self?.activityEntries = items
+            }
+        }
+        pStore.onChange = { [weak self] items in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let oldPendingIDs = Set(self.proposals.filter { $0.status == .pending }.map(\.id))
+                self.proposals = items
+                if let newestPending = items.first(where: { $0.status == .pending && !oldPendingIDs.contains($0.id) }) {
+                    if self.presentingProposal == nil {
+                        self.presentingProposal = newestPending
+                    }
+                }
             }
         }
         refreshDetectedAddresses()
@@ -217,23 +299,88 @@ final class AppToolHub: ObservableObject {
 
     func attach(tunnel: TunnelManager, store: ConfigStore) {
         guard registryStorage == nil else { return }
+        attachedTunnel = tunnel
         let dataSource = LiveAppToolDataSource(tunnel: tunnel, store: store)
         let box = policyBox
-        registryStorage = AgentToolRegistry(
+        let reg = AgentToolRegistry(
             dataSource: dataSource,
             policyProvider: { box.get() },
-            activityLog: activityLog
+            activityLog: activityLog,
+            proposalStore: proposalStore,
+            snapshotStore: snapshotStore
         )
+        reg.onChangeNotice = { [weak self] notice in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.latestNotice = notice
+                self.snapshots = self.snapshotStore.list()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    if self?.latestNotice?.id == notice.id {
+                        self?.latestNotice = nil
+                    }
+                }
+            }
+        }
+        registryStorage = reg
     }
 
     var registry: AgentToolRegistry? { registryStorage }
+
+    var isTunnelConnected: Bool {
+        attachedTunnel?.status == .connected
+    }
+
+    var pendingProposals: [WriteProposal] {
+        proposals.filter { $0.status == .pending }
+    }
 
     var enabledToolCount: Int {
         AgentToolRegistry.allDefinitions.filter { policy.allows($0.scope) }.count
     }
 
+    var enabledReadToolCount: Int {
+        AgentToolRegistry.allDefinitions.filter { !$0.isWrite && policy.allows($0.scope) }.count
+    }
+
+    var enabledWriteToolCount: Int {
+        AgentToolRegistry.allDefinitions.filter { $0.isWrite && policy.allows($0.scope) }.count
+    }
+
     var rawTokenForAuthorizedCopy: String {
         tokenBox.get()
+    }
+
+    func confirmProposal(id: String, reconnectIfConnected: Bool) async throws {
+        guard let registry = registryStorage else {
+            throw ClashAPIError.invalidPayload("工具注册表未就绪")
+        }
+        _ = try await registry.confirmProposal(id: id, reconnectIfConnected: reconnectIfConnected)
+        snapshots = snapshotStore.list()
+        if presentingProposal?.id == id {
+            presentingProposal = pendingProposals.first
+        }
+    }
+
+    func rejectProposal(id: String) {
+        registryStorage?.rejectProposal(id: id)
+        if presentingProposal?.id == id {
+            presentingProposal = pendingProposals.first
+        }
+    }
+
+    /// 用户在 App 内一键发起快照回滚预览（仍走确认弹窗展示 Diff）。
+    func startRollbackPreview(snapshotID: String) async {
+        guard let registry = registryStorage else { return }
+        _ = await registry.callTool(
+            name: "propose_rollback_config",
+            arguments: ["snapshot_id": snapshotID],
+            caller: .aiAssistant
+        )
+    }
+
+    func refreshSnapshots() {
+        snapshots = snapshotStore.list()
     }
 
     func rotateToken() {
@@ -276,7 +423,7 @@ final class AppToolHub: ObservableObject {
             activePort = srv.boundPort
             isServerRunning = true
             refreshDetectedAddresses()
-            AppLog.log("[MCP] 服务已启动 \(bindScope.bindAddress):\(srv.boundPort)（只读工具 \(enabledToolCount) 个）")
+            AppLog.log("[MCP] 服务已启动 \(bindScope.bindAddress):\(srv.boundPort)（只读 \(enabledReadToolCount) / 受控写 \(enabledWriteToolCount)）")
         } catch {
             isServerRunning = false
             activePort = 0

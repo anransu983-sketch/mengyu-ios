@@ -436,28 +436,56 @@ do {
     check("OpenAI解析tool参数", (reply.toolCalls[0].parsedArguments()["host"] as? String) == "google.com")
 }
 
-// 19. 端到端 MCPServer + AgentToolRegistry + 权限控制 + 敏感脱敏 + 审计日志
+// 19. 端到端 MCPServer + AgentToolRegistry + 权限控制 + 敏感脱敏 + 受控写提案/确认/回滚 + 审计日志
 do {
     final class MockToolDataSource: AgentToolDataSource, @unchecked Sendable {
+        private let lock = NSLock()
+        private var currentYAML = """
+        proxies:
+          - name: 节点A
+            type: ss
+            server: example.com
+            port: 8388
+            cipher: aes-128-gcm
+            password: super_secret_node_pwd
+        proxy-groups:
+          - name: Proxy
+            type: select
+            proxies:
+              - 节点A
+              - DIRECT
+        rules:
+          - MATCH,Proxy
+        """
+        private var currentMode: ProxyMode = .rule
+        private var selectedNode = "节点A"
+
+        func getYAML() -> String { lock.lock(); defer { lock.unlock() }; return currentYAML }
+        func getMode() -> ProxyMode { lock.lock(); defer { lock.unlock() }; return currentMode }
+        func getSelectedNode() -> String { lock.lock(); defer { lock.unlock() }; return selectedNode }
+
         func runtimeStatus() async -> ToolRuntimeStatusSnapshot {
             ToolRuntimeStatusSnapshot(
                 vpnStatus: "connected(已连接)", isConnected: true, connectedSeconds: 120,
                 coreVersion: "v1.19.35-clash.2", activeProfileName: "测试主力",
-                activeProfileNodeCount: 3, activeProfileGroupCount: 2,
+                activeProfileNodeCount: 1, activeProfileGroupCount: 1,
                 loopbackEnabled: false, controllerPort: 3092
             )
         }
         func profileSummaries() async -> [ToolProfileSummary] {
             [
                 ToolProfileSummary(
-                    id: "p1", name: "测试主力", isActive: true, nodeCount: 3, groupCount: 2,
-                    byteCount: 2048, sourceHost: "sub.example.com",
+                    id: "p1", name: "测试主力", isActive: true, nodeCount: 1, groupCount: 1,
+                    byteCount: getYAML().utf8.count, sourceHost: "sub.example.com",
                     sourceURL: "https://sub.example.com/sub?token=super_secret_sub_token",
                     updatedAtISO: "2026-12-31T19:00:00Z"
                 )
             ]
         }
-        func fetchMode() async throws -> ProxyMode { .rule }
+        func activeProfileDetail() async -> ActiveProfileDetail? {
+            ActiveProfileDetail(id: "p1", name: "测试主力", yaml: getYAML())
+        }
+        func fetchMode() async throws -> ProxyMode { getMode() }
         func fetchTraffic() async throws -> TrafficSnapshot {
             TrafficSnapshot(up: 100, down: 200, upTotal: 1000, downTotal: 2000, rateFresh: true)
         }
@@ -468,7 +496,14 @@ do {
             ConnectionsSnapshot(downloadTotal: 2000, uploadTotal: 1000, connections: [])
         }
         func fetchProxies() async throws -> ProxiesSnapshot {
-            ProxiesSnapshot(groups: [], nodesByName: [:])
+            ProxiesSnapshot(
+                groups: [
+                    ProxyGroupInfo(name: "Proxy", type: "Selector", now: getSelectedNode(), all: ["节点A", "DIRECT"], udp: true, alive: true)
+                ],
+                nodesByName: [
+                    "节点A": ProxyNodeInfo(name: "节点A", type: "Shadowsocks", alive: true, udp: true, latestDelay: 75)
+                ]
+            )
         }
         func testNodeDelay(name: String, timeoutMs: Int) async throws -> Int { 75 }
         func fetchRuleHits(limit: Int) async throws -> RuleHitsPage {
@@ -491,6 +526,15 @@ do {
         func readLogs(source: String, maxLines: Int) async -> (appLog: String, tunnelLog: String) {
             ("app ok password=topsecret", "tunnel ok")
         }
+        func applySetMode(_ mode: ProxyMode) async throws {
+            lock.lock(); currentMode = mode; lock.unlock()
+        }
+        func applySelectProxy(group: String, node: String) async throws {
+            lock.lock(); selectedNode = node; lock.unlock()
+        }
+        func applyUpdatedConfig(profileID: String, newName: String, newYAML: String, reconnectIfConnected: Bool) async throws {
+            lock.lock(); currentYAML = newYAML; lock.unlock()
+        }
     }
 
     final class PolicyBox: @unchecked Sendable {
@@ -504,14 +548,23 @@ do {
         }
     }
 
+    let snapDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mengyu-snaptest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: snapDir) }
+
+    let mockDS = MockToolDataSource()
     let policyBox = PolicyBox()
     let audit = ToolActivityLog()
+    let proposalStore = WriteProposalStore()
+    let snapStore = ConfigSnapshotStore(directory: snapDir)
     let registry = AgentToolRegistry(
-        dataSource: MockToolDataSource(),
+        dataSource: mockDS,
         policyProvider: { policyBox.get() },
-        activityLog: audit
+        activityLog: audit,
+        proposalStore: proposalStore,
+        snapshotStore: snapStore
     )
-    let mcpToken = "my_mcp_selftest_token_030"
+    let mcpToken = "my_mcp_selftest_token_040"
     let mcpServer = MCPServer(
         port: 0,
         bindScope: .loopbackOnly,
@@ -555,7 +608,7 @@ do {
 
     let (listCode, listBody) = mcpPost(["jsonrpc": "2.0", "id": 2, "method": "tools/list"], auth: "Bearer \(mcpToken)")
     let tools = ((listBody?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
-    check("MCP只读工具全量暴露", listCode == 200 && tools.count == AgentToolRegistry.allDefinitions.count, "count=\(tools.count)")
+    check("MCP工具全量暴露", listCode == 200 && tools.count == AgentToolRegistry.allDefinitions.count, "count=\(tools.count)")
 
     let (callCode, callBody) = mcpPost([
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -567,6 +620,56 @@ do {
           callCode == 200 && (callResult?["isError"] as? Bool) == false
           && firstText.contains("sub.example.com") && !firstText.contains("super_secret_sub_token"),
           firstText)
+
+    // 受控写：通过 MCP 提交加规则提案，未确认前绝不修改配置；确认后自动留快照并生效，再回滚恢复原状
+    let (_, proposeBody) = mcpPost([
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": ["name": "propose_add_rules", "arguments": ["rules": ["DOMAIN-SUFFIX,icloud.com,DIRECT"]]],
+    ], auth: "Bearer \(mcpToken)")
+    let propResult = proposeBody?["result"] as? [String: Any]
+    let propText = ((propResult?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    let propJSON = (try? JSONSerialization.jsonObject(with: Data(propText.utf8))) as? [String: Any]
+    let propID = propJSON?["proposalId"] as? String ?? ""
+    check("受控写仅生成待确认提案不直写",
+          (propJSON?["status"] as? String) == "pending_confirmation"
+          && !propID.isEmpty
+          && !mockDS.getYAML().contains("icloud.com"),
+          propText)
+
+    let confirmSem = DispatchSemaphore(value: 0)
+    final class SnapHolder: @unchecked Sendable { var snapID: String? }
+    let holder = SnapHolder()
+    Task {
+        let applied = try? await registry.confirmProposal(id: propID, reconnectIfConnected: false)
+        holder.snapID = applied?.snapshotIDBeforeApply
+        confirmSem.signal()
+    }
+    _ = confirmSem.wait(timeout: .now() + 5)
+    check("用户确认后规则写入且生成快照",
+          mockDS.getYAML().contains("DOMAIN-SUFFIX,icloud.com,DIRECT") && holder.snapID != nil)
+
+    // 通过回滚提案恢复原配置
+    let (_, rbBody) = mcpPost([
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": ["name": "propose_rollback_config", "arguments": ["snapshot_id": holder.snapID ?? ""]],
+    ], auth: "Bearer \(mcpToken)")
+    let rbText = (((rbBody?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    let rbJSON = (try? JSONSerialization.jsonObject(with: Data(rbText.utf8))) as? [String: Any]
+    let rbID = rbJSON?["proposalId"] as? String ?? ""
+    let rbSem = DispatchSemaphore(value: 0)
+    Task {
+        _ = try? await registry.confirmProposal(id: rbID, reconnectIfConnected: false)
+        rbSem.signal()
+    }
+    _ = rbSem.wait(timeout: .now() + 5)
+    check("确认回滚后恢复原配置", !mockDS.getYAML().contains("icloud.com"))
+
+    // 校验拦截：非法规则或 sing-box JSON 必须直接拒绝
+    let (_, badRuleBody) = mcpPost([
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": ["name": "propose_add_rules", "arguments": ["rules": ["INVALID_RULE_NO_COMMA"]]],
+    ], auth: "Bearer \(mcpToken)")
+    check("非法分流规则被预检拦截", ((badRuleBody?["result"] as? [String: Any])?["isError"] as? Bool) == true)
 
     // 关闭 logs 权限后验证 tools/list 自动隐藏且 tools/call 被拒并记入审计日志
     policyBox.disable(.logs)
@@ -584,6 +687,45 @@ do {
     check("审计日志记录成功与拒绝",
           audit.list().contains { $0.toolName == "get_profiles_summary" && $0.outcome == .ok }
           && audit.list().contains { $0.toolName == "get_logs" && $0.outcome == .denied })
+}
+
+// 20. OpenAIClient：思考过程（reasoning_content / <think>）、Token 消耗与服务端额度解码
+do {
+    let reasoningJSON = Data(#"""
+    {
+      "choices": [{
+        "finish_reason": "stop",
+        "message": {
+          "role": "assistant",
+          "reasoning_content": "先核对节点延迟，再判断直连规则。",
+          "content": "<think>补充检查 DNS</think>\n当前连接正常。"
+        }
+      }],
+      "usage": {
+        "prompt_tokens": 1200,
+        "completion_tokens": 350,
+        "total_tokens": 1550,
+        "completion_tokens_details": { "reasoning_tokens": 180 }
+      }
+    }
+    """#.utf8)
+    let r = try! OpenAIClient.decodeChatReply(reasoningJSON)
+    check("解析思考过程", r.reasoning.contains("先核对节点延迟") && r.reasoning.contains("补充检查 DNS"), r.reasoning)
+    check("正文剥离think标签", r.content == "当前连接正常。", r.content)
+    check("解析Token消耗与思考Token",
+          r.usage?.promptTokens == 1200 && r.usage?.totalTokens == 1550 && r.usage?.reasoningTokens == 180)
+
+    let dsBal = Data(#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"12.34","granted_balance":"2.00","topped_up_balance":"10.34"}]}"#.utf8)
+    let q1 = try! OpenAIClient.decodeDeepSeekBalance(dsBal)
+    check("解码DeepSeek余额", q1.currency == "CNY" && q1.remainingBalance == 12.34)
+
+    let orCredits = Data(#"{"data":{"total_credits":20.0,"total_usage":4.5}}"#.utf8)
+    let q2 = try! OpenAIClient.decodeOpenRouterCredits(orCredits)
+    check("解码OpenRouter额度", q2.currency == "USD" && q2.remainingBalance == 15.5)
+
+    let sfInfo = Data(#"{"data":{"balance":"8.50","totalBalance":"9.25"}}"#.utf8)
+    let q3 = try! OpenAIClient.decodeSiliconFlowUserInfo(sfInfo)
+    check("解码硅基流动余额", q3.currency == "CNY" && q3.remainingBalance == 9.25)
 }
 
 if failures > 0 {

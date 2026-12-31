@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showingImport = false
     @State private var showingNoConfigAlert = false
     @State private var editingActiveProfile: ConfigProfile?
+    @State private var activeShortcutTool: MengYuTool?
 
     @State private var homeMode: ProxyMode = .rule
     @State private var homeTraffic: TrafficSnapshot?
@@ -46,6 +47,24 @@ struct ContentView: View {
                     Label("配置", systemImage: "slider.horizontal.3")
                 }
                 .tag(3)
+        }
+        .overlay(alignment: .top) {
+            if let notice = toolHub.latestNotice {
+                ChangeNoticeBanner(
+                    notice: notice,
+                    onRollback: { snapID in
+                        toolHub.latestNotice = nil
+                        Task { await toolHub.startRollbackPreview(snapshotID: snapID) }
+                    },
+                    onDismiss: { toolHub.latestNotice = nil }
+                )
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toolHub.latestNotice?.id)
+        .sheet(item: $toolHub.presentingProposal) { proposal in
+            WriteProposalConfirmSheet(proposal: proposal, hub: toolHub)
         }
         .alert("先导入或新建配置", isPresented: $showingNoConfigAlert) {
             Button("去导入") { showingImport = true }
@@ -220,6 +239,35 @@ struct ContentView: View {
                     }
                 }
 
+                if !toolHub.pendingProposals.isEmpty {
+                    Section("待你确认的变更（\(toolHub.pendingProposals.count)）") {
+                        ForEach(toolHub.pendingProposals) { item in
+                            Button {
+                                toolHub.presentingProposal = item
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "exclamationmark.shield.fill")
+                                        .foregroundStyle(.orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(item.caller.rawValue)：\(item.title)")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(item.summary)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text("去确认")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
                 if !pinnedTools.pinned.isEmpty {
                     Section {
                         LazyVGrid(
@@ -227,9 +275,8 @@ struct ContentView: View {
                             spacing: 10
                         ) {
                             ForEach(pinnedTools.pinned) { tool in
-                                NavigationLink {
-                                    ToolDestinationView(
-                                        tool: tool, tunnel: tunnel, hub: toolHub, aiStore: aiStore)
+                                Button {
+                                    activeShortcutTool = tool
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: tool.icon)
@@ -317,6 +364,9 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("梦屿")
+            .navigationDestination(item: $activeShortcutTool) { tool in
+                ToolDestinationView(tool: tool, tunnel: tunnel, hub: toolHub, aiStore: aiStore)
+            }
             .onAppear { isHomeVisible = true }
             .onDisappear { isHomeVisible = false }
             .task(id: "\(tunnel.status.rawValue)-\(isHomeVisible)-\(selectedTab)") {

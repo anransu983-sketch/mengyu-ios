@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// MCP 服务端管理页：服务启停、绑定范围（本机 / Tailscale 局域网）、Keychain 鉴权令牌、
-/// 细粒度只读权限开关、敏感数据脱敏、客户端配置复制、一键本地自检与活动审计日志。
+/// MCP 服务端管理页：服务启停、绑定范围（本机 / Tailscale 局域网）、待确认写提案队列、
+/// 配置回滚快照、Keychain 鉴权令牌、细粒度读写权限开关、敏感数据脱敏、本地自检与活动审计日志。
 struct MCPView: View {
     @ObservedObject var hub: AppToolHub
 
@@ -14,8 +14,54 @@ struct MCPView: View {
     @State private var runningSelfCheck = false
     @State private var confirmingRotate = false
 
+    private var readScopes: [ToolPermissionScope] {
+        ToolPermissionScope.allCases.filter { !$0.isWriteScope }
+    }
+
+    private var writeScopes: [ToolPermissionScope] {
+        ToolPermissionScope.allCases.filter { $0.isWriteScope }
+    }
+
     var body: some View {
         List {
+            if !hub.pendingProposals.isEmpty {
+                Section("待你确认的变更请求（\(hub.pendingProposals.count)）") {
+                    ForEach(hub.pendingProposals) { item in
+                        Button {
+                            hub.presentingProposal = item
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.shield.fill")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(item.caller.rawValue)
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(.orange)
+                                        Text(item.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    Text(item.summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                Text("预览")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
             Section {
                 HStack(spacing: 12) {
                     Circle()
@@ -26,7 +72,7 @@ struct MCPView: View {
                             .font(.headline)
                         Text(
                             hub.isServerRunning
-                                ? "监听 \(hub.bindScope.bindAddress):\(hub.activePort) · 开放 \(hub.enabledToolCount) 个只读工具"
+                                ? "监听 \(hub.bindScope.bindAddress):\(hub.activePort) · 只读 \(hub.enabledReadToolCount) / 受控写 \(hub.enabledWriteToolCount)"
                                 : "运行在主 App 内，不占隧道扩展内存"
                         )
                         .font(.caption)
@@ -83,7 +129,7 @@ struct MCPView: View {
                 if let status = selfCheckStatus {
                     Label(status, systemImage: selfCheckIsError ? "xmark.circle.fill" : "checkmark.circle.fill")
                         .font(.footnote)
-                        .foregroundStyle(selfCheckIsError ? .red : .green)
+                        .foregroundStyle(selfCheckIsError ? Color.red : Color.green)
                 }
             } header: {
                 Text("MCP 服务端")
@@ -188,30 +234,58 @@ struct MCPView: View {
 
             Section {
                 Toggle("敏感数据默认脱敏", isOn: $hub.policy.maskSensitiveData)
-                ForEach(ToolPermissionScope.allCases) { scope in
-                    Toggle(isOn: Binding(
-                        get: { hub.policy.allows(scope) },
-                        set: { allowed in
-                            if allowed {
-                                hub.policy.enabledScopes.insert(scope)
-                            } else {
-                                hub.policy.enabledScopes.remove(scope)
+                ForEach(readScopes) { scope in
+                    scopeToggleRow(scope)
+                }
+            } header: {
+                Text("只读权限与脱敏（与 AI 助手共用）")
+            }
+
+            Section {
+                ForEach(writeScopes) { scope in
+                    scopeToggleRow(scope)
+                }
+            } header: {
+                Text("受控写权限（必须预览并手动确认才生效）")
+            } footer: {
+                Text("开启写权限也绝不静默直写：所有写操作强制走同一套 ConfigStore + ConfigInspect 校验管道、生成脱敏 Diff 预览并弹出确认窗口，确认前自动保存回滚快照。")
+            }
+
+            Section {
+                if hub.snapshots.isEmpty {
+                    Text("尚无回滚快照（每次确认修改配置前会自动保存）")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(hub.snapshots.prefix(15)) { snap in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(snap.profileName)
+                                    .font(.subheadline.weight(.medium))
+                                Text(snap.reason)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                HStack(spacing: 8) {
+                                    Text("\(snap.nodeCount) 节点 · \(snap.groupCount) 组")
+                                    Text(snap.createdAt, style: .date)
+                                    Text(snap.createdAt, style: .time)
+                                }
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
                             }
+                            Spacer()
+                            Button("回滚") {
+                                Task { await hub.startRollbackPreview(snapshotID: snap.id) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(scope.title)
-                                .font(.subheadline)
-                            Text(scope.description)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                        .padding(.vertical, 2)
                     }
                 }
             } header: {
-                Text("细粒度权限与脱敏（与 AI 助手共用）")
-            } footer: {
-                Text("当前阶段仅开放 \(AgentToolRegistry.allDefinitions.count) 个只读工具（连接、流量、策略组/测速、规则/诊断、DNS、日志）。写工具将在下一版引入，并强制预览确认、同套校验与回滚。")
+                Text("配置回滚快照（最近 \(min(15, hub.snapshots.count)) / \(hub.snapshots.count) 份）")
             }
 
             Section {
@@ -273,6 +347,10 @@ struct MCPView: View {
         .onAppear {
             portText = String(hub.port)
             hub.refreshDetectedAddresses()
+            hub.refreshSnapshots()
+        }
+        .onDisappear {
+            revealToken = false
         }
         .confirmationDialog("重置 MCP 访问令牌？", isPresented: $confirmingRotate, titleVisibility: .visible) {
             Button("生成新令牌", role: .destructive) {
@@ -282,6 +360,28 @@ struct MCPView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("旧令牌会立即失效，已配置的 Claude Code / Codex / Antigravity 客户端需要更新令牌。")
+        }
+    }
+
+    @ViewBuilder
+    private func scopeToggleRow(_ scope: ToolPermissionScope) -> some View {
+        Toggle(isOn: Binding(
+            get: { hub.policy.allows(scope) },
+            set: { allowed in
+                if allowed {
+                    hub.policy.enabledScopes.insert(scope)
+                } else {
+                    hub.policy.enabledScopes.remove(scope)
+                }
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(scope.title)
+                    .font(.subheadline)
+                Text(scope.description)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -306,7 +406,7 @@ struct MCPView: View {
         do {
             let count = try await MCPServer.runLocalSelfCheck(port: p, token: hub.rawTokenForAuthorizedCopy)
             selfCheckIsError = false
-            selfCheckStatus = "自检通过：127.0.0.1:\(p)/mcp 正常响应 initialize 与 tools/list（\(count) 个只读工具）"
+            selfCheckStatus = "自检通过：127.0.0.1:\(p)/mcp 正常响应 initialize 与 tools/list（共 \(count) 个工具）"
         } catch {
             selfCheckIsError = true
             selfCheckStatus = "自检失败：\(error.localizedDescription)"
@@ -326,6 +426,8 @@ struct MCPView: View {
         switch outcome {
         case .ok:
             Text("成功").font(.caption2.weight(.semibold)).foregroundStyle(.green)
+        case .pending:
+            Text("待确认").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
         case .denied:
             Text("拒绝").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
         case .error:

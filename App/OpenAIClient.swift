@@ -8,8 +8,8 @@ struct AIProviderPreset: Identifiable, Sendable {
     let defaultModel: String
 
     static let all: [AIProviderPreset] = [
-        AIProviderPreset(name: "OpenAI", baseURL: "https://api.openai.com/v1", defaultModel: "gpt-4o-mini"),
         AIProviderPreset(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", defaultModel: "deepseek-chat"),
+        AIProviderPreset(name: "OpenAI", baseURL: "https://api.openai.com/v1", defaultModel: "gpt-4o-mini"),
         AIProviderPreset(name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", defaultModel: "openai/gpt-4o-mini"),
         AIProviderPreset(name: "硅基流动", baseURL: "https://api.siliconflow.cn/v1", defaultModel: "Qwen/Qwen2.5-72B-Instruct"),
         AIProviderPreset(name: "智谱 GLM", baseURL: "https://open.bigmodel.cn/api/paas/v4", defaultModel: "glm-4-flash"),
@@ -29,6 +29,41 @@ struct OpenAIToolCall: Equatable, Sendable {
         }
         return obj
     }
+}
+
+struct OpenAITokenUsage: Equatable, Codable, Sendable {
+    var promptTokens: Int
+    var completionTokens: Int
+    var totalTokens: Int
+    var reasoningTokens: Int?
+
+    static let zero = OpenAITokenUsage(promptTokens: 0, completionTokens: 0, totalTokens: 0, reasoningTokens: nil)
+
+    mutating func accumulate(_ other: OpenAITokenUsage) {
+        promptTokens += other.promptTokens
+        completionTokens += other.completionTokens
+        totalTokens += other.totalTokens
+        if let r = other.reasoningTokens {
+            reasoningTokens = (reasoningTokens ?? 0) + r
+        }
+    }
+
+    var shortSummary: String {
+        var text = "输入 \(promptTokens) · 输出 \(completionTokens) · 共 \(totalTokens) tokens"
+        if let r = reasoningTokens, r > 0 {
+            text += "（思考 \(r)）"
+        }
+        return text
+    }
+}
+
+struct OpenAIQuotaInfo: Equatable, Codable, Sendable {
+    var providerLabel: String
+    var currency: String
+    var remainingBalance: Double?
+    var totalUsed: Double?
+    var summaryText: String
+    var checkedAt: Date
 }
 
 struct OpenAIChatMessage: Sendable {
@@ -78,14 +113,17 @@ struct OpenAIChatMessage: Sendable {
 
 struct OpenAICompletionReply: Equatable, Sendable {
     var content: String
+    var reasoning: String
     var toolCalls: [OpenAIToolCall]
     var finishReason: String
+    var usage: OpenAITokenUsage?
 }
 
 enum OpenAIClientError: LocalizedError {
     case invalidBaseURL
     case missingAPIKey
     case missingModel
+    case quotaUnsupported(String)
     case httpError(Int, String)
     case invalidResponse(String)
 
@@ -97,6 +135,8 @@ enum OpenAIClientError: LocalizedError {
             return "未配置 API Key，请先在接口档案中保存"
         case .missingModel:
             return "未指定模型名称，请拉取模型列表或手动填写"
+        case .quotaUnsupported(let reason):
+            return reason
         case .httpError(let code, let detail):
             return detail.isEmpty ? "接口返回 HTTP \(code)" : "接口返回 HTTP \(code)：\(detail)"
         case .invalidResponse(let detail):
@@ -105,13 +145,16 @@ enum OpenAIClientError: LocalizedError {
     }
 }
 
-/// 纯 Foundation 的 OpenAI 兼容客户端（同时支持拉取 `/models` 与带 `tools` 的 `/chat/completions`）。
-/// API Key 仅放在请求头，绝不写入日志。
+/// 纯 Foundation 的 OpenAI 兼容客户端：
+/// - 支持 `/models`、带 `tools` 与 `temperature` 的 `/chat/completions`
+/// - 解析 `reasoning_content` / `reasoning` / `<think>...</think>` 思考过程与 `usage` Token 消耗
+/// - 适配 DeepSeek / OpenRouter / 硅基流动 / 兼容计费接口的服务端余额查询
+/// - API Key 仅放请求头，绝不写入日志。
 enum OpenAIClient {
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 45
-        config.timeoutIntervalForResource = 90
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 120
         return URLSession(configuration: config)
     }()
 
@@ -136,6 +179,17 @@ enum OpenAIClient {
         guard let base = normalizedBaseURL(baseURL) else { return nil }
         let cleanSuffix = suffix.hasPrefix("/") ? String(suffix.dropFirst()) : suffix
         return base.appendingPathComponent(cleanSuffix)
+    }
+
+    static func originURL(baseURL: String) -> URL? {
+        guard let url = normalizedBaseURL(baseURL),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.path = ""
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url
     }
 
     static func fetchModels(baseURL: String, apiKey: String) async throws -> [String] {
@@ -163,7 +217,8 @@ enum OpenAIClient {
         apiKey: String,
         model: String,
         messages: [OpenAIChatMessage],
-        tools: [[String: Any]]
+        tools: [[String: Any]],
+        temperature: Double = 0.3
     ) async throws -> OpenAICompletionReply {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw OpenAIClientError.missingAPIKey
@@ -176,10 +231,11 @@ enum OpenAIClient {
             throw OpenAIClientError.invalidBaseURL
         }
 
-        let bodyData = try buildChatRequestBody(model: cleanModel, messages: messages, tools: tools)
+        let bodyData = try buildChatRequestBody(
+            model: cleanModel, messages: messages, tools: tools, temperature: temperature)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 60
+        req.timeoutInterval = 90
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = bodyData
@@ -191,17 +247,88 @@ enum OpenAIClient {
         return try decodeChatReply(data)
     }
 
+    /// 按服务商真实接口查询服务端余额（支持 DeepSeek / OpenRouter / 硅基流动 / 常见中转计费接口，不支持时如实说明）。
+    static func fetchServerQuota(baseURL: String, apiKey: String) async throws -> OpenAIQuotaInfo {
+        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw OpenAIClientError.missingAPIKey
+        }
+        guard let base = normalizedBaseURL(baseURL), let origin = originURL(baseURL) else {
+            throw OpenAIClientError.invalidBaseURL
+        }
+        let host = (base.host ?? "").lowercased()
+
+        // 1. DeepSeek 官方余额接口：GET https://api.deepseek.com/user/balance
+        if host.contains("deepseek.com") {
+            let url = origin.appendingPathComponent("user/balance")
+            let data = try await getJSON(url: url, apiKey: apiKey)
+            return try decodeDeepSeekBalance(data)
+        }
+
+        // 2. OpenRouter 官方额度接口：GET https://openrouter.ai/api/v1/credits（回退 /key）
+        if host.contains("openrouter.ai") {
+            if let creditsURL = endpointURL(baseURL: baseURL, suffix: "credits"),
+               let data = try? await getJSON(url: creditsURL, apiKey: apiKey),
+               let parsed = try? decodeOpenRouterCredits(data) {
+                return parsed
+            }
+            if let keyURL = endpointURL(baseURL: baseURL, suffix: "key") {
+                let data = try await getJSON(url: keyURL, apiKey: apiKey)
+                return try decodeOpenRouterCredits(data)
+            }
+        }
+
+        // 3. 硅基流动 SiliconFlow：GET https://api.siliconflow.cn/v1/user/info
+        if host.contains("siliconflow.") {
+            if let infoURL = endpointURL(baseURL: baseURL, suffix: "user/info") {
+                let data = try await getJSON(url: infoURL, apiKey: apiKey)
+                return try decodeSiliconFlowUserInfo(data)
+            }
+        }
+
+        // 4. 通用 OpenAI / One-API / New-API 兼容中转接口探测：
+        //    依次尝试 /dashboard/billing/credit_grants 与 /dashboard/billing/subscription
+        let candidates: [(URL, (Data) throws -> OpenAIQuotaInfo)] = [
+            (base.appendingPathComponent("dashboard/billing/credit_grants"), decodeBillingCreditGrants),
+            (base.appendingPathComponent("dashboard/billing/subscription"), decodeBillingSubscription),
+            (origin.appendingPathComponent("user/balance"), decodeDeepSeekBalance),
+        ]
+        for (url, decoder) in candidates {
+            if let data = try? await getJSON(url: url, apiKey: apiKey),
+               let info = try? decoder(data) {
+                return info
+            }
+        }
+
+        throw OpenAIClientError.quotaUnsupported(
+            "该接口（\(host)）未提供公开余额查询接口（OpenAI 官方已停用密钥查询余额），本地仍会继续精确累计 Token 用量。"
+        )
+    }
+
+    private static func getJSON(url: URL, apiKey: String) async throws -> Data {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw OpenAIClientError.httpError(http.statusCode, extractAPIError(data))
+        }
+        return data
+    }
+
     // MARK: - 纯函数编解码（供 selftest 直接覆盖）
 
     static func buildChatRequestBody(
         model: String,
         messages: [OpenAIChatMessage],
-        tools: [[String: Any]]
+        tools: [[String: Any]],
+        temperature: Double = 0.3
     ) throws -> Data {
         var payload: [String: Any] = [
             "model": model,
             "messages": messages.map { $0.toJSONObject() },
-            "temperature": 0.2,
+            "temperature": max(0.0, min(2.0, temperature)),
         ]
         if !tools.isEmpty {
             payload["tools"] = tools
@@ -240,13 +367,27 @@ enum OpenAIClient {
             throw OpenAIClientError.invalidResponse("缺少 choices[0].message")
         }
         let finishReason = first["finish_reason"] as? String ?? ""
-        let content: String
+        var content: String
         if let text = message["content"] as? String {
             content = text
         } else if let parts = message["content"] as? [[String: Any]] {
             content = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
         } else {
             content = ""
+        }
+
+        // 解析思考过程：优先字段 reasoning_content / reasoning，其次提取正文里的 <think>...</think>
+        var reasoning = ""
+        if let r = message["reasoning_content"] as? String, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasoning = r.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let r = message["reasoning"] as? String, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasoning = r.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let (cleanedContent, inlineThink) = extractThinkTag(from: content)
+        content = cleanedContent
+        if !inlineThink.isEmpty {
+            reasoning = reasoning.isEmpty ? inlineThink : (reasoning + "\n\n" + inlineThink)
         }
 
         var toolCalls: [OpenAIToolCall] = []
@@ -269,7 +410,179 @@ enum OpenAIClient {
                 }
             }
         }
-        return OpenAICompletionReply(content: content, toolCalls: toolCalls, finishReason: finishReason)
+
+        let usage = decodeUsage(root["usage"] as? [String: Any])
+        return OpenAICompletionReply(
+            content: content,
+            reasoning: reasoning,
+            toolCalls: toolCalls,
+            finishReason: finishReason,
+            usage: usage
+        )
+    }
+
+    static func decodeUsage(_ obj: [String: Any]?) -> OpenAITokenUsage? {
+        guard let obj else { return nil }
+        let prompt = intValue(obj["prompt_tokens"])
+        let completion = intValue(obj["completion_tokens"])
+        var total = intValue(obj["total_tokens"])
+        if total == 0 && (prompt > 0 || completion > 0) {
+            total = prompt + completion
+        }
+        guard total > 0 || prompt > 0 || completion > 0 else { return nil }
+        var reasoningTokens: Int?
+        if let details = obj["completion_tokens_details"] as? [String: Any],
+           let r = details["reasoning_tokens"] {
+            let rv = intValue(r)
+            if rv > 0 { reasoningTokens = rv }
+        }
+        return OpenAITokenUsage(
+            promptTokens: prompt,
+            completionTokens: completion,
+            totalTokens: total,
+            reasoningTokens: reasoningTokens
+        )
+    }
+
+    static func extractThinkTag(from raw: String) -> (content: String, thinking: String) {
+        guard raw.contains("<think>") else { return (raw, "") }
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<think>([\s\S]*?)</think>"#, options: [.caseInsensitive]) else {
+            return (raw, "")
+        }
+        let ns = raw as NSString
+        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return (raw, "") }
+        var thoughts: [String] = []
+        let mutable = NSMutableString(string: raw)
+        for m in matches.reversed() {
+            if m.numberOfRanges > 1 {
+                let inner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { thoughts.insert(inner, at: 0) }
+            }
+            mutable.replaceCharacters(in: m.range, with: "")
+        }
+        let clean = (mutable as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (clean, thoughts.joined(separator: "\n\n"))
+    }
+
+    // MARK: - 服务端额度解码器
+
+    static func decodeDeepSeekBalance(_ data: Data) throws -> OpenAIQuotaInfo {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let infos = root["balance_infos"] as? [[String: Any]],
+              let first = infos.first else {
+            throw OpenAIClientError.invalidResponse("DeepSeek 余额响应缺少 balance_infos")
+        }
+        let currency = first["currency"] as? String ?? "CNY"
+        let total = doubleValue(first["total_balance"])
+        let granted = doubleValue(first["granted_balance"])
+        let topped = doubleValue(first["topped_up_balance"])
+        var parts: [String] = []
+        if let total { parts.append(String(format: "总余额 %.2f %@", total, currency)) }
+        if let topped, topped > 0 { parts.append(String(format: "充值 %.2f", topped)) }
+        if let granted, granted > 0 { parts.append(String(format: "赠送 %.2f", granted)) }
+        return OpenAIQuotaInfo(
+            providerLabel: "DeepSeek",
+            currency: currency,
+            remainingBalance: total,
+            totalUsed: nil,
+            summaryText: parts.isEmpty ? "已查询" : parts.joined(separator: " · "),
+            checkedAt: Date()
+        )
+    }
+
+    static func decodeOpenRouterCredits(_ data: Data) throws -> OpenAIQuotaInfo {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inner = root["data"] as? [String: Any] else {
+            throw OpenAIClientError.invalidResponse("OpenRouter 响应缺少 data")
+        }
+        if let total = doubleValue(inner["total_credits"]), let usage = doubleValue(inner["total_usage"]) {
+            let remaining = max(0, total - usage)
+            return OpenAIQuotaInfo(
+                providerLabel: "OpenRouter",
+                currency: "USD",
+                remainingBalance: remaining,
+                totalUsed: usage,
+                summaryText: String(format: "剩余 %.2f USD（已用 %.2f / 总额 %.2f）", remaining, usage, total),
+                checkedAt: Date()
+            )
+        }
+        if let limitRem = doubleValue(inner["limit_remaining"]) {
+            let usage = doubleValue(inner["usage"])
+            return OpenAIQuotaInfo(
+                providerLabel: "OpenRouter",
+                currency: "USD",
+                remainingBalance: limitRem,
+                totalUsed: usage,
+                summaryText: String(format: "Key 剩余 %.2f USD", limitRem),
+                checkedAt: Date()
+            )
+        }
+        throw OpenAIClientError.invalidResponse("OpenRouter 响应不含额度字段")
+    }
+
+    static func decodeSiliconFlowUserInfo(_ data: Data) throws -> OpenAIQuotaInfo {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inner = root["data"] as? [String: Any] else {
+            throw OpenAIClientError.invalidResponse("硅基流动响应缺少 data")
+        }
+        let total = doubleValue(inner["totalBalance"]) ?? doubleValue(inner["balance"])
+        guard let total else {
+            throw OpenAIClientError.invalidResponse("硅基流动响应缺少 balance")
+        }
+        return OpenAIQuotaInfo(
+            providerLabel: "硅基流动",
+            currency: "CNY",
+            remainingBalance: total,
+            totalUsed: nil,
+            summaryText: String(format: "总余额 %.2f CNY", total),
+            checkedAt: Date()
+        )
+    }
+
+    static func decodeBillingCreditGrants(_ data: Data) throws -> OpenAIQuotaInfo {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let avail = doubleValue(root["total_available"]) else {
+            throw OpenAIClientError.invalidResponse("credit_grants 缺少 total_available")
+        }
+        let used = doubleValue(root["total_used"])
+        return OpenAIQuotaInfo(
+            providerLabel: "兼容计费接口",
+            currency: "USD",
+            remainingBalance: avail,
+            totalUsed: used,
+            summaryText: String(format: "可用额度 %.2f USD", avail)
+                + (used.map { String(format: "（已用 %.2f）", $0) } ?? ""),
+            checkedAt: Date()
+        )
+    }
+
+    static func decodeBillingSubscription(_ data: Data) throws -> OpenAIQuotaInfo {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hard = doubleValue(root["hard_limit_usd"]) ?? doubleValue(root["system_hard_limit_usd"]) else {
+            throw OpenAIClientError.invalidResponse("subscription 缺少 hard_limit_usd")
+        }
+        return OpenAIQuotaInfo(
+            providerLabel: "兼容计费接口",
+            currency: "USD",
+            remainingBalance: hard,
+            totalUsed: nil,
+            summaryText: String(format: "配额上限 %.2f USD", hard),
+            checkedAt: Date()
+        )
+    }
+
+    private static func intValue(_ any: Any?) -> Int {
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String, let v = Int(s) { return v }
+        return 0
+    }
+
+    private static func doubleValue(_ any: Any?) -> Double? {
+        if let n = any as? NSNumber { return n.doubleValue }
+        if let s = any as? String, let v = Double(s) { return v }
+        return nil
     }
 
     private static func extractAPIError(_ data: Data) -> String {
