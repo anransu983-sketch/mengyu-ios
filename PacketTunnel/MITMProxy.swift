@@ -583,11 +583,49 @@ final class TLSReader: ByteReader {
 }
 
 // MARK: - SecureTransport 封装
+//
+// 新版 SDK 的 Swift 接口已移除 SecureTransport 声明，但 Security 框架二进制里
+// 符号仍在（系统兼容保留）。用 @_silgen_name 直接声明 C 函数调用；
+// MITM 默认关闭，只有用户开启改包时才会走到这里。
+
+typealias SSLContextRef = UnsafeMutableRawPointer
+typealias SSLReadFunc = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutablePointer<Int>) -> OSStatus
+typealias SSLWriteFunc = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer, UnsafeMutablePointer<Int>) -> OSStatus
+
+@_silgen_name("SSLNewContext")
+func stSSLNewContext(_ isDatagram: Bool, _ side: Int32, _ type: Int32) -> SSLContextRef?
+@_silgen_name("SSLSetIOFuncs")
+@discardableResult
+func stSSLSetIOFuncs(_ ctx: SSLContextRef, _ read: SSLReadFunc, _ write: SSLWriteFunc) -> OSStatus
+@_silgen_name("SSLSetConnection")
+@discardableResult
+func stSSLSetConnection(_ ctx: SSLContextRef, _ connection: UnsafeMutableRawPointer) -> OSStatus
+@_silgen_name("SSLSetCertificate")
+@discardableResult
+func stSSLSetCertificate(_ ctx: SSLContextRef, _ certs: CFArray) -> OSStatus
+@_silgen_name("SSLSetALPNProtocols")
+@discardableResult
+func stSSLSetALPNProtocols(_ ctx: SSLContextRef, _ protocols: CFArray) -> OSStatus
+@_silgen_name("SSLSetPeerDomainName")
+@discardableResult
+func stSSLSetPeerDomainName(_ ctx: SSLContextRef, _ name: UnsafePointer<CChar>, _ length: Int) -> OSStatus
+@_silgen_name("SSLHandshake")
+func stSSLHandshake(_ ctx: SSLContextRef) -> OSStatus
+@_silgen_name("SSLRead")
+func stSSLRead(_ ctx: SSLContextRef, _ data: UnsafeMutableRawPointer, _ length: Int, _ processed: UnsafeMutablePointer<Int>) -> OSStatus
+@_silgen_name("SSLWrite")
+func stSSLWrite(_ ctx: SSLContextRef, _ data: UnsafeRawPointer, _ length: Int, _ processed: UnsafeMutablePointer<Int>) -> OSStatus
+@_silgen_name("SSLClose")
+@discardableResult
+func stSSLClose(_ ctx: SSLContextRef) -> OSStatus
+
+private let errSSLWouldBlock: OSStatus = -9843
+private let errSSLClosed: OSStatus = -9806
 
 final class TLSConnection: @unchecked Sendable {
     private let fd: Int32
     private let isServer: Bool
-    private var context: SSLContext?
+    private var context: SSLContextRef?
     private var retainedSelf: Unmanaged<TLSConnection>?
 
     init(fd: Int32, isServer: Bool) {
@@ -596,25 +634,29 @@ final class TLSConnection: @unchecked Sendable {
     }
 
     func startServer(identity: SecIdentity) -> Bool {
-        guard let ctx = SSLNewContext(false, .serverSide, .streamType) else { return false }
+        // kSSLServerSide = 0, kSSLStreamType = 0
+        guard let ctx = stSSLNewContext(false, 0, 0) else { return false }
         context = ctx
-        SSLSetCertificate(ctx, [identity] as CFArray)
-        SSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
+        stSSLSetCertificate(ctx, [identity] as CFArray)
+        stSSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
         return handshake(ctx)
     }
 
     func startClient(host: String) -> Bool {
-        guard let ctx = SSLNewContext(false, .clientSide, .streamType) else { return false }
+        // kSSLClientSide = 1
+        guard let ctx = stSSLNewContext(false, 1, 0) else { return false }
         context = ctx
-        SSLSetPeerDomainName(ctx, host, host.utf8.count)
-        SSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
+        host.withCString { cString in
+            _ = stSSLSetPeerDomainName(ctx, cString, host.utf8.count)
+        }
+        stSSLSetALPNProtocols(ctx, ["http/1.1"] as CFArray)
         return handshake(ctx)
     }
 
-    private func handshake(_ ctx: SSLContext) -> Bool {
+    private func handshake(_ ctx: SSLContextRef) -> Bool {
         retainedSelf = Unmanaged.passRetained(self)
-        SSLSetConnection(ctx, retainedSelf!.toOpaque())
-        SSLSetIOFuncs(ctx, { connection, data, length in
+        stSSLSetConnection(ctx, retainedSelf!.toOpaque())
+        stSSLSetIOFuncs(ctx, { connection, data, length in
             let conn = Unmanaged<TLSConnection>.fromOpaque(connection).takeUnretainedValue()
             let requested = length.pointee
             let n = recv(conn.fd, data, requested, 0)
@@ -623,7 +665,7 @@ final class TLSConnection: @unchecked Sendable {
                 return n == requested ? errSecSuccess : errSSLWouldBlock
             }
             length.pointee = 0
-            return n == 0 ? errSSLClosedGraceful : errSSLClosedAbort
+            return errSSLClosed
         }, { connection, data, length in
             let conn = Unmanaged<TLSConnection>.fromOpaque(connection).takeUnretainedValue()
             let requested = length.pointee
@@ -633,13 +675,16 @@ final class TLSConnection: @unchecked Sendable {
                 return n == requested ? errSecSuccess : errSSLWouldBlock
             }
             length.pointee = 0
-            return errSSLClosedAbort
+            return errSSLClosed
         })
         var status: OSStatus = errSSLWouldBlock
         var attempts = 0
         while status == errSSLWouldBlock && attempts < 200 {
-            status = SSLHandshake(ctx)
+            status = stSSLHandshake(ctx)
             attempts += 1
+        }
+        if status != errSecSuccess {
+            TunnelLog.log("[mitm] TLS 握手状态码 \(status) server=\(isServer)")
         }
         return status == errSecSuccess
     }
@@ -648,11 +693,10 @@ final class TLSConnection: @unchecked Sendable {
         guard let context else { return nil }
         var buffer = [UInt8](repeating: 0, count: max)
         var processed = 0
-        let status = SSLRead(context, &buffer, max, &processed)
+        _ = stSSLRead(context, &buffer, max, &processed)
         if processed > 0 {
             return Data(buffer[..<processed])
         }
-        _ = status
         return nil
     }
 
@@ -663,8 +707,8 @@ final class TLSConnection: @unchecked Sendable {
         while sent < data.count {
             var processed = 0
             let status = data.withUnsafeBytes { raw -> OSStatus in
-                SSLWrite(context, raw.baseAddress!.advanced(by: sent),
-                         data.count - sent, &processed)
+                stSSLWrite(context, raw.baseAddress!.advanced(by: sent),
+                           data.count - sent, &processed)
             }
             if processed > 0 { sent += processed }
             if status != errSecSuccess && status != errSSLWouldBlock {
@@ -679,7 +723,7 @@ final class TLSConnection: @unchecked Sendable {
 
     func close() {
         if let context {
-            SSLClose(context)
+            stSSLClose(context)
             self.context = nil
         }
         retainedSelf?.release()
