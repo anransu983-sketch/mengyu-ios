@@ -7,6 +7,8 @@ struct ContentView: View {
     @StateObject private var tunnel = TunnelManager()
     @StateObject private var store = ConfigStore()
     @StateObject private var pinnedTools = PinnedToolsStore()
+    @StateObject private var toolHub = AppToolHub()
+    @StateObject private var aiStore = AIProviderStore()
     @State private var selectedTab = 0
     @State private var loopback = SharedState.loopbackEnabled
     @State private var showingImport = false
@@ -33,7 +35,7 @@ struct ContentView: View {
                 }
                 .tag(1)
 
-            ToolsView(tunnel: tunnel, pinnedStore: pinnedTools)
+            ToolsView(tunnel: tunnel, pinnedStore: pinnedTools, hub: toolHub, aiStore: aiStore)
                 .tabItem {
                     Label("工具", systemImage: "briefcase.fill")
                 }
@@ -70,7 +72,10 @@ struct ContentView: View {
         } message: {
             Text(tunnel.alertMessage ?? "")
         }
-        .onAppear { store.refresh() }
+        .onAppear {
+            store.refresh()
+            toolHub.attach(tunnel: tunnel, store: store)
+        }
         .onOpenURL { url in
             // 从「文件」App / 其他 App 分享打开的配置文件
             if url.isFileURL {
@@ -223,7 +228,8 @@ struct ContentView: View {
                         ) {
                             ForEach(pinnedTools.pinned) { tool in
                                 NavigationLink {
-                                    ToolDestinationView(tool: tool, tunnel: tunnel)
+                                    ToolDestinationView(
+                                        tool: tool, tunnel: tunnel, hub: toolHub, aiStore: aiStore)
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: tool.icon)

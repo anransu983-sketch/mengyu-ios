@@ -1,0 +1,354 @@
+import Foundation
+import NetworkExtension
+
+/// 真实运行数据源：把主 App 的 TunnelManager / ConfigStore / ClashAPIClient / 日志接入共用 AgentToolRegistry。
+final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
+    private weak var tunnel: TunnelManager?
+    private weak var store: ConfigStore?
+
+    init(tunnel: TunnelManager, store: ConfigStore) {
+        self.tunnel = tunnel
+        self.store = store
+    }
+
+    private func requireEndpoint() async throws -> ClashControllerEndpoint {
+        let ep: ClashControllerEndpoint? = await MainActor.run {
+            guard let tunnel = self.tunnel, tunnel.status == .connected else { return nil }
+            return tunnel.controllerEndpoint
+        }
+        guard let ep else {
+            throw ClashAPIError.notConnected
+        }
+        return ep
+    }
+
+    func runtimeStatus() async -> ToolRuntimeStatusSnapshot {
+        await MainActor.run {
+            let status = tunnel?.status ?? .invalid
+            let isConnected = status == .connected
+            let connectedSeconds: Int? = (isConnected && tunnel?.connectedDate != nil)
+                ? max(0, Int(Date().timeIntervalSince(tunnel!.connectedDate!)))
+                : nil
+            let active = store?.activeProfile
+            return ToolRuntimeStatusSnapshot(
+                vpnStatus: TunnelManager.statusName(status),
+                isConnected: isConnected,
+                connectedSeconds: connectedSeconds,
+                coreVersion: tunnel?.coreVersion ?? SharedState.coreVersion,
+                activeProfileName: active?.name ?? (store?.configName ?? "未选择"),
+                activeProfileNodeCount: active?.nodeCount ?? 0,
+                activeProfileGroupCount: active?.groupCount ?? 0,
+                loopbackEnabled: SharedState.loopbackEnabled,
+                controllerPort: SharedState.controllerPort
+            )
+        }
+    }
+
+    func profileSummaries() async -> [ToolProfileSummary] {
+        await MainActor.run {
+            let fmt = ISO8601DateFormatter()
+            let activeID = store?.activeProfileID
+            return (store?.profiles ?? []).map { p in
+                ToolProfileSummary(
+                    id: p.id,
+                    name: p.name,
+                    isActive: p.id == activeID,
+                    nodeCount: p.nodeCount,
+                    groupCount: p.groupCount,
+                    byteCount: p.byteCount,
+                    sourceHost: p.sourceHost,
+                    sourceURL: p.sourceURL,
+                    updatedAtISO: fmt.string(from: p.updatedAt)
+                )
+            }
+        }
+    }
+
+    func fetchMode() async throws -> ProxyMode {
+        try await ClashAPIClient.fetchMode(endpoint: try await requireEndpoint())
+    }
+
+    func fetchTraffic() async throws -> TrafficSnapshot {
+        try await ClashAPIClient.fetchTraffic(endpoint: try await requireEndpoint())
+    }
+
+    func fetchMemory() async throws -> MemorySnapshot {
+        try await ClashAPIClient.fetchMemory(endpoint: try await requireEndpoint())
+    }
+
+    func fetchConnections() async throws -> ConnectionsSnapshot {
+        try await ClashAPIClient.fetchConnections(endpoint: try await requireEndpoint())
+    }
+
+    func fetchProxies() async throws -> ProxiesSnapshot {
+        try await ClashAPIClient.fetchProxies(endpoint: try await requireEndpoint())
+    }
+
+    func testNodeDelay(name: String, timeoutMs: Int) async throws -> Int {
+        try await ClashAPIClient.testNodeDelay(
+            name: name, timeoutMs: timeoutMs, endpoint: try await requireEndpoint())
+    }
+
+    func fetchRuleHits(limit: Int) async throws -> RuleHitsPage {
+        try await ClashAPIClient.fetchRuleHits(
+            offset: 0, limit: limit, endpoint: try await requireEndpoint())
+    }
+
+    func fetchRules() async throws -> [RuleItem] {
+        try await ClashAPIClient.fetchRules(endpoint: try await requireEndpoint())
+    }
+
+    func matchRule(host: String, port: Int) async throws -> RuleMatchResult {
+        try await ClashAPIClient.matchRule(
+            host: host, port: port, endpoint: try await requireEndpoint())
+    }
+
+    func explainDNS(domain: String, type: String) async throws -> DNSExplainResult {
+        try await ClashAPIClient.explainDNS(
+            domain: domain, type: type, probe: true, endpoint: try await requireEndpoint())
+    }
+
+    func queryDNS(domain: String, type: String) async throws -> DNSQueryResult {
+        try await ClashAPIClient.queryDNS(
+            domain: domain, type: type, endpoint: try await requireEndpoint())
+    }
+
+    func readLogs(source: String, maxLines: Int) async -> (appLog: String, tunnelLog: String) {
+        if (source == "tunnel" || source == "both"), let tunnel {
+            let connected = await MainActor.run { tunnel.status == .connected }
+            if connected {
+                await tunnel.fetchExtensionLog(reason: "工具读取")
+            }
+        }
+        let appTail = Self.tailLines(AppLog.read(), maxLines: maxLines)
+        let tunnelTail = Self.tailLines(SharedState.readLog(), maxLines: maxLines)
+        return (appTail, tunnelTail)
+    }
+
+    private static func tailLines(_ text: String, maxLines: Int) -> String {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.count <= maxLines { return text }
+        return lines.suffix(maxLines).joined(separator: "\n")
+    }
+}
+
+/// 主 App 统一工具与 MCP 枢纽：
+/// - 维护共用 AgentToolRegistry、细粒度权限、Keychain 令牌与活动审计日志
+/// - 驱动对外 MCPServer（仅跑在主 App，不进入隧道扩展）
+/// - 同时为 App 内 AI 助手提供同一份工具注册表与脱敏策略。
+@MainActor
+final class AppToolHub: ObservableObject {
+    private static let policyKey = "mengyu.mcp.policy.v1"
+    private static let bindScopeKey = "mengyu.mcp.bindScope.v1"
+    private static let portKey = "mengyu.mcp.port.v1"
+    private static let tokenAccount = "mcp.bearer.token"
+
+    @Published var policy: ToolAccessPolicy {
+        didSet {
+            savePolicy()
+            policyBox.set(policy)
+        }
+    }
+    @Published var bindScope: MCPBindScope {
+        didSet {
+            UserDefaults.standard.set(bindScope.rawValue, forKey: Self.bindScopeKey)
+            if isServerRunning { restartServer() }
+        }
+    }
+    @Published var port: UInt16 {
+        didSet {
+            UserDefaults.standard.set(Int(port), forKey: Self.portKey)
+        }
+    }
+    @Published private(set) var isServerRunning = false
+    @Published private(set) var activePort: UInt16 = 0
+    @Published var lastServerError: String?
+    @Published private(set) var detectedAddresses: [MCPDetectedAddress] = []
+    @Published private(set) var activityEntries: [ToolActivityEntry] = []
+    @Published private(set) var tokenMaskDisplay: String = ""
+
+    private let policyBox: LockedValue<ToolAccessPolicy>
+    private let tokenBox: LockedValue<String>
+    let activityLog: ToolActivityLog
+    private var server: MCPServer?
+    private var registryStorage: AgentToolRegistry?
+
+    init() {
+        let initialPolicy: ToolAccessPolicy
+        if let data = UserDefaults.standard.data(forKey: Self.policyKey),
+           let decoded = try? JSONDecoder().decode(ToolAccessPolicy.self, from: data) {
+            initialPolicy = decoded
+        } else {
+            initialPolicy = ToolAccessPolicy()
+        }
+        let initialScope = UserDefaults.standard.string(forKey: Self.bindScopeKey)
+            .flatMap(MCPBindScope.init(rawValue:)) ?? .loopbackOnly
+        let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
+        let initialPort: UInt16 = (1024...65535).contains(savedPort) ? UInt16(savedPort) : 3095
+
+        let token: String
+        if let existing = KeychainStore.read(account: Self.tokenAccount), !existing.isEmpty {
+            token = existing
+        } else {
+            let fresh = KeychainStore.generateToken(prefix: "my_mcp_")
+            KeychainStore.save(fresh, account: Self.tokenAccount)
+            token = fresh
+        }
+
+        self.policy = initialPolicy
+        self.bindScope = initialScope
+        self.port = initialPort
+        self.policyBox = LockedValue(initialPolicy)
+        self.tokenBox = LockedValue(token)
+        self.tokenMaskDisplay = SensitiveMasker.maskSecretForDisplay(token)
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        let auditURL = docs?.appendingPathComponent("MengYu/mcp-activity.json")
+        let log = ToolActivityLog(fileURL: auditURL)
+        self.activityLog = log
+        self.activityEntries = log.list()
+        log.onChange = { [weak self] items in
+            Task { @MainActor [weak self] in
+                self?.activityEntries = items
+            }
+        }
+        refreshDetectedAddresses()
+    }
+
+    func attach(tunnel: TunnelManager, store: ConfigStore) {
+        guard registryStorage == nil else { return }
+        let dataSource = LiveAppToolDataSource(tunnel: tunnel, store: store)
+        let box = policyBox
+        registryStorage = AgentToolRegistry(
+            dataSource: dataSource,
+            policyProvider: { box.get() },
+            activityLog: activityLog
+        )
+    }
+
+    var registry: AgentToolRegistry? { registryStorage }
+
+    var enabledToolCount: Int {
+        AgentToolRegistry.allDefinitions.filter { policy.allows($0.scope) }.count
+    }
+
+    var rawTokenForAuthorizedCopy: String {
+        tokenBox.get()
+    }
+
+    func rotateToken() {
+        let fresh = KeychainStore.generateToken(prefix: "my_mcp_")
+        KeychainStore.save(fresh, account: Self.tokenAccount)
+        tokenBox.set(fresh)
+        tokenMaskDisplay = SensitiveMasker.maskSecretForDisplay(fresh)
+        AppLog.log("[MCP] 已轮换访问令牌（Keychain 存储，令牌不进日志）")
+    }
+
+    func refreshDetectedAddresses() {
+        detectedAddresses = MCPServer.detectReachableAddresses()
+    }
+
+    func setServerEnabled(_ enabled: Bool) {
+        if enabled {
+            startServer()
+        } else {
+            stopServer()
+        }
+    }
+
+    func startServer() {
+        lastServerError = nil
+        guard let registry = registryStorage else {
+            lastServerError = "工具注册表尚未就绪"
+            return
+        }
+        stopServer()
+        let tBox = tokenBox
+        let srv = MCPServer(
+            port: port,
+            bindScope: bindScope,
+            tokenProvider: { tBox.get() },
+            registry: registry
+        )
+        do {
+            try srv.start()
+            server = srv
+            activePort = srv.boundPort
+            isServerRunning = true
+            refreshDetectedAddresses()
+            AppLog.log("[MCP] 服务已启动 \(bindScope.bindAddress):\(srv.boundPort)（只读工具 \(enabledToolCount) 个）")
+        } catch {
+            isServerRunning = false
+            activePort = 0
+            lastServerError = error.localizedDescription
+            AppLog.log("[MCP] 启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    func stopServer() {
+        server?.stop()
+        server = nil
+        if isServerRunning {
+            AppLog.log("[MCP] 服务已停止")
+        }
+        isServerRunning = false
+        activePort = 0
+    }
+
+    func restartServer() {
+        stopServer()
+        startServer()
+    }
+
+    func clearActivityLog() {
+        activityLog.clear()
+    }
+
+    func primaryEndpointURL() -> String {
+        let p = activePort > 0 ? activePort : port
+        if bindScope == .lanAndTailscale, let best = detectedAddresses.first {
+            return "http://\(best.ip):\(p)/mcp"
+        }
+        return "http://127.0.0.1:\(p)/mcp"
+    }
+
+    func clientConfigSnippet(includeSecret: Bool) -> String {
+        let url = primaryEndpointURL()
+        let bearer = includeSecret ? tokenBox.get() : "<替换为梦屿MCP令牌>"
+        return """
+        {
+          "mcpServers": {
+            "mengyu": {
+              "type": "http",
+              "url": "\(url)",
+              "headers": {
+                "Authorization": "Bearer \(bearer)"
+              }
+            }
+          }
+        }
+        """
+    }
+
+    private func savePolicy() {
+        if let data = try? JSONEncoder().encode(policy) {
+            UserDefaults.standard.set(data, forKey: Self.policyKey)
+        }
+    }
+}
+
+private final class LockedValue<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}

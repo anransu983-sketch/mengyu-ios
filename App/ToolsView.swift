@@ -6,6 +6,7 @@ import UIKit
 
 enum MengYuToolCategory: String, CaseIterable, Identifiable {
     case all = "全部"
+    case aiLink = "AI 与联动"
     case diagnostics = "诊断"
     case analytics = "统计"
     case logs = "日志"
@@ -14,6 +15,8 @@ enum MengYuToolCategory: String, CaseIterable, Identifiable {
 }
 
 enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
+    case aiAssistant
+    case mcp
     case analytics
     case rules
     case ruleMatch
@@ -24,6 +27,8 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
+        case .aiAssistant: return "AI 助手"
+        case .mcp: return "MCP 服务"
         case .analytics: return "流量与连接分析"
         case .rules: return "规则与命中"
         case .ruleMatch: return "规则诊断"
@@ -34,6 +39,8 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 
     var subtitle: String {
         switch self {
+        case .aiAssistant: return "OpenAI 兼容接口对话与实时网络诊断"
+        case .mcp: return "向 Claude Code / Codex / Antigravity 暴露只读工具"
         case .analytics: return "实时速率、活跃连接、出口与域名统计"
         case .rules: return "已加载分流规则与实时命中排行"
         case .ruleMatch: return "测试域名/IP 会命中哪条规则与出口"
@@ -44,6 +51,8 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 
     var icon: String {
         switch self {
+        case .aiAssistant: return "sparkles"
+        case .mcp: return "network.badge.shield.half.filled"
         case .analytics: return "chart.bar.xaxis"
         case .rules: return "list.bullet.rectangle"
         case .ruleMatch: return "point.3.connected.trianglepath.dotted"
@@ -54,6 +63,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 
     var category: MengYuToolCategory {
         switch self {
+        case .aiAssistant, .mcp: return .aiLink
         case .analytics: return .analytics
         case .rules, .ruleMatch, .dns: return .diagnostics
         case .logs: return .logs
@@ -62,6 +72,8 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 
     var accentColor: Color {
         switch self {
+        case .aiAssistant: return .purple
+        case .mcp: return .mint
         case .analytics: return .blue
         case .rules: return .indigo
         case .ruleMatch: return .teal
@@ -74,7 +86,7 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
 @MainActor
 final class PinnedToolsStore: ObservableObject {
     private static let key = "mengyu.pinnedTools.v1"
-    private static let defaultTools: [MengYuTool] = [.analytics, .ruleMatch, .dns, .logs]
+    private static let defaultTools: [MengYuTool] = [.aiAssistant, .mcp, .analytics, .ruleMatch, .dns, .logs]
 
     @Published var pinned: [MengYuTool]
 
@@ -105,9 +117,15 @@ final class PinnedToolsStore: ObservableObject {
 struct ToolDestinationView: View {
     let tool: MengYuTool
     @ObservedObject var tunnel: TunnelManager
+    @ObservedObject var hub: AppToolHub
+    @ObservedObject var aiStore: AIProviderStore
 
     var body: some View {
         switch tool {
+        case .aiAssistant:
+            AIAssistantView(hub: hub, providerStore: aiStore)
+        case .mcp:
+            MCPView(hub: hub)
         case .analytics:
             ConnectionsAnalyticsView(tunnel: tunnel)
         case .rules:
@@ -127,6 +145,8 @@ struct ToolDestinationView: View {
 struct ToolsView: View {
     @ObservedObject var tunnel: TunnelManager
     @ObservedObject var pinnedStore: PinnedToolsStore
+    @ObservedObject var hub: AppToolHub
+    @ObservedObject var aiStore: AIProviderStore
 
     @State private var searchText = ""
     @State private var selectedCategory: MengYuToolCategory = .all
@@ -143,7 +163,7 @@ struct ToolsView: View {
     }
 
     private var groupedCategories: [MengYuToolCategory] {
-        let order: [MengYuToolCategory] = [.diagnostics, .analytics, .logs]
+        let order: [MengYuToolCategory] = [.aiLink, .diagnostics, .analytics, .logs]
         return order.filter { cat in visibleTools.contains { $0.category == cat } }
     }
 
@@ -185,7 +205,8 @@ struct ToolsView: View {
                         ForEach(visibleTools.filter { $0.category == category }) { tool in
                             HStack(spacing: 12) {
                                 NavigationLink {
-                                    ToolDestinationView(tool: tool, tunnel: tunnel)
+                                    ToolDestinationView(
+                                        tool: tool, tunnel: tunnel, hub: hub, aiStore: aiStore)
                                 } label: {
                                     HStack(spacing: 12) {
                                         Image(systemName: tool.icon)
@@ -193,9 +214,19 @@ struct ToolsView: View {
                                             .foregroundStyle(tool.accentColor)
                                             .frame(width: 28)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(tool.title)
-                                                .font(.body.weight(.medium))
-                                                .foregroundStyle(.primary)
+                                            HStack(spacing: 6) {
+                                                Text(tool.title)
+                                                    .font(.body.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                if tool == .mcp && hub.isServerRunning {
+                                                    Text("运行中")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.green.opacity(0.15), in: Capsule())
+                                                        .foregroundStyle(.green)
+                                                }
+                                            }
                                             Text(tool.subtitle)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)

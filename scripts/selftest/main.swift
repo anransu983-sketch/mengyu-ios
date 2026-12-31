@@ -382,6 +382,210 @@ do {
     check("解码DNS诊断", de.answeredBy == "223.5.5.5:53" && de.answer == ["17.253.144.10"] && de.cacheHit == true)
 }
 
+// 17. SensitiveMasker：遮蔽订阅 URL 令牌、节点链接、Bearer 令牌与密码字段
+do {
+    let maskedURL = SensitiveMasker.maskURL("https://sub.example.com/api/v1/client?token=secret123456")
+    check("订阅URL脱敏保留域名", maskedURL.contains("https://sub.example.com/") && !maskedURL.contains("secret123456"), maskedURL)
+
+    let rawLog = "Authorization: Bearer my_secret_token_999 password=myPass123 vless://uuid-123@node.example.com:443#HK"
+    let masked = SensitiveMasker.maskText(rawLog)
+    check("Bearer脱敏", !masked.contains("my_secret_token_999"), masked)
+    check("密码字段脱敏", !masked.contains("myPass123"), masked)
+    check("节点URI脱敏", !masked.contains("uuid-123") && masked.contains("vless://***"), masked)
+
+    let displayMask = SensitiveMasker.maskSecretForDisplay("my_mcp_1234567890abcdef")
+    check("令牌打码展示", displayMask.hasPrefix("my_mcp") && displayMask.hasSuffix("cdef") && !displayMask.contains("1234567890"), displayMask)
+}
+
+// 18. OpenAIClient：Base URL 规范化、/models 解码、chat/completions 含 tools 编解码
+do {
+    check("BaseURL自动补v1", OpenAIClient.normalizedBaseURL("https://api.openai.com/")?.absoluteString == "https://api.openai.com/v1")
+    check("BaseURL保留已有路径", OpenAIClient.normalizedBaseURL("https://openrouter.ai/api/v1/")?.absoluteString == "https://openrouter.ai/api/v1")
+
+    let modelsJSON = Data(#"{"data":[{"id":"gpt-4o"},{"id":"deepseek-chat"},{"id":"gpt-4o"}]}"#.utf8)
+    let models = try! OpenAIClient.decodeModelList(modelsJSON)
+    check("拉模型列表去重排序", models == ["deepseek-chat", "gpt-4o"], "\(models)")
+
+    let toolDesc = AgentToolRegistry.allDefinitions.first!.openAIDescriptor()
+    let reqBody = try! OpenAIClient.buildChatRequestBody(
+        model: "gpt-4o-mini",
+        messages: [OpenAIChatMessage(role: .user, content: "检查状态")],
+        tools: [toolDesc]
+    )
+    let reqObj = try! JSONSerialization.jsonObject(with: reqBody) as! [String: Any]
+    check("OpenAI请求含tools", (reqObj["tools"] as? [[String: Any]])?.count == 1 && (reqObj["model"] as? String) == "gpt-4o-mini")
+
+    let replyJSON = Data(#"""
+    {
+      "choices": [{
+        "finish_reason": "tool_calls",
+        "message": {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [{
+            "id": "call_abc",
+            "type": "function",
+            "function": {"name": "match_rule", "arguments": "{\"host\":\"google.com\",\"port\":443}"}
+          }]
+        }
+      }]
+    }
+    """#.utf8)
+    let reply = try! OpenAIClient.decodeChatReply(replyJSON)
+    check("OpenAI解码tool_calls", reply.toolCalls.count == 1 && reply.toolCalls[0].name == "match_rule")
+    check("OpenAI解析tool参数", (reply.toolCalls[0].parsedArguments()["host"] as? String) == "google.com")
+}
+
+// 19. 端到端 MCPServer + AgentToolRegistry + 权限控制 + 敏感脱敏 + 审计日志
+do {
+    final class MockToolDataSource: AgentToolDataSource, @unchecked Sendable {
+        func runtimeStatus() async -> ToolRuntimeStatusSnapshot {
+            ToolRuntimeStatusSnapshot(
+                vpnStatus: "connected(已连接)", isConnected: true, connectedSeconds: 120,
+                coreVersion: "v1.19.35-clash.2", activeProfileName: "测试主力",
+                activeProfileNodeCount: 3, activeProfileGroupCount: 2,
+                loopbackEnabled: false, controllerPort: 3092
+            )
+        }
+        func profileSummaries() async -> [ToolProfileSummary] {
+            [
+                ToolProfileSummary(
+                    id: "p1", name: "测试主力", isActive: true, nodeCount: 3, groupCount: 2,
+                    byteCount: 2048, sourceHost: "sub.example.com",
+                    sourceURL: "https://sub.example.com/sub?token=super_secret_sub_token",
+                    updatedAtISO: "2026-12-31T19:00:00Z"
+                )
+            ]
+        }
+        func fetchMode() async throws -> ProxyMode { .rule }
+        func fetchTraffic() async throws -> TrafficSnapshot {
+            TrafficSnapshot(up: 100, down: 200, upTotal: 1000, downTotal: 2000, rateFresh: true)
+        }
+        func fetchMemory() async throws -> MemorySnapshot {
+            MemorySnapshot(inuse: 10_000_000, oslimit: 50_000_000, footprint: 20_000_000)
+        }
+        func fetchConnections() async throws -> ConnectionsSnapshot {
+            ConnectionsSnapshot(downloadTotal: 2000, uploadTotal: 1000, connections: [])
+        }
+        func fetchProxies() async throws -> ProxiesSnapshot {
+            ProxiesSnapshot(groups: [], nodesByName: [:])
+        }
+        func testNodeDelay(name: String, timeoutMs: Int) async throws -> Int { 75 }
+        func fetchRuleHits(limit: Int) async throws -> RuleHitsPage {
+            RuleHitsPage(total: 10, noted: 0, rules: [])
+        }
+        func fetchRules() async throws -> [RuleItem] { [] }
+        func matchRule(host: String, port: Int) async throws -> RuleMatchResult {
+            RuleMatchResult(mode: "rule", host: host, resolvedIP: "", fakeIP: false, decided: true,
+                            rule: RuleMatchRuleDetail(index: 0, type: "MATCH", payload: ""),
+                            proxy: "DIRECT", chain: ["DIRECT"], notes: [], error: nil)
+        }
+        func explainDNS(domain: String, type: String) async throws -> DNSExplainResult {
+            DNSExplainResult(domain: domain, type: type, source: "nameserver", matchedRule: "",
+                             candidates: ["223.5.5.5:53"], answeredBy: "223.5.5.5:53",
+                             answer: ["1.2.3.4"], probed: true, cacheHit: false, cacheExpiresAt: nil, cacheStale: nil)
+        }
+        func queryDNS(domain: String, type: String) async throws -> DNSQueryResult {
+            DNSQueryResult(status: 0, answers: [])
+        }
+        func readLogs(source: String, maxLines: Int) async -> (appLog: String, tunnelLog: String) {
+            ("app ok password=topsecret", "tunnel ok")
+        }
+    }
+
+    final class PolicyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = ToolAccessPolicy()
+        func get() -> ToolAccessPolicy {
+            lock.lock(); defer { lock.unlock() }; return value
+        }
+        func disable(_ scope: ToolPermissionScope) {
+            lock.lock(); value.enabledScopes.remove(scope); lock.unlock()
+        }
+    }
+
+    let policyBox = PolicyBox()
+    let audit = ToolActivityLog()
+    let registry = AgentToolRegistry(
+        dataSource: MockToolDataSource(),
+        policyProvider: { policyBox.get() },
+        activityLog: audit
+    )
+    let mcpToken = "my_mcp_selftest_token_030"
+    let mcpServer = MCPServer(
+        port: 0,
+        bindScope: .loopbackOnly,
+        tokenProvider: { mcpToken },
+        registry: registry
+    )
+    try! mcpServer.start()
+    defer { mcpServer.stop() }
+    check("MCP绑定端口", mcpServer.boundPort > 0, "port=\(mcpServer.boundPort)")
+
+    func mcpPost(_ bodyObj: [String: Any], auth: String?) -> (Int, [String: Any]?) {
+        let url = URL(string: "http://127.0.0.1:\(mcpServer.boundPort)/mcp")!
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let auth { req.setValue(auth, forHTTPHeaderField: "Authorization") }
+        req.httpBody = try! JSONSerialization.data(withJSONObject: bodyObj)
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
+        let sem = DispatchSemaphore(value: 0)
+        var code = -1
+        var parsed: [String: Any]?
+        session.dataTask(with: req) { data, resp, _ in
+            code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            if let data { parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 6)
+        session.invalidateAndCancel()
+        return (code, parsed)
+    }
+
+    let (unauthCode, _) = mcpPost(["jsonrpc": "2.0", "id": 1, "method": "initialize"], auth: nil)
+    check("MCP无令牌401拒绝", unauthCode == 401, "code=\(unauthCode)")
+
+    let (initCode, initBody) = mcpPost(["jsonrpc": "2.0", "id": 1, "method": "initialize"], auth: "Bearer \(mcpToken)")
+    let initRes = initBody?["result"] as? [String: Any]
+    check("MCP初始化成功", initCode == 200 && (initRes?["protocolVersion"] as? String) == MCPServer.protocolVersion)
+
+    let (listCode, listBody) = mcpPost(["jsonrpc": "2.0", "id": 2, "method": "tools/list"], auth: "Bearer \(mcpToken)")
+    let tools = ((listBody?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+    check("MCP只读工具全量暴露", listCode == 200 && tools.count == AgentToolRegistry.allDefinitions.count, "count=\(tools.count)")
+
+    let (callCode, callBody) = mcpPost([
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": ["name": "get_profiles_summary", "arguments": [:]],
+    ], auth: "Bearer \(mcpToken)")
+    let callResult = callBody?["result"] as? [String: Any]
+    let firstText = ((callResult?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    check("MCP调用成功且订阅令牌已脱敏",
+          callCode == 200 && (callResult?["isError"] as? Bool) == false
+          && firstText.contains("sub.example.com") && !firstText.contains("super_secret_sub_token"),
+          firstText)
+
+    // 关闭 logs 权限后验证 tools/list 自动隐藏且 tools/call 被拒并记入审计日志
+    policyBox.disable(.logs)
+
+    let (_, listAfterDisable) = mcpPost(["jsonrpc": "2.0", "id": 4, "method": "tools/list"], auth: "Bearer \(mcpToken)")
+    let toolsAfter = ((listAfterDisable?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+    check("关闭logs权限后工具列表缩减", toolsAfter.count == AgentToolRegistry.allDefinitions.count - 1, "count=\(toolsAfter.count)")
+
+    let (_, deniedBody) = mcpPost([
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": ["name": "get_logs", "arguments": ["source": "app"]],
+    ], auth: "Bearer \(mcpToken)")
+    let deniedResult = deniedBody?["result"] as? [String: Any]
+    check("关闭logs权限后调用被拒绝", (deniedResult?["isError"] as? Bool) == true)
+    check("审计日志记录成功与拒绝",
+          audit.list().contains { $0.toolName == "get_profiles_summary" && $0.outcome == .ok }
+          && audit.list().contains { $0.toolName == "get_logs" && $0.outcome == .denied })
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
