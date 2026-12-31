@@ -171,10 +171,19 @@ enum CertificateFactory {
     }
 
     private static func generalizedTime(_ date: Date) -> Data {
+        // X.509/RFC5280: 2050 年前必须 UTCTime，之后 GeneralizedTime。
+        // 严格校验器（Cronet 等）会拒 GeneralizedTime 的叶子/CA。
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let year = cal.component(.year, from: date)
         let fmt = DateFormatter()
         fmt.calendar = Calendar(identifier: .gregorian)
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        if year < 2050 {
+            fmt.dateFormat = "yyMMddHHmmss'Z'"
+            return der(tag: 0x17, content: Data(fmt.string(from: date).utf8))
+        }
         fmt.dateFormat = "yyyyMMddHHmmss'Z'"
         return der(tag: 0x18, content: Data(fmt.string(from: date).utf8))
     }

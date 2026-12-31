@@ -236,7 +236,18 @@ enum ConfigInjector {
             $0.trimmingCharacters(in: .whitespaces) == "rules:"
                 && !$0.hasPrefix(" ") && !$0.hasPrefix("\t")
         }) {
-            lines.insert(contentsOf: ruleLines, at: idx + 1)
+            // 与既有规则条目同缩进，避免注入行缩进更深把后续规则吞成一条多行标量
+            var indent = "  "
+            for line in lines[(idx + 1)...] {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                if trimmed.hasPrefix("- ") || trimmed == "-" {
+                    indent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                }
+                break
+            }
+            let adjusted = ruleLines.map { indent + $0.trimmingCharacters(in: .whitespaces) }
+            lines.insert(contentsOf: adjusted, at: idx + 1)
             return lines.joined(separator: "\n")
         }
         return yaml + "\nrules:\n" + ruleLines.joined(separator: "\n")
