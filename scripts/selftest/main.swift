@@ -6,12 +6,9 @@ import Foundation
 var failures = 0
 
 func check(_ name: String, _ condition: Bool, _ detail: String = "") {
-    if condition {
-        print("PASS \(name)")
-    } else {
-        failures += 1
-        print("FAIL \(name) \(detail)")
-    }
+    let line = condition ? "PASS \(name)" : "FAIL \(name) \(detail)"
+    FileHandle.standardError.write(Data((line + "\n").utf8))
+    if !condition { failures += 1 }
 }
 
 func normalize(_ text: String) -> ConfigStore.Normalized? {
