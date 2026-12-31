@@ -32,9 +32,15 @@ final class TunnelManager: ObservableObject {
     private var userStopped = false
     /// 覆盖装后首连瞬断自动重试门闩：每次用户主动点击连接最多自动重试 1 次。
     private var staleSessionRetryUsed = false
-    /// 本地回环 IPC 鉴权令牌与端口（仅存内存与系统受保护的 providerConfiguration，绝不打日志）。
+    /// 本地回环 IPC 与内核控制器鉴权令牌与端口（仅存内存与系统受保护的 providerConfiguration，绝不打日志）。
     private var ipcSecret: String?
     private var ipcPort: UInt16 = SharedState.ipcPort
+    private var controllerPort: UInt16 = SharedState.controllerPort
+
+    var controllerEndpoint: ClashControllerEndpoint? {
+        guard let secret = ipcSecret, !secret.isEmpty else { return nil }
+        return ClashControllerEndpoint(port: controllerPort, secret: secret)
+    }
 
     /// 运行时发现的隧道扩展 bundle ID（读不到时回退写死值）。
     private(set) lazy var extensionBundleID: String = Self.discoverExtensionBundleID()
@@ -144,6 +150,9 @@ final class TunnelManager: ObservableObject {
         if let port = (cfg?["ipcPort"] as? NSNumber)?.uint16Value, port > 0 {
             ipcPort = port
         }
+        if let cPort = (cfg?["controllerPort"] as? NSNumber)?.uint16Value, cPort > 0 {
+            controllerPort = cPort
+        }
     }
 
     // MARK: - 起停
@@ -208,6 +217,7 @@ final class TunnelManager: ObservableObject {
         let secret = Self.generateSessionSecret()
         ipcSecret = secret
         ipcPort = SharedState.ipcPort
+        controllerPort = SharedState.controllerPort
 
         proto.providerBundleIdentifier = extensionBundleID
         proto.serverAddress = "梦屿"
@@ -217,6 +227,7 @@ final class TunnelManager: ObservableObject {
             "loopbackEnabled": NSNumber(value: loopback),
             "ipcSecret": secret,
             "ipcPort": NSNumber(value: SharedState.ipcPort),
+            "controllerPort": NSNumber(value: SharedState.controllerPort),
         ]
         manager.protocolConfiguration = proto
         manager.localizedDescription = "梦屿"
@@ -234,6 +245,7 @@ final class TunnelManager: ObservableObject {
                 "loopbackEnabled": NSNumber(value: loopback),
                 "ipcSecret": secret,
                 "ipcPort": NSNumber(value: SharedState.ipcPort),
+                "controllerPort": NSNumber(value: SharedState.controllerPort),
             ]
             manager.protocolConfiguration = proto
             try await manager.saveToPreferences()

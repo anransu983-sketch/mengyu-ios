@@ -36,7 +36,9 @@ enum ConfigInjector {
     static func inject(
         userYAML: String,
         loopbackEnabled: Bool,
-        geodata: GeodataAvailability = .none
+        geodata: GeodataAvailability = .none,
+        controllerAddress: String? = nil,
+        controllerSecret: String? = nil
     ) -> String {
         var body = stripTopLevelKeys(userYAML, keys: overriddenKeys)
         body = stripUnavailableGeoReferences(body, geodata: geodata)
@@ -47,6 +49,14 @@ enum ConfigInjector {
         bind-address: 127.0.0.1
         log-level: info
         ipv6: false
+        """
+        if let controllerAddress, !controllerAddress.isEmpty,
+           let controllerSecret, !controllerSecret.isEmpty {
+            let escapedSecret = controllerSecret.replacingOccurrences(of: "'", with: "''")
+            header += "\nexternal-controller: \(controllerAddress)\nsecret: '\(escapedSecret)'"
+        }
+        header += """
+
         tun:
           enable: true
           stack: gvisor

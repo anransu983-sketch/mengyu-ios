@@ -229,13 +229,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         SharedState.coreVersion = coreVer
         let geodata = ConfigInjector.GeodataAvailability.detect(in: working)
+        let controllerPort = (providerConfig?["controllerPort"] as? NSNumber)?.uint16Value ?? SharedState.controllerPort
+        let controllerSecret = providerConfig?["ipcSecret"] as? String
+        let controllerAddress = (controllerSecret?.isEmpty == false) ? "127.0.0.1:\(controllerPort)" : nil
         let yaml = ConfigInjector.inject(
             userYAML: userYAML,
             loopbackEnabled: loopbackEnabled,
-            geodata: geodata
+            geodata: geodata,
+            controllerAddress: controllerAddress,
+            controllerSecret: controllerSecret
         )
         breadcrumb(
             "[tunnel] before service.start 注入后 \(yaml.utf8.count) 字节 "
+            + "controller=\(controllerAddress ?? "disabled") "
             + "geodata(ip=\(geodata.hasGeoIP),site=\(geodata.hasGeoSite),asn=\(geodata.hasASN))")
         do {
             try service.start(yaml)

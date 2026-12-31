@@ -1,0 +1,948 @@
+import NetworkExtension
+import SwiftUI
+import UIKit
+
+// MARK: - 工具注册与首屏快捷固定（只放真实已实现的工具，不做假入口）
+
+enum MengYuToolCategory: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case diagnostics = "诊断"
+    case analytics = "统计"
+    case logs = "日志"
+
+    var id: String { rawValue }
+}
+
+enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
+    case analytics
+    case rules
+    case ruleMatch
+    case dns
+    case logs
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .analytics: return "流量与连接分析"
+        case .rules: return "规则与命中"
+        case .ruleMatch: return "规则诊断"
+        case .dns: return "DNS 查询与追踪"
+        case .logs: return "运行日志"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .analytics: return "实时速率、活跃连接、出口与域名统计"
+        case .rules: return "已加载分流规则与实时命中排行"
+        case .ruleMatch: return "测试域名/IP 会命中哪条规则与出口"
+        case .dns: return "实时 DNS 查询、命中上游与缓存状态"
+        case .logs: return "查看与导出 App 日志和隧道内核日志"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .analytics: return "chart.bar.xaxis"
+        case .rules: return "list.bullet.rectangle"
+        case .ruleMatch: return "point.3.connected.trianglepath.dotted"
+        case .dns: return "magnifyingglass.circle"
+        case .logs: return "doc.text"
+        }
+    }
+
+    var category: MengYuToolCategory {
+        switch self {
+        case .analytics: return .analytics
+        case .rules, .ruleMatch, .dns: return .diagnostics
+        case .logs: return .logs
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .analytics: return .blue
+        case .rules: return .indigo
+        case .ruleMatch: return .teal
+        case .dns: return .orange
+        case .logs: return .gray
+        }
+    }
+}
+
+@MainActor
+final class PinnedToolsStore: ObservableObject {
+    private static let key = "mengyu.pinnedTools.v1"
+    private static let defaultTools: [MengYuTool] = [.analytics, .ruleMatch, .dns, .logs]
+
+    @Published var pinned: [MengYuTool]
+
+    init() {
+        if let saved = UserDefaults.standard.stringArray(forKey: Self.key) {
+            let decoded = saved.compactMap(MengYuTool.init(rawValue:))
+            pinned = decoded
+        } else {
+            pinned = Self.defaultTools
+        }
+    }
+
+    func isPinned(_ tool: MengYuTool) -> Bool {
+        pinned.contains(tool)
+    }
+
+    func toggle(_ tool: MengYuTool) {
+        if let idx = pinned.firstIndex(of: tool) {
+            pinned.remove(at: idx)
+        } else {
+            pinned.append(tool)
+        }
+        UserDefaults.standard.set(pinned.map(\.rawValue), forKey: Self.key)
+    }
+}
+
+/// 统一的工具目标路由视图（首页快捷入口与工具页共用）。
+struct ToolDestinationView: View {
+    let tool: MengYuTool
+    @ObservedObject var tunnel: TunnelManager
+
+    var body: some View {
+        switch tool {
+        case .analytics:
+            ConnectionsAnalyticsView(tunnel: tunnel)
+        case .rules:
+            RulesView(tunnel: tunnel)
+        case .ruleMatch:
+            RuleMatchToolView(tunnel: tunnel)
+        case .dns:
+            DNSToolView(tunnel: tunnel)
+        case .logs:
+            LogView(tunnel: tunnel)
+        }
+    }
+}
+
+// MARK: - 「工具」总览页
+
+struct ToolsView: View {
+    @ObservedObject var tunnel: TunnelManager
+    @ObservedObject var pinnedStore: PinnedToolsStore
+
+    @State private var searchText = ""
+    @State private var selectedCategory: MengYuToolCategory = .all
+
+    private var visibleTools: [MengYuTool] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return MengYuTool.allCases.filter { tool in
+            let catOK = selectedCategory == .all || tool.category == selectedCategory
+            let queryOK = q.isEmpty
+                || tool.title.lowercased().contains(q)
+                || tool.subtitle.lowercased().contains(q)
+            return catOK && queryOK
+        }
+    }
+
+    private var groupedCategories: [MengYuToolCategory] {
+        let order: [MengYuToolCategory] = [.diagnostics, .analytics, .logs]
+        return order.filter { cat in visibleTools.contains { $0.category == cat } }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(MengYuToolCategory.allCases) { category in
+                                Button {
+                                    selectedCategory = category
+                                } label: {
+                                    Text(category.rawValue)
+                                        .font(.subheadline.weight(.medium))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            selectedCategory == category
+                                                ? Color.accentColor
+                                                : Color(.secondarySystemGroupedBackground),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(
+                                            selectedCategory == category ? .white : .primary
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+
+                ForEach(groupedCategories) { category in
+                    Section(category.rawValue) {
+                        ForEach(visibleTools.filter { $0.category == category }) { tool in
+                            HStack(spacing: 12) {
+                                NavigationLink {
+                                    ToolDestinationView(tool: tool, tunnel: tunnel)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: tool.icon)
+                                            .font(.title3)
+                                            .foregroundStyle(tool.accentColor)
+                                            .frame(width: 28)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(tool.title)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            Text(tool.subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                }
+
+                                Button {
+                                    pinnedStore.toggle(tool)
+                                } label: {
+                                    Text(pinnedStore.isPinned(tool) ? "已放首屏" : "+ 首屏")
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            pinnedStore.isPinned(tool)
+                                                ? Color.accentColor.opacity(0.14)
+                                                : Color(.tertiarySystemFill),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(
+                                            pinnedStore.isPinned(tool) ? Color.accentColor : .secondary
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "搜索工具")
+            .navigationTitle("工具")
+        }
+    }
+}
+
+// MARK: - 1. 流量与实时连接分析
+
+struct ConnectionsAnalyticsView: View {
+    @ObservedObject var tunnel: TunnelManager
+
+    @State private var segment = 0
+    @State private var searchText = ""
+    @State private var traffic: TrafficSnapshot?
+    @State private var memory: MemorySnapshot?
+    @State private var snapshot = ConnectionsSnapshot(downloadTotal: 0, uploadTotal: 0, connections: [])
+    @State private var errorMessage: String?
+    @State private var isVisible = false
+    @State private var confirmingCloseAll = false
+
+    private var filteredConnections: [ActiveConnection] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return snapshot.connections }
+        return snapshot.connections.filter { conn in
+            conn.endpointText.lowercased().contains(q)
+                || conn.rule.lowercased().contains(q)
+                || conn.rulePayload.lowercased().contains(q)
+                || conn.chainText.lowercased().contains(q)
+        }
+    }
+
+    private struct GroupStat: Identifiable {
+        var id: String { name }
+        var name: String
+        var count: Int
+        var bytes: Int64
+    }
+
+    private var outboundStats: [GroupStat] {
+        var map: [String: (Int, Int64)] = [:]
+        for c in snapshot.connections {
+            let key = c.primaryOutbound
+            let cur = map[key] ?? (0, 0)
+            map[key] = (cur.0 + 1, cur.1 + c.upload + c.download)
+        }
+        return map.map { GroupStat(name: $0.key, count: $0.value.0, bytes: $0.value.1) }
+            .sorted { $0.bytes > $1.bytes }
+    }
+
+    private var hostStats: [GroupStat] {
+        var map: [String: (Int, Int64)] = [:]
+        for c in snapshot.connections {
+            let key = c.displayHost
+            let cur = map[key] ?? (0, 0)
+            map[key] = (cur.0 + 1, cur.1 + c.upload + c.download)
+        }
+        return map.map { GroupStat(name: $0.key, count: $0.value.0, bytes: $0.value.1) }
+            .sorted { $0.bytes > $1.bytes }
+            .prefix(25)
+            .map { $0 }
+    }
+
+    var body: some View {
+        Group {
+            if tunnel.status != .connected {
+                ContentUnavailableView(
+                    "隧道未连接",
+                    systemImage: "chart.bar.xaxis",
+                    description: Text("连接 VPN 后可查看实时速率、活跃连接与出口流量分布。")
+                )
+            } else {
+                List {
+                    Section("实时概览") {
+                        HStack {
+                            metricBox(
+                                title: "下载速率",
+                                value: ClashAPIClient.formatSpeed(traffic?.down ?? 0),
+                                color: .green
+                            )
+                            Divider()
+                            metricBox(
+                                title: "上传速率",
+                                value: ClashAPIClient.formatSpeed(traffic?.up ?? 0),
+                                color: .blue
+                            )
+                        }
+                        HStack {
+                            metricBox(
+                                title: "累计下载",
+                                value: ClashAPIClient.formatBytes(traffic?.downTotal ?? snapshot.downloadTotal),
+                                color: .primary
+                            )
+                            Divider()
+                            metricBox(
+                                title: "累计上传",
+                                value: ClashAPIClient.formatBytes(traffic?.upTotal ?? snapshot.uploadTotal),
+                                color: .primary
+                            )
+                        }
+                        HStack {
+                            LabeledContent("活跃连接", value: "\(snapshot.connections.count)")
+                            Spacer(minLength: 16)
+                            if let mem = memory {
+                                LabeledContent(
+                                    "扩展内存",
+                                    value: ClashAPIClient.formatBytes(Int64(mem.displayBytes))
+                                )
+                            }
+                        }
+                        .font(.footnote)
+                    }
+
+                    if let errorMessage {
+                        Section {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
+                    }
+
+                    Section {
+                        Picker("视图", selection: $segment) {
+                            Text("活跃连接 (\(filteredConnections.count))").tag(0)
+                            Text("分流统计").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    }
+
+                    if segment == 0 {
+                        if filteredConnections.isEmpty {
+                            Section {
+                                Text(searchText.isEmpty ? "当前暂无活跃连接" : "没有匹配的活跃连接")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Section("连接列表（左滑可单条断开）") {
+                                ForEach(filteredConnections) { conn in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(conn.endpointText)
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(conn.network.isEmpty ? "TCP" : conn.network)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                        Text(conn.chainText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        HStack {
+                                            let ruleDesc = conn.rulePayload.isEmpty
+                                                ? conn.rule
+                                                : "\(conn.rule)(\(conn.rulePayload))"
+                                            Text(ruleDesc.isEmpty ? "—" : ruleDesc)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text("↓\(ClashAPIClient.formatBytes(conn.download)) ↑\(ClashAPIClient.formatBytes(conn.upload))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                    .swipeActions(edge: .trailing) {
+                                        Button(role: .destructive) {
+                                            Task { await closeOne(conn.id) }
+                                        } label: {
+                                            Label("断开", systemImage: "xmark.circle")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Section("按最终出口聚合") {
+                            if outboundStats.isEmpty {
+                                Text("暂无活跃连接数据").foregroundStyle(.secondary)
+                            } else {
+                                ForEach(outboundStats) { item in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name).font(.subheadline.weight(.medium))
+                                            Text("\(item.count) 条活跃连接")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text(ClashAPIClient.formatBytes(item.bytes))
+                                            .font(.subheadline.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+
+                        Section("活跃域名流量 Top 25") {
+                            if hostStats.isEmpty {
+                                Text("暂无活跃连接数据").foregroundStyle(.secondary)
+                            } else {
+                                ForEach(hostStats) { item in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .font(.subheadline)
+                                                .lineLimit(1)
+                                            Text("\(item.count) 连接")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text(ClashAPIClient.formatBytes(item.bytes))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .searchable(text: $searchText, prompt: "筛选域名、规则或出口")
+                .refreshable { await pollOnce() }
+            }
+        }
+        .navigationTitle("流量与连接分析")
+        .toolbar {
+            if tunnel.status == .connected {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(role: .destructive) {
+                        confirmingCloseAll = true
+                    } label: {
+                        Text("断开全部")
+                    }
+                    .disabled(snapshot.connections.isEmpty)
+                }
+            }
+        }
+        .confirmationDialog("断开全部活跃连接？", isPresented: $confirmingCloseAll, titleVisibility: .visible) {
+            Button("断开全部连接", role: .destructive) {
+                Task { await closeAll() }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .task(id: "\(tunnel.status.rawValue)-\(isVisible)") {
+            guard tunnel.status == .connected, isVisible else { return }
+            while !Task.isCancelled && isVisible && tunnel.status == .connected {
+                await pollOnce()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func metricBox(title: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(color)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func pollOnce() async {
+        guard let endpoint = tunnel.controllerEndpoint else { return }
+        do {
+            async let t = ClashAPIClient.fetchTraffic(endpoint: endpoint)
+            async let m = ClashAPIClient.fetchMemory(endpoint: endpoint)
+            async let c = ClashAPIClient.fetchConnections(endpoint: endpoint)
+            let (tv, mv, cv) = try await (t, m, c)
+            traffic = tv
+            memory = mv
+            snapshot = cv
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func closeOne(_ id: String) async {
+        guard let endpoint = tunnel.controllerEndpoint else { return }
+        do {
+            try await ClashAPIClient.closeConnection(id: id, endpoint: endpoint)
+            await pollOnce()
+        } catch {
+            errorMessage = "断开连接失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func closeAll() async {
+        guard let endpoint = tunnel.controllerEndpoint else { return }
+        do {
+            try await ClashAPIClient.closeAllConnections(endpoint: endpoint)
+            await pollOnce()
+        } catch {
+            errorMessage = "断开全部连接失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - 2. 规则列表与实时命中排行
+
+struct RulesView: View {
+    @ObservedObject var tunnel: TunnelManager
+
+    @State private var segment = 0
+    @State private var searchText = ""
+    @State private var hitRules: [RuleItem] = []
+    @State private var totalRulesCount = 0
+    @State private var allRules: [RuleItem] = []
+    @State private var loading = false
+    @State private var errorMessage: String?
+
+    private var currentRules: [RuleItem] {
+        let source = segment == 0 ? hitRules : allRules
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return source }
+        return source.filter {
+            $0.type.lowercased().contains(q)
+                || $0.payload.lowercased().contains(q)
+                || $0.proxy.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if tunnel.status != .connected {
+                ContentUnavailableView(
+                    "隧道未连接",
+                    systemImage: "list.bullet.rectangle",
+                    description: Text("连接 VPN 后可查看当前内核生效的分流规则与真实命中次数。")
+                )
+            } else {
+                List {
+                    Section {
+                        Picker("视图", selection: $segment) {
+                            Text("命中排行 (\(hitRules.count))").tag(0)
+                            Text("全部规则 (\(max(totalRulesCount, allRules.count)))").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    }
+
+                    if let errorMessage {
+                        Section {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
+                    }
+
+                    if currentRules.isEmpty {
+                        Section {
+                            if loading {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                    Text("正在读取规则…").foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text(segment == 0 ? "本次连接还没有规则命中记录，浏览网页后刷新" : "没有匹配的规则")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        Section {
+                            ForEach(currentRules.prefix(500)) { rule in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(rule.type)
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                                            .foregroundStyle(.indigo)
+                                        Text(rule.proxy)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        if rule.hitCount > 0 {
+                                            Text("命中 \(rule.hitCount)")
+                                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                                .foregroundStyle(.green)
+                                        }
+                                        Text("#\(rule.index + 1)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    if !rule.payload.isEmpty {
+                                        Text(rule.payload)
+                                            .font(.footnote.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        } footer: {
+                            if currentRules.count > 500 {
+                                Text("为保证流畅仅展示前 500 条，可使用搜索框精准筛选（共 \(currentRules.count) 条）。")
+                            }
+                        }
+                    }
+                }
+                .searchable(text: $searchText, prompt: "筛选规则类型、域名或出口")
+                .refreshable { await reload() }
+            }
+        }
+        .navigationTitle("规则与命中")
+        .toolbar {
+            if tunnel.status == .connected {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await reload() }
+                    } label: {
+                        if loading { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                    }
+                    .disabled(loading)
+                }
+            }
+        }
+        .task(id: tunnel.status) {
+            if tunnel.status == .connected {
+                await reload()
+            }
+        }
+    }
+
+    private func reload() async {
+        guard let endpoint = tunnel.controllerEndpoint else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            async let hits = ClashAPIClient.fetchRuleHits(offset: 0, limit: 200, endpoint: endpoint)
+            async let all = ClashAPIClient.fetchRules(endpoint: endpoint)
+            let (h, a) = try await (hits, all)
+            totalRulesCount = max(h.total, a.count)
+            hitRules = h.rules.sorted { $0.hitCount > $1.hitCount }
+            allRules = a
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 3. 规则诊断（测试域名/IP 命中的规则与出站链路）
+
+struct RuleMatchToolView: View {
+    @ObservedObject var tunnel: TunnelManager
+
+    @State private var hostInput = "www.google.com"
+    @State private var portInput = "443"
+    @State private var busy = false
+    @State private var result: RuleMatchResult?
+    @State private var errorMessage: String?
+
+    private let presets = ["www.google.com", "github.com", "www.apple.com", "www.baidu.com"]
+
+    var body: some View {
+        Form {
+            if tunnel.status != .connected {
+                Section {
+                    Label("需要先连接 VPN 才能向内核发起规则诊断。", systemImage: "bolt.slash")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("测试目标") {
+                TextField("域名或 IP（如 google.com）", text: $hostInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                TextField("端口（默认 443）", text: $portInput)
+                    .keyboardType(.numberPad)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(presets, id: \.self) { sample in
+                            Button(sample) {
+                                hostInput = sample
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Button {
+                    Task { await runMatch() }
+                } label: {
+                    HStack {
+                        if busy { ProgressView().controlSize(.small) }
+                        Text(busy ? "诊断中…" : "测试规则匹配")
+                    }
+                }
+                .disabled(
+                    busy
+                    || tunnel.status != .connected
+                    || hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+
+            if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            if let result {
+                Section("诊断结果") {
+                    if !result.mode.isEmpty {
+                        LabeledContent("当前模式", value: result.mode)
+                    }
+                    if let rule = result.rule {
+                        LabeledContent("命中规则", value: "#\(rule.index + 1) \(rule.type)")
+                        if !rule.payload.isEmpty {
+                            LabeledContent("规则内容", value: rule.payload)
+                        }
+                    }
+                    if !result.proxy.isEmpty {
+                        LabeledContent("目标策略", value: result.proxy)
+                    }
+                    if !result.chain.isEmpty {
+                        LabeledContent("出站链路", value: result.chain.joined(separator: " → "))
+                    }
+                    if !result.resolvedIP.isEmpty {
+                        LabeledContent("解析 IP", value: result.resolvedIP + (result.fakeIP ? " (FakeIP)" : ""))
+                    }
+                    if !result.notes.isEmpty {
+                        ForEach(result.notes, id: \.self) { note in
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("规则诊断")
+    }
+
+    private func runMatch() async {
+        guard let endpoint = tunnel.controllerEndpoint else {
+            errorMessage = "未拿到控制器会话令牌"
+            return
+        }
+        let host = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 443
+        busy = true
+        defer { busy = false }
+        do {
+            let res = try await ClashAPIClient.matchRule(host: host, port: port, endpoint: endpoint)
+            result = res
+            errorMessage = res.error?.isEmpty == false ? res.error : nil
+        } catch {
+            result = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 4. DNS 查询与解析追踪
+
+struct DNSToolView: View {
+    @ObservedObject var tunnel: TunnelManager
+
+    @State private var domainInput = "www.apple.com"
+    @State private var recordType = "A"
+    @State private var busy = false
+    @State private var explain: DNSExplainResult?
+    @State private var rawQuery: DNSQueryResult?
+    @State private var errorMessage: String?
+
+    private let recordTypes = ["A", "AAAA", "HTTPS", "CNAME", "TXT"]
+    private let presets = ["www.apple.com", "www.google.com", "github.com", "www.baidu.com"]
+
+    var body: some View {
+        Form {
+            if tunnel.status != .connected {
+                Section {
+                    Label("需要先连接 VPN 才能查询内核 DNS 解析器。", systemImage: "bolt.slash")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("查询参数") {
+                TextField("域名（如 www.apple.com）", text: $domainInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Picker("记录类型", selection: $recordType) {
+                    ForEach(recordTypes, id: \.self) { t in
+                        Text(t).tag(t)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(presets, id: \.self) { sample in
+                            Button(sample) { domainInput = sample }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Button {
+                    Task { await runLookup() }
+                } label: {
+                    HStack {
+                        if busy { ProgressView().controlSize(.small) }
+                        Text(busy ? "查询中…" : "查询并追踪上游")
+                    }
+                }
+                .disabled(
+                    busy
+                    || tunnel.status != .connected
+                    || domainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+
+            if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            if let explain {
+                Section("解析追踪") {
+                    LabeledContent("来源", value: explain.source.isEmpty ? "—" : explain.source)
+                    if !explain.matchedRule.isEmpty {
+                        LabeledContent("匹配策略", value: explain.matchedRule)
+                    }
+                    if !explain.answeredBy.isEmpty {
+                        LabeledContent("实际应答上游", value: explain.answeredBy)
+                    }
+                    if let hit = explain.cacheHit {
+                        LabeledContent("缓存命中", value: hit ? "是" : "否")
+                    }
+                    if !explain.candidates.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("候选上游 DNS")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(explain.candidates.joined(separator: "\n"))
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                if !explain.answer.isEmpty {
+                    Section("解析应答") {
+                        ForEach(explain.answer, id: \.self) { ans in
+                            Text(ans)
+                                .font(.subheadline.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+
+            if let rawQuery, !rawQuery.answers.isEmpty {
+                Section("DNS 记录详情（Status=\(rawQuery.status)）") {
+                    ForEach(rawQuery.answers) { rec in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rec.data)
+                                .font(.subheadline.monospaced())
+                                .textSelection(.enabled)
+                            Text("\(rec.name) · TTL \(rec.ttl)s")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("DNS 查询与追踪")
+    }
+
+    private func runLookup() async {
+        guard let endpoint = tunnel.controllerEndpoint else {
+            errorMessage = "未拿到控制器会话令牌"
+            return
+        }
+        let domain = domainInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        busy = true
+        defer { busy = false }
+        errorMessage = nil
+        async let exp = ClashAPIClient.explainDNS(
+            domain: domain, type: recordType, probe: true, endpoint: endpoint)
+        async let qry = ClashAPIClient.queryDNS(
+            domain: domain, type: recordType, endpoint: endpoint)
+        let expResult = try? await exp
+        let qryResult = try? await qry
+        explain = expResult
+        rawQuery = qryResult
+        if expResult == nil && qryResult == nil {
+            errorMessage = "DNS 查询失败：内核未返回解析结果，请确认当前配置已启用 DNS"
+        }
+    }
+}

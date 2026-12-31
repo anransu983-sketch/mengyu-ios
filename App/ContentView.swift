@@ -6,11 +6,18 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var tunnel = TunnelManager()
     @StateObject private var store = ConfigStore()
+    @StateObject private var pinnedTools = PinnedToolsStore()
     @State private var selectedTab = 0
     @State private var loopback = SharedState.loopbackEnabled
     @State private var showingImport = false
     @State private var showingNoConfigAlert = false
     @State private var editingActiveProfile: ConfigProfile?
+
+    @State private var homeMode: ProxyMode = .rule
+    @State private var homeTraffic: TrafficSnapshot?
+    @State private var homeMemory: MemorySnapshot?
+    @State private var homeConnectionCount: Int = 0
+    @State private var isHomeVisible = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -20,21 +27,27 @@ struct ContentView: View {
                 }
                 .tag(0)
 
+            ProxiesView(tunnel: tunnel, onGoHome: { selectedTab = 0 })
+                .tabItem {
+                    Label("代理", systemImage: "square.grid.2x2")
+                }
+                .tag(1)
+
+            ToolsView(tunnel: tunnel, pinnedStore: pinnedTools)
+                .tabItem {
+                    Label("工具", systemImage: "briefcase.fill")
+                }
+                .tag(2)
+
             ProfilesView(store: store, showingImport: $showingImport)
                 .tabItem {
                     Label("配置", systemImage: "slider.horizontal.3")
                 }
-                .tag(1)
-
-            LogView(tunnel: tunnel)
-                .tabItem {
-                    Label("日志", systemImage: "doc.text")
-                }
-                .tag(2)
+                .tag(3)
         }
         .alert("先导入或新建配置", isPresented: $showingNoConfigAlert) {
             Button("去导入") { showingImport = true }
-            Button("去配置页") { selectedTab = 1 }
+            Button("去配置页") { selectedTab = 3 }
             Button("取消", role: .cancel) {}
         } message: {
             Text("还没有配置。导入订阅 URL、配置文件，或在「配置」页新建保存后，再打开连接。")
@@ -51,7 +64,7 @@ struct ContentView: View {
         )) {
             Button("去配置页") {
                 tunnel.alertMessage = nil
-                selectedTab = 1
+                selectedTab = 3
             }
             Button("好", role: .cancel) { tunnel.alertMessage = nil }
         } message: {
@@ -63,7 +76,7 @@ struct ContentView: View {
             if url.isFileURL {
                 AppLog.log("[导入] 分享打开文件 ext=\(url.pathExtension)")
                 store.importFile(at: url)
-                selectedTab = 1
+                selectedTab = 3
             }
         }
     }
@@ -118,6 +131,21 @@ struct ContentView: View {
                     }
                     .padding(.vertical, 4)
 
+                    if tunnel.status == .connected {
+                        Picker("出站模式", selection: Binding(
+                            get: { homeMode },
+                            set: { newMode in
+                                guard newMode != homeMode else { return }
+                                Task { await setHomeMode(newMode) }
+                            }
+                        )) {
+                            ForEach(ProxyMode.allCases) { item in
+                                Text(item.title).tag(item)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
                     if let error = tunnel.lastError {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
@@ -133,10 +161,108 @@ struct ContentView: View {
                     }
                 }
 
+                if tunnel.status == .connected {
+                    Section("实时流量与内核") {
+                        NavigationLink {
+                            ConnectionsAnalyticsView(tunnel: tunnel)
+                        } label: {
+                            VStack(spacing: 10) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("下载")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text(ClashAPIClient.formatSpeed(homeTraffic?.down ?? 0))
+                                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.green)
+                                        Text("累计 \(ClashAPIClient.formatBytes(homeTraffic?.downTotal ?? 0))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("上传")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text(ClashAPIClient.formatSpeed(homeTraffic?.up ?? 0))
+                                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.blue)
+                                        Text("累计 \(ClashAPIClient.formatBytes(homeTraffic?.upTotal ?? 0))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text("连接 / 内存")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text("\(homeConnectionCount) 条")
+                                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                                        if let mem = homeMemory {
+                                            Text(ClashAPIClient.formatBytes(Int64(mem.displayBytes)))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text("—")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                if !pinnedTools.pinned.isEmpty {
+                    Section {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            spacing: 10
+                        ) {
+                            ForEach(pinnedTools.pinned) { tool in
+                                NavigationLink {
+                                    ToolDestinationView(tool: tool, tunnel: tunnel)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: tool.icon)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(tool.accentColor)
+                                            .frame(width: 24)
+                                        Text(tool.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        Color(.secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 10)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        .listRowBackground(Color.clear)
+                    } header: {
+                        HStack {
+                            Text("快捷工具")
+                            Spacer()
+                            Button("管理") { selectedTab = 2 }
+                                .font(.caption)
+                                .textCase(nil)
+                        }
+                    }
+                }
+
                 Section("当前配置") {
                     if let active = store.activeProfile {
                         Button {
-                            selectedTab = 1
+                            selectedTab = 3
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -177,6 +303,7 @@ struct ContentView: View {
                         }
                     LabeledContent("HTTP 代理", value: "127.0.0.1:\(SharedState.httpPort)")
                     LabeledContent("SOCKS5 代理", value: "127.0.0.1:\(SharedState.socksPort)")
+                    LabeledContent("本地控制器", value: "127.0.0.1:\(SharedState.controllerPort)")
                     LabeledContent("回流地址", value: SharedState.loopbackAddress)
                     Text("回环开关在下次连接 VPN 时生效。")
                         .font(.footnote)
@@ -184,6 +311,51 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("梦屿")
+            .onAppear { isHomeVisible = true }
+            .onDisappear { isHomeVisible = false }
+            .task(id: "\(tunnel.status.rawValue)-\(isHomeVisible)-\(selectedTab)") {
+                guard tunnel.status == .connected, isHomeVisible, selectedTab == 0 else {
+                    if tunnel.status != .connected {
+                        homeTraffic = nil
+                        homeMemory = nil
+                        homeConnectionCount = 0
+                    }
+                    return
+                }
+                await pollHomeLiveStats(includeMode: true)
+                while !Task.isCancelled && isHomeVisible && selectedTab == 0 && tunnel.status == .connected {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, isHomeVisible, selectedTab == 0, tunnel.status == .connected else { break }
+                    await pollHomeLiveStats(includeMode: false)
+                }
+            }
+        }
+    }
+
+    private func pollHomeLiveStats(includeMode: Bool) async {
+        guard let endpoint = tunnel.controllerEndpoint else { return }
+        if includeMode, let mode = try? await ClashAPIClient.fetchMode(endpoint: endpoint) {
+            homeMode = mode
+        }
+        async let t = try? ClashAPIClient.fetchTraffic(endpoint: endpoint)
+        async let m = try? ClashAPIClient.fetchMemory(endpoint: endpoint)
+        async let c = try? ClashAPIClient.fetchConnections(endpoint: endpoint)
+        let (tv, mv, cv) = await (t, m, c)
+        if let tv { homeTraffic = tv }
+        if let mv { homeMemory = mv }
+        if let cv { homeConnectionCount = cv.connections.count }
+    }
+
+    private func setHomeMode(_ newMode: ProxyMode) async {
+        guard let endpoint = tunnel.controllerEndpoint else { return }
+        let old = homeMode
+        homeMode = newMode
+        do {
+            try await ClashAPIClient.setMode(newMode, endpoint: endpoint)
+            AppLog.log("[首页] 出站模式切换为 \(newMode.rawValue)")
+        } catch {
+            homeMode = old
+            AppLog.log("[首页] 切换模式失败：\(error.localizedDescription)")
         }
     }
 
@@ -355,54 +527,63 @@ struct LogView: View {
     private var currentText: String { segment == 0 ? appText : tunnelText }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("日志类型", selection: $segment) {
-                    Text("App 日志").tag(0)
-                    Text("隧道日志").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding()
-                ScrollView {
-                    Text(currentText.isEmpty ? "暂无日志" : currentText)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding()
-                }
+        VStack(spacing: 0) {
+            Picker("日志类型", selection: $segment) {
+                Text("App 日志").tag(0)
+                Text("隧道日志").tag(1)
             }
-            .navigationTitle("日志")
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button("刷新") { reload() }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("拉隧道日志") {
-                        Task {
-                            await tunnel.fetchExtensionLog(reason: "手动")
-                            reload()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("复制") { UIPasteboard.general.string = currentText }
-                        .disabled(currentText.isEmpty)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    ShareLink(item: currentText) {
-                        Label("导出", systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(currentText.isEmpty)
-                }
-                ToolbarItem(placement: .destructiveAction) {
-                    Button("清空") {
-                        if segment == 0 { AppLog.clear() } else { SharedState.clearLog() }
+            .pickerStyle(.segmented)
+            .padding()
+            ScrollView {
+                Text(currentText.isEmpty ? "暂无日志" : currentText)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding()
+            }
+        }
+        .navigationTitle("运行日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("拉隧道日志") {
+                    Task {
+                        await tunnel.fetchExtensionLog(reason: "手动")
                         reload()
                     }
                 }
             }
-            .onAppear { reload() }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button {
+                        reload()
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        UIPasteboard.general.string = currentText
+                    } label: {
+                        Label("复制当前日志", systemImage: "doc.on.doc")
+                    }
+                    .disabled(currentText.isEmpty)
+                    if !currentText.isEmpty {
+                        ShareLink(item: currentText) {
+                            Label("导出日志", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        if segment == 0 { AppLog.clear() } else { SharedState.clearLog() }
+                        reload()
+                    } label: {
+                        Label("清空当前日志", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
         }
+        .onAppear { reload() }
     }
 
     private func reload() {

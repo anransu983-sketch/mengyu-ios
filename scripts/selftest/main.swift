@@ -312,6 +312,76 @@ do {
           "\(json ?? [:])")
 }
 
+// 15. ConfigInjector：注入本地回环 external-controller 与 secret，覆盖用户原值
+do {
+    let withUserCtrl = """
+    external-controller: 0.0.0.0:9090
+    secret: old-unsafe
+    proxies:
+      - name: 示例
+        type: ss
+        server: example.com
+        port: 8388
+    rules:
+      - MATCH,DIRECT
+    """
+    let injected = ConfigInjector.inject(
+        userYAML: withUserCtrl,
+        loopbackEnabled: false,
+        geodata: .none,
+        controllerAddress: "127.0.0.1:3092",
+        controllerSecret: "session-secret-020"
+    )
+    check("注入回环控制器", injected.contains("external-controller: 127.0.0.1:3092"))
+    check("注入会话secret", injected.contains("secret: 'session-secret-020'"))
+    check("覆盖原external-controller", !injected.contains("0.0.0.0:9090") && !injected.contains("old-unsafe"))
+}
+
+// 16. ClashAPIClient：路径编码、流量/内存/策略组/规则/命中/规则匹配/连接/DNS 解码
+do {
+    let encoded = ClashAPIClient.percentEncodePathSegment("🚀 节点/香港?a#b")
+    check("中文Emoji路径编码", !encoded.contains("/") && !encoded.contains("?") && !encoded.contains("#") && encoded.contains("%2F"), encoded)
+
+    let trafficJSON = Data(#"{"up":2048,"down":1048576,"upTotal":4096,"downTotal":2097152,"rateFresh":1}"#.utf8)
+    let t = try! ClashAPIClient.decodeTraffic(trafficJSON)
+    check("解码traffic", t.up == 2048 && t.down == 1_048_576 && t.rateFresh)
+    check("格式化流量", ClashAPIClient.formatBytes(1_048_576) == "1.0 MB" && ClashAPIClient.formatSpeed(2048) == "2.0 KB/s")
+
+    let memJSON = Data(#"{"inuse":10485760,"oslimit":52428800,"footprint":24117248}"#.utf8)
+    let m = try! ClashAPIClient.decodeMemory(memJSON)
+    check("解码memory优先footprint", m.displayBytes == 24_117_248)
+
+    let proxiesJSON = Data(#"""
+    {
+      "proxies": {
+        "GLOBAL": {"name":"GLOBAL","type":"Selector","now":"节点选择","all":["节点选择","自动测速","香港 01","DIRECT"],"alive":true,"udp":true},
+        "自动测速": {"name":"自动测速","type":"URLTest","now":"香港 01","all":["香港 01"],"alive":true,"udp":true},
+        "节点选择": {"name":"节点选择","type":"Selector","now":"香港 01","all":["自动测速","香港 01","DIRECT"],"alive":true,"udp":true},
+        "香港 01": {"name":"香港 01","type":"VLESS","alive":true,"udp":true,"history":[{"delay":88}]}
+      }
+    }
+    """#.utf8)
+    let ps = try! ClashAPIClient.decodeProxies(proxiesJSON)
+    check("策略组按GLOBAL顺序", ps.groups.map(\.name) == ["节点选择", "自动测速", "GLOBAL"], "\(ps.groups.map(\.name))")
+    check("节点延迟提取", ps.nodesByName["香港 01"]?.latestDelay == 88)
+
+    let ruleHitsJSON = Data(#"{"total":12,"noted":1,"rules":[{"index":3,"type":"DOMAIN-SUFFIX","payload":"google.com","proxy":"节点选择","extra":{"hitCount":9,"disabled":false}}]}"#.utf8)
+    let rh = try! ClashAPIClient.decodeRuleHits(ruleHitsJSON)
+    check("解码规则命中", rh.total == 12 && rh.rules.count == 1 && rh.rules[0].hitCount == 9)
+
+    let matchJSON = Data(#"{"mode":"rule","host":"google.com","decided":true,"rule":{"index":3,"type":"DOMAIN-SUFFIX","payload":"google.com"},"proxy":"节点选择","chain":["香港 01","节点选择"],"notes":[]}"#.utf8)
+    let mr = try! ClashAPIClient.decodeRuleMatch(matchJSON)
+    check("解码规则诊断", mr.rule?.type == "DOMAIN-SUFFIX" && mr.proxy == "节点选择" && mr.chain.count == 2)
+
+    let connsJSON = Data(#"{"downloadTotal":500,"uploadTotal":200,"connections":[{"id":"c1","metadata":{"host":"github.com","destinationPort":"443","network":"tcp"},"upload":100,"download":400,"rule":"DOMAIN-SUFFIX","rulePayload":"github.com","chains":["香港 01","节点选择"]}]}"#.utf8)
+    let cs = try! ClashAPIClient.decodeConnections(connsJSON)
+    check("解码活跃连接", cs.connections.count == 1 && cs.connections[0].endpointText == "github.com:443" && cs.connections[0].primaryOutbound == "香港 01")
+
+    let dnsExpJSON = Data(#"{"domain":"apple.com","type":"A","source":"nameserver","answeredBy":"223.5.5.5:53","candidates":["223.5.5.5:53"],"answer":["17.253.144.10"],"probed":true,"cache":{"hit":true,"expiresAt":"2026-12-31T20:00:00Z","stale":false}}"#.utf8)
+    let de = try! ClashAPIClient.decodeDNSExplain(dnsExpJSON)
+    check("解码DNS诊断", de.answeredBy == "223.5.5.5:53" && de.answer == ["17.253.144.10"] && de.cacheHit == true)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
