@@ -1,6 +1,5 @@
 import Foundation
 import NetworkExtension
-import WidgetKit
 import Clash
 
 /// 梦屿隧道扩展：启动 mihomo 内核（ProjectClash/Clash 的 Clash.xcframework），
@@ -30,7 +29,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         do {
             try startCore()
             SharedState.tunnelRunning = true
-            WidgetCenter.shared.reloadAllTimelines()
             TunnelLog.log("[tunnel] startTunnel 成功，completionHandler(nil)")
             completionHandler(nil)
         } catch {
@@ -61,7 +59,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         bridge?.stop()
         SharedState.tunnelRunning = false
-        WidgetCenter.shared.reloadAllTimelines()
         completionHandler()
     }
 
