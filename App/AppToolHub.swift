@@ -263,6 +263,7 @@ final class AppToolHub: ObservableObject {
     private static let policyKey = "mengyu.mcp.policy.v2"
     private static let bindScopeKey = "mengyu.mcp.bindScope.v1"
     private static let portKey = "mengyu.mcp.port.v1"
+    private static let enabledKey = "mengyu.mcp.enabled.v1"
     private static let tokenAccount = "mcp.bearer.token"
 
     @Published var policy: ToolAccessPolicy {
@@ -283,6 +284,9 @@ final class AppToolHub: ObservableObject {
         }
     }
     @Published private(set) var isServerRunning = false
+    @Published private(set) var serverEnabledDesired = false
+    @Published private(set) var lastStartedAt: Date?
+    @Published private(set) var autoRecoveries = 0
     @Published private(set) var activePort: UInt16 = 0
     @Published var lastServerError: String?
     @Published private(set) var detectedAddresses: [MCPDetectedAddress] = []
@@ -299,6 +303,8 @@ final class AppToolHub: ObservableObject {
     let proposalStore: WriteProposalStore
     let snapshotStore: ConfigSnapshotStore
     private var server: MCPServer?
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryAttempts = 0
     private var registryStorage: AgentToolRegistry?
     private weak var attachedTunnel: TunnelManager?
 
@@ -327,6 +333,8 @@ final class AppToolHub: ObservableObject {
         self.policy = initialPolicy
         self.bindScope = initialScope
         self.port = initialPort
+        self.serverEnabledDesired = UserDefaults.standard.bool(
+            forKey: Self.enabledKey)
         self.policyBox = LockedValue(initialPolicy)
         self.tokenBox = LockedValue(token)
         self.tokenMaskDisplay = SensitiveMasker.maskSecretForDisplay(token)
@@ -391,6 +399,39 @@ final class AppToolHub: ObservableObject {
             }
         }
         registryStorage = reg
+        // MCP 与 VPN 解耦：上次开着就自动拉起；隧道状态变化时检查自愈
+        NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.ensureServerRunning(reason: "隧道状态变化")
+            }
+        }
+        ensureServerRunning(reason: "App 启动")
+    }
+
+    /// 开关开着但服务不在跑时拉起（启动/隧道变化/监听意外退出共用）。
+    func ensureServerRunning(reason: String) {
+        guard serverEnabledDesired, !isServerRunning,
+              registryStorage != nil else { return }
+        AppLog.log("[MCP] 自动恢复服务（\(reason)）")
+        startServer()
+    }
+
+    private func scheduleRecovery(reason: String) {
+        guard serverEnabledDesired else { return }
+        recoveryAttempts += 1
+        let delay = min(30.0, pow(2.0, Double(min(recoveryAttempts, 5))))
+        recoveryTask?.cancel()
+        recoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.autoRecoveries += 1
+            self.ensureServerRunning(reason: reason)
+            if !self.isServerRunning {
+                self.scheduleRecovery(reason: reason)
+            }
+        }
     }
 
     var registry: AgentToolRegistry? { registryStorage }
@@ -464,9 +505,14 @@ final class AppToolHub: ObservableObject {
     }
 
     func setServerEnabled(_ enabled: Bool) {
+        serverEnabledDesired = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
         if enabled {
+            recoveryAttempts = 0
             startServer()
         } else {
+            recoveryTask?.cancel()
+            recoveryTask = nil
             stopServer()
         }
     }
@@ -485,11 +531,23 @@ final class AppToolHub: ObservableObject {
             tokenProvider: { tBox.get() },
             registry: registry
         )
+        srv.onUnexpectedExit = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.serverEnabledDesired else { return }
+                self.isServerRunning = false
+                self.activePort = 0
+                self.lastServerError = "监听意外退出，正在自动恢复"
+                AppLog.log("[MCP] 监听意外退出，自动恢复中")
+                self.scheduleRecovery(reason: "监听意外退出")
+            }
+        }
         do {
             try srv.start()
             server = srv
             activePort = srv.boundPort
             isServerRunning = true
+            lastStartedAt = Date()
+            recoveryAttempts = 0
             refreshDetectedAddresses()
             AppLog.log("[MCP] 服务已启动 \(bindScope.bindAddress):\(srv.boundPort)（只读 \(enabledReadToolCount) / 受控写 \(enabledWriteToolCount)）")
         } catch {
@@ -497,6 +555,7 @@ final class AppToolHub: ObservableObject {
             activePort = 0
             lastServerError = error.localizedDescription
             AppLog.log("[MCP] 启动失败：\(error.localizedDescription)")
+            scheduleRecovery(reason: "启动失败重试")
         }
     }
 

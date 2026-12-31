@@ -59,6 +59,8 @@ struct ModuleScript: Equatable, Sendable {
     var code: String
     var binaryBody: Bool = false
     var scriptPath: String? = nil
+    var argument: String? = nil  // 注入脚本的 $argument（Surge/Egern 兼容）
+    var kind: String { type == "http-request" ? "request" : "response" }
 }
 
 enum ModuleEngine {
@@ -74,7 +76,7 @@ enum ModuleEngine {
         var section = ""
         var scriptCodeName: String?
         var scriptCodeLines: [String] = []
-        var scriptMeta: [String: (type: String, pattern: String, requiresBody: Bool, binaryBody: Bool, scriptPath: String?)] = [:]
+        var scriptMeta: [String: (type: String, pattern: String, requiresBody: Bool, binaryBody: Bool, scriptPath: String?, argument: String?)] = [:]
 
         func flushScriptCode() {
             guard let codeName = scriptCodeName else { return }
@@ -86,7 +88,8 @@ enum ModuleEngine {
                 requiresBody: meta?.requiresBody ?? true,
                 code: scriptCodeLines.joined(separator: "\n"),
                 binaryBody: meta?.binaryBody ?? false,
-                scriptPath: meta?.scriptPath))
+                scriptPath: meta?.scriptPath,
+                argument: meta?.argument))
             scriptCodeName = nil
             scriptCodeLines = []
         }
@@ -161,7 +164,8 @@ enum ModuleEngine {
                     }
                     scriptMeta[parsed.name] = (parsed.type, parsed.pattern,
                                                parsed.requiresBody,
-                                               parsed.binaryBody, parsed.scriptPath)
+                                               parsed.binaryBody, parsed.scriptPath,
+                                               parsed.argument)
                 } else {
                     errors.append("Script 行无法解析：\(trimmed)")
                 }
@@ -193,7 +197,8 @@ enum ModuleEngine {
             scripts.append(ModuleScript(
                 name: metaName, type: meta.type, pattern: meta.pattern,
                 requiresBody: meta.requiresBody, code: "",
-                binaryBody: meta.binaryBody, scriptPath: meta.scriptPath))
+                binaryBody: meta.binaryBody, scriptPath: meta.scriptPath,
+                argument: meta.argument))
         }
 
         return MengYuModule(
@@ -206,7 +211,8 @@ enum ModuleEngine {
     /// 解析一行脚本声明，兼容梦屿格式与 Surge 格式。
     static func parseScriptLine(_ line: String) -> (
         name: String, type: String, pattern: String,
-        requiresBody: Bool, binaryBody: Bool, scriptPath: String?
+        requiresBody: Bool, binaryBody: Bool, scriptPath: String?,
+        argument: String?
     )? {
         var name = ""
         var rest = line
@@ -251,13 +257,20 @@ enum ModuleEngine {
             (params["requires-body"] ?? "true").lowercased())
         let binaryBody = ["true", "1"].contains(
             (params["binary-body-mode"] ?? "false").lowercased())
+        var argument = params["argument"]
+        if let arg = argument, arg.count >= 2,
+           (arg.hasPrefix("\"") && arg.hasSuffix("\""))
+            || (arg.hasPrefix("'") && arg.hasSuffix("'")) {
+            argument = String(arg.dropFirst().dropLast())
+        }
         return (
             name: name,
             type: params["type"] ?? "http-response",
             pattern: params["pattern"] ?? "",
             requiresBody: requiresBody,
             binaryBody: binaryBody,
-            scriptPath: params["script-path"])
+            scriptPath: params["script-path"],
+            argument: argument)
     }
 
     /// 按空白拆分，但保留双引号内的空格（引号本身去掉）。
@@ -451,5 +464,238 @@ enum ModuleEngine {
             dict[key] = setValue(in: dict[key] ?? [:], keys: keys.dropFirst(), value: value)
         }
         return dict
+    }
+
+    // MARK: - Egern YAML 模块转换
+    //
+    // 只借鉴结构兼容：把 Egern YAML 模块（compat_arguments / rules /
+    // rewrites / scriptings / mitm）转换成内部 sgmodule 文本，
+    // 之后走与 Surge 模块相同的保存、脚本内嵌与运行流程。
+
+    static func isEgernYAML(_ text: String) -> Bool {
+        text.contains("\nscriptings:") || text.hasPrefix("scriptings:")
+            || (text.contains("\nmitm:") && text.contains("compat_arguments"))
+    }
+
+    private static func yamlScalar(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespaces)
+        if value.count >= 2,
+           (value.hasPrefix("'") && value.hasSuffix("'"))
+            || (value.hasPrefix("\"") && value.hasSuffix("\"")) {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value
+    }
+
+    static func convertEgernYAML(_ text: String) -> String? {
+        guard isEgernYAML(text) else { return nil }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var name = "Egern 模块"
+        var desc = ""
+        var compatArgs: [String: String] = [:]
+        var section = ""
+        var ruleLines: [String] = []
+        var rewriteLines: [String] = []
+        var scriptLines: [String] = []
+        var mitmIncludes: [String] = []
+        var mitmExcludes: [String] = []
+
+        // 当前条目状态
+        var ruleDomain: String?; var ruleSuffix = false
+        var ruleUDP = false; var ruleReject = false
+        var rewriteMatch: String?
+        var scriptKind = ""; var scriptName = ""; var scriptMatch = ""
+        var scriptURL = ""; var scriptArgument = ""
+        var scriptBinary = false; var scriptBody = true
+        var mitmList = ""
+        var pendingKey = ""  // 值为空、下一行续写的键（match: 换行）
+
+        func flushRule() {
+            if let domain = ruleDomain, ruleUDP, ruleReject {
+                let type = ruleSuffix ? "DOMAIN-SUFFIX" : "DOMAIN"
+                ruleLines.append("AND,((\(type),\(domain)),(NETWORK,UDP)),REJECT")
+            }
+            ruleDomain = nil; ruleSuffix = false; ruleUDP = false; ruleReject = false
+        }
+        func flushScript() {
+            guard !scriptKind.isEmpty, !scriptMatch.isEmpty else { return }
+            let safeName = scriptName.isEmpty
+                ? "script-\(scriptLines.count + 1)" : scriptName
+            var line = "\(safeName) = type=\(scriptKind), pattern=\(scriptMatch), requires-body=\(scriptBody)"
+            if scriptBinary { line += ", binary-body-mode=true" }
+            if !scriptURL.isEmpty { line += ", script-path=\(scriptURL)" }
+            if !scriptArgument.isEmpty { line += ", argument=\(scriptArgument)" }
+            scriptLines.append(line)
+            scriptKind = ""; scriptName = ""; scriptMatch = ""
+            scriptURL = ""; scriptArgument = ""; scriptBinary = false; scriptBody = true
+        }
+        func substituteArgs(_ value: String) -> String {
+            var out = value
+            for (key, defaultValue) in compatArgs {
+                out = out.replacingOccurrences(
+                    of: "{{{\(key)}}}", with: defaultValue)
+            }
+            return out
+        }
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let indent = rawLine.prefix(while: { $0 == " " }).count
+
+            if !pendingKey.isEmpty {
+                // 上一行键值为空，本行是续写值
+                let value = yamlScalar(trimmed)
+                switch pendingKey {
+                case "match":
+                    if section == "rewrites" { rewriteMatch = value }
+                    else if section == "scriptings" { scriptMatch = value }
+                case "_compat.$argument":
+                    scriptArgument = substituteArgs(value)
+                default: break
+                }
+                pendingKey = ""
+                continue
+            }
+
+            if indent == 0, let colon = trimmed.firstIndex(of: ":") {
+                flushRule(); flushScript()
+                let key = String(trimmed[..<colon])
+                let value = yamlScalar(String(trimmed[trimmed.index(after: colon)...]))
+                switch key {
+                case "name": name = value; section = ""
+                case "description": desc = value; section = ""
+                case "compat_arguments": section = "compat"
+                case "rules": section = "rules"
+                case "rewrites": section = "rewrites"
+                case "scriptings": section = "scriptings"
+                case "mitm": section = "mitm"
+                default: section = "other"
+                }
+                continue
+            }
+
+            switch section {
+            case "compat":
+                if indent == 2, let colon = trimmed.firstIndex(of: ":") {
+                    let key = String(trimmed[..<colon])
+                        .trimmingCharacters(in: .whitespaces)
+                    let value = yamlScalar(
+                        String(trimmed[trimmed.index(after: colon)...]))
+                    if !key.isEmpty { compatArgs[key] = value }
+                }
+            case "rules":
+                if trimmed.hasPrefix("- and:") || trimmed == "- and:" {
+                    flushRule()
+                } else if trimmed.hasPrefix("- domain_suffix:") {
+                    ruleSuffix = true
+                } else if trimmed.hasPrefix("- domain:") {
+                    ruleSuffix = false
+                } else if trimmed.hasPrefix("match:") {
+                    let value = yamlScalar(String(trimmed.dropFirst("match:".count)))
+                    if value == "UDP" { ruleUDP = true }
+                    else if !value.isEmpty { ruleDomain = value }
+                } else if trimmed.hasPrefix("policy:") {
+                    ruleReject = yamlScalar(
+                        String(trimmed.dropFirst("policy:".count)))
+                        .uppercased() == "REJECT"
+                }
+            case "rewrites":
+                if trimmed.hasPrefix("- match:") {
+                    let value = yamlScalar(String(trimmed.dropFirst("- match:".count)))
+                    if value.isEmpty { pendingKey = "match" }
+                    else { rewriteMatch = value }
+                } else if trimmed.hasPrefix("- redirect:") {
+                    if let match = rewriteMatch {
+                        rewriteLines.append("__REDIRECT__ \(match)")
+                    }
+                } else if trimmed.hasPrefix("- respond:") {
+                    if let match = rewriteMatch {
+                        rewriteLines.append("__RESPOND__ \(match)")
+                    }
+                } else if trimmed.hasPrefix("status:") {
+                    let status = yamlScalar(String(trimmed.dropFirst("status:".count)))
+                    if let last = rewriteLines.last {
+                        if last.hasPrefix("__RESPOND__") {
+                            let match = String(last.dropFirst("__RESPOND__ ".count))
+                            let action = status == "404" ? "reject" : "reject-dict"
+                            rewriteLines[rewriteLines.count - 1] =
+                                "\(match) - \(action)"
+                        } else if last.hasPrefix("__REDIRECT__"), status != "302" {
+                            // 非 302 重定向内部按 302 处理，保留占位等 location
+                        }
+                    }
+                } else if trimmed.hasPrefix("location:") || trimmed.hasPrefix("Location:") {
+                    let location = yamlScalar(
+                        String(trimmed.dropFirst("location:".count)))
+                    if let last = rewriteLines.last,
+                       last.hasPrefix("__REDIRECT__") || last.hasPrefix("__RESPOND__") {
+                        let match = String(last.dropFirst("__REDIRECT__ ".count))
+                        rewriteLines[rewriteLines.count - 1] =
+                            "\(match) \(location) 302"
+                    }
+                }
+            case "scriptings":
+                if trimmed.hasPrefix("- http_request:") {
+                    flushScript(); scriptKind = "http-request"
+                } else if trimmed.hasPrefix("- http_response:") {
+                    flushScript(); scriptKind = "http-response"
+                } else if trimmed.hasPrefix("name:") {
+                    scriptName = yamlScalar(String(trimmed.dropFirst("name:".count)))
+                } else if trimmed.hasPrefix("match:") {
+                    let value = yamlScalar(String(trimmed.dropFirst("match:".count)))
+                    if value.isEmpty { pendingKey = "match" }
+                    else { scriptMatch = value }
+                } else if trimmed.hasPrefix("script_url:") {
+                    scriptURL = yamlScalar(
+                        String(trimmed.dropFirst("script_url:".count)))
+                } else if trimmed.hasPrefix("_compat.$argument:") {
+                    let value = yamlScalar(
+                        String(trimmed.dropFirst("_compat.$argument:".count)))
+                    if value.isEmpty { pendingKey = "_compat.$argument" }
+                    else { scriptArgument = substituteArgs(value) }
+                } else if trimmed.hasPrefix("binary_body:") {
+                    scriptBinary = yamlScalar(
+                        String(trimmed.dropFirst("binary_body:".count))) == "true"
+                } else if trimmed.hasPrefix("body_required:") {
+                    scriptBody = yamlScalar(
+                        String(trimmed.dropFirst("body_required:".count))) == "true"
+                }
+            case "mitm":
+                if trimmed == "includes:" { mitmList = "includes" }
+                else if trimmed == "excludes:" { mitmList = "excludes" }
+                else if trimmed.hasPrefix("- ") {
+                    let host = yamlScalar(String(trimmed.dropFirst(2)))
+                    if mitmList == "includes" { mitmIncludes.append(host) }
+                    else if mitmList == "excludes" { mitmExcludes.append(host) }
+                }
+            default:
+                break
+            }
+        }
+        flushRule(); flushScript()
+        // 未拿到 location/status 的占位重写丢弃
+        rewriteLines = rewriteLines.filter {
+            !$0.hasPrefix("__REDIRECT__") && !$0.hasPrefix("__RESPOND__")
+        }
+
+        var out = "#!name=\(name)\n"
+        if !desc.isEmpty { out += "#!desc=\(desc)\n" }
+        if !ruleLines.isEmpty {
+            out += "[Rule]\n" + ruleLines.joined(separator: "\n") + "\n"
+        }
+        if !rewriteLines.isEmpty {
+            out += "[URL Rewrite]\n" + rewriteLines.joined(separator: "\n") + "\n"
+        }
+        if !scriptLines.isEmpty {
+            out += "[Script]\n" + scriptLines.joined(separator: "\n") + "\n"
+        }
+        let hosts = mitmIncludes + mitmExcludes.map { "-\($0)" }
+        if !hosts.isEmpty {
+            out += "[MITM]\nhostname = %APPEND% "
+                + hosts.joined(separator: ", ") + "\n"
+        }
+        return out
     }
 }

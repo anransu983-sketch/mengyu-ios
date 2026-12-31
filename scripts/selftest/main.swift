@@ -871,6 +871,96 @@ do {
           injected)
 }
 
+
+do {
+    // Egern YAML 转换（自造小样本）
+    let egern = """
+    name: 示例增强
+    description: 测试转换
+    compat_arguments:
+      blockAds: 'true'
+      label: ''
+    rules:
+    - and:
+        match:
+        - domain_suffix:
+            match: video.example.com
+        - protocol:
+            match: UDP
+        policy: REJECT
+    rewrites:
+    - match: ^https://api\\.example\\.com/ad
+      actions:
+      - respond:
+          status: 404
+    - match: ^https://old\\.example\\.com/(.*)
+      actions:
+      - redirect:
+          status: 302
+          location: https://new.example.com/$1
+    scriptings:
+    - http_request:
+        name: ex.request
+        match: ^https://api\\.example\\.com/feed
+        script_url: https://example.com/req.js
+        env:
+          _compat.$argument: '{"blockAds":{{{blockAds}}}}'
+        body_required: true
+        binary_body: true
+    - http_response:
+        name: ex.response
+        match:
+    ^https://api\\.example\\.com/(feed|detail)
+        script_url: https://example.com/resp.js
+        body_required: true
+        binary_body: true
+    mitm:
+      hostnames:
+        includes:
+        - '*.video.example.com'
+        - api.example.com
+        excludes:
+        - safe.video.example.com
+    """
+    let converted = ModuleEngine.convertEgernYAML(egern)
+    check("Egern转换非空", converted != nil)
+    let module = ModuleEngine.parse(id: "ex", text: converted ?? "")
+    check("Egern名称", module.name == "示例增强", module.name)
+    check("Egern QUIC规则", module.rules.contains(
+        "AND,((DOMAIN-SUFFIX,video.example.com),(NETWORK,UDP)),REJECT"),
+        "\(module.rules)")
+    check("Egern respond转reject", module.urlRewrites.contains {
+        $0.action == "reject" && $0.pattern.contains("api") },
+        "\(module.urlRewrites)")
+    check("Egern redirect转换", ModuleEngine.urlAction(
+        for: "https://old.example.com/x", modules: [module])
+        == .redirect("https://new.example.com/x"))
+    check("Egern脚本数", module.scripts.count == 2, "\(module.scripts)")
+    let req = module.scripts.first { $0.kind == "request" }
+    check("Egern request脚本", req?.scriptPath == "https://example.com/req.js"
+          && req?.binaryBody == true
+          && req?.argument == "{\"blockAds\":true}",
+          "\(String(describing: req))")
+    let resp = module.scripts.first { $0.kind == "response" }
+    check("Egern response续行match", resp?.pattern.contains("feed|detail") == true,
+          "\(String(describing: resp))")
+    check("Egern MITM域名", module.mitmHostnames.contains("*.video.example.com")
+          && module.mitmHostnames.contains("-safe.video.example.com")
+          && ModuleEngine.hostnameMatches(
+              "a.video.example.com", patterns: module.mitmHostnames)
+          && !ModuleEngine.hostnameMatches(
+              "safe.video.example.com", patterns: module.mitmHostnames),
+          "\(module.mitmHostnames)")
+    check("非Egern不转换", ModuleEngine.convertEgernYAML("#!name=x\n") == nil)
+    // request 脚本声明解析（argument 在行尾含 JSON）
+    let line = ModuleEngine.parseScriptLine(
+        "ex.req = type=http-request, pattern=^https://a\\.example\\.com/, script-path=https://example.com/r.js, argument={\"k\":1}")
+    check("request脚本行解析", line?.type == "http-request"
+          && line?.argument == "{\"k\":1}"
+          && line?.scriptPath == "https://example.com/r.js",
+          "\(String(describing: line))")
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

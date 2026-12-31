@@ -80,13 +80,22 @@ struct MCPView: View {
                     }
                     Spacer()
                     Toggle("", isOn: Binding(
-                        get: { hub.isServerRunning },
+                        get: { hub.serverEnabledDesired },
                         set: { hub.setServerEnabled($0) }
                     ))
                     .labelsHidden()
                 }
                 .padding(.vertical, 2)
 
+                LabeledContent("自动恢复", value: hub.serverEnabledDesired
+                    ? "开（断开 VPN/重启后自动拉起，已恢复 \(hub.autoRecoveries) 次）"
+                    : "关")
+                    .font(.footnote)
+                if let started = hub.lastStartedAt {
+                    LabeledContent("上次启动", value: started.formatted(
+                        date: .abbreviated, time: .standard))
+                        .font(.footnote)
+                }
                 if let err = hub.lastServerError {
                     Label(err, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)

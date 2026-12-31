@@ -139,7 +139,7 @@ final class MITMProxy: @unchecked Sendable {
     }
 
     private func handlePlainHTTP(clientFD: Int32, reader: SocketReader, request: HTTPMessage) {
-        let url = request.target
+        var url = request.target
         switch ModuleEngine.urlAction(for: url, modules: config.modules) {
         case .reject:
             _ = sendAll(clientFD, HTTPMessage.simpleResponse(status: 404, body: Data()))
@@ -165,7 +165,17 @@ final class MITMProxy: @unchecked Sendable {
         var forwarded = request
         forwarded.headers.removeAll { $0.name.lowercased() == "accept-encoding" }
         forwarded.headers.append(("Accept-Encoding", "identity"))
-        let body = reader.readBody(headers: request.headers)
+        var body = reader.readBody(headers: request.headers)
+        let requestApplied = applyRequestScripts(
+            url: url, method: request.method,
+            headers: &forwarded.headers, body: &body, newURL: &url)
+        if url != request.target {
+            forwarded.target = url
+            forwarded.startLine = "\(request.method) \(url) HTTP/1.1"
+        }
+        if !requestApplied.isEmpty {
+            TunnelLog.log("[mitm] 请求脚本改写 \(SensitiveMasker.maskText(url)) [\(requestApplied.joined(separator: ","))]")
+        }
         guard sendAll(upstream, forwarded.serialized(body: body)) else { return }
         let upstreamReader = SocketReader(fd: upstream)
         guard let responseBlock = upstreamReader.readHeaderBlock(),
@@ -246,8 +256,8 @@ final class MITMProxy: @unchecked Sendable {
         while let headerBlock = tlsReader.readHeaderBlock(),
               var request = HTTPMessage.parse(headerBlock) {
             let path = request.target
-            let url = "https://\(host)\(path)"
-            let requestBody = tlsReader.readBody(headers: request.headers)
+            var url = "https://\(host)\(path)"
+            var requestBody = tlsReader.readBody(headers: request.headers)
             switch ModuleEngine.urlAction(for: url, modules: config.modules) {
             case .reject:
                 _ = tls.write(HTTPMessage.simpleResponse(status: 404, body: Data()))
@@ -267,6 +277,25 @@ final class MITMProxy: @unchecked Sendable {
                 continue
             case .pass:
                 break
+            }
+
+            let requestApplied = applyRequestScripts(
+                url: url, method: request.method,
+                headers: &request.headers, body: &requestBody,
+                newURL: &url)
+            if !requestApplied.isEmpty {
+                TunnelLog.log("[mitm] 请求脚本改写 \(SensitiveMasker.maskText(url)) [\(requestApplied.joined(separator: ","))]")
+                // URL 被改时同步请求行 path（host 变化只更新 Host 头，上游仍连原 host）
+                if let comps = URLComponents(string: url) {
+                    var target = comps.path.isEmpty ? "/" : comps.path
+                    if let query = comps.query { target += "?\(query)" }
+                    request.target = target
+                    request.startLine = "\(request.method) \(target) HTTP/1.1"
+                    if let newHost = comps.host, newHost != host {
+                        request.headers.removeAll { $0.name.lowercased() == "host" }
+                        request.headers.append(("Host", newHost))
+                    }
+                }
             }
 
             // 上游：经 mihomo 入站 CONNECT 后 TLS 客户端连接
@@ -325,6 +354,34 @@ final class MITMProxy: @unchecked Sendable {
     }
 
     // MARK: 改写与脚本
+
+    /// 转发前运行 http-request 脚本，可改 URL/请求头/请求体；失败保留原请求。
+    private func applyRequestScripts(
+        url: String, method: String,
+        headers: inout [(name: String, value: String)],
+        body: inout Data, newURL: UnsafeMutablePointer<String>? = nil
+    ) -> [String] {
+        var applied: [String] = []
+        var currentURL = url
+        for module in config.modules {
+            for script in module.scripts
+            where script.kind == "request" && !script.code.isEmpty
+                && ModuleEngine.regexMatches(script.pattern, currentURL) {
+                if let result = ScriptRunner.runRequest(
+                    script: script, url: currentURL, method: method,
+                    headers: headers, body: body) {
+                    currentURL = result.url
+                    headers = result.headers
+                    body = result.body
+                    applied.append("\(module.name) req-script \(script.name)")
+                } else {
+                    TunnelLog.log("[mitm] 请求脚本 \(script.name) 执行失败或未调用 $done，保留原请求")
+                }
+            }
+        }
+        newURL?.pointee = currentURL
+        return applied
+    }
 
     private func rewriteResponse(
         url: String, response: inout HTTPMessage, body: inout Data
@@ -890,6 +947,8 @@ enum ScriptRunner {
             }
         }
         context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        context.setObject(script.argument ?? "",
+                          forKeyedSubscript: "$argument" as NSString)
         let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
                                     uniquingKeysWith: { first, _ in first })
         context.setObject(
@@ -928,6 +987,8 @@ enum ScriptRunner {
             }
         }
         context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        context.setObject(script.argument ?? "",
+                          forKeyedSubscript: "$argument" as NSString)
         let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
                                     uniquingKeysWith: { first, _ in first })
         context.setObject(
@@ -966,5 +1027,62 @@ enum ScriptRunner {
         }
         context.evaluateScript(script.code)
         return doneCalled ? result : nil
+    }
+
+    /// http-request 脚本：$request{url,method,headers,body,bodyBase64} 进，
+    /// $done({url,headers,body,bodyBase64}) 出；未给的字段保持原样。
+    static func runRequest(
+        script: ModuleScript, url: String, method: String,
+        headers: [(name: String, value: String)], body: Data
+    ) -> (url: String, headers: [(name: String, value: String)], body: Data)? {
+        guard script.code.count <= 2_000_000,
+              let context = JSContext() else { return nil }
+        var resultURL = url
+        var resultHeaders = headers
+        var resultBody = body
+        var doneCalled = false
+        let done: @convention(block) (JSValue?) -> Void = { value in
+            doneCalled = true
+            guard let value, value.isObject else { return }
+            if let urlValue = value.objectForKeyedSubscript("url"),
+               urlValue.isString, let text = urlValue.toString(), !text.isEmpty {
+                resultURL = text
+            }
+            if let headersValue = value.objectForKeyedSubscript("headers"),
+               headersValue.isObject,
+               let dict = headersValue.toDictionary() as? [String: Any] {
+                resultHeaders = dict.map {
+                    (name: $0.key, value: String(describing: $0.value))
+                }
+            }
+            if let b64 = value.objectForKeyedSubscript("bodyBase64"),
+               b64.isString, let text = b64.toString(),
+               let decoded = Data(base64Encoded: text) {
+                resultBody = decoded
+            } else if let bodyValue = value.objectForKeyedSubscript("body"),
+                      bodyValue.isString, let text = bodyValue.toString() {
+                resultBody = Data(text.utf8)
+            }
+        }
+        context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        context.setObject(script.argument ?? "",
+                          forKeyedSubscript: "$argument" as NSString)
+        let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
+                                    uniquingKeysWith: { first, _ in first })
+        var requestObject: [String: Any] = [
+            "url": url, "method": method, "headers": headerDict,
+            "bodyBase64": body.base64EncodedString(),
+        ]
+        if let text = String(data: body, encoding: .utf8) {
+            requestObject["body"] = text
+        }
+        context.setObject(requestObject,
+                          forKeyedSubscript: "$request" as NSString)
+        context.exceptionHandler = { _, exception in
+            TunnelLog.log("[mitm] 请求脚本 \(script.name) 异常：\(exception?.toString() ?? "?")")
+        }
+        context.evaluateScript(script.code)
+        guard doneCalled else { return nil }
+        return (resultURL, resultHeaders, resultBody)
     }
 }

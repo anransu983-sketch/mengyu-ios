@@ -34,6 +34,11 @@ struct ModulesView: View {
                         .font(.caption)
                         .foregroundStyle(Color.orange)
                 }
+                if let remoteNotice = store.remoteNotice {
+                    Text(remoteNotice)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                }
             } header: {
                 Text("改包开关")
             } footer: {
@@ -85,6 +90,20 @@ struct ModulesView: View {
                                     .font(.caption2)
                                     .foregroundStyle(Color.orange)
                             }
+                            if let meta = store.remoteMeta[module.id] {
+                                Text("远程 · \(meta.sourceURL)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("上次更新 \(meta.updatedAt.formatted(date: .abbreviated, time: .shortened))\(meta.lastError.map { " · 更新失败：\($0)" } ?? "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(meta.lastError == nil ? Color.secondary : Color.orange)
+                                Button(store.updatingIDs.contains(module.id) ? "更新中" : "更新远程模块") {
+                                    Task { notice = await store.updateRemoteModule(module.id) }
+                                }
+                                .font(.caption)
+                                .disabled(store.updatingIDs.contains(module.id))
+                            }
                         }
                         Spacer()
                         Toggle("", isOn: Binding(
@@ -129,7 +148,7 @@ struct ModulesView: View {
                     Label("一键启用 YouTube 去广告（抓包拦截）", systemImage: "play.rectangle")
                 }
                 HStack {
-                    TextField("粘贴 Surge/Loon 模块链接导入", text: $importURLText)
+                    TextField("粘贴 Surge/Loon/Egern 模块链接导入（远程）", text: $importURLText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.caption)
@@ -145,7 +164,7 @@ struct ModulesView: View {
             } header: {
                 Text("模块")
             } footer: {
-                Text("点模块查看/编辑全文。AI 助手写的模块先以未启用草稿保存，你确认或明确要求自动化后才启用；停用开关即时标记，断开重连后生效。")
+                Text("点模块查看/编辑全文。AI 助手写的模块先以未启用草稿保存，你确认或明确要求自动化后才启用；停用开关即时标记，断开重连后生效。链接导入的是远程模块，启动时自动检查更新，也可手动点更新，更新后断开重连生效。")
             }
         }
         .navigationTitle("模块与改包")

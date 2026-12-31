@@ -7,6 +7,12 @@ import Foundation
 // 已启用模块全文 + CA 材料传给隧道扩展（与配置全文同一通道）。
 // AI 助手写模块先落草稿（未启用），用户确认或明确要求自动化时才启用。
 
+struct ModuleRemoteMeta: Codable, Equatable {
+    var sourceURL: String
+    var updatedAt: Date
+    var lastError: String?
+}
+
 @MainActor
 final class ModuleStore: ObservableObject {
     static let shared = ModuleStore()
@@ -17,6 +23,9 @@ final class ModuleStore: ObservableObject {
     }
     @Published private(set) var enabledIDs: Set<String> = []
     @Published private(set) var caExists = false
+    @Published private(set) var remoteMeta: [String: ModuleRemoteMeta] = [:]
+    @Published private(set) var remoteNotice: String?
+    @Published private(set) var updatingIDs: Set<String> = []
 
     private static let mitmEnabledKey = "mengyu.mitm.enabled"
     private static let enabledIDsKey = "mengyu.modules.enabledIDs"
@@ -26,6 +35,10 @@ final class ModuleStore: ObservableObject {
         mitmEnabled = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
         enabledIDs = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
         reload()
+        // App 启动自动检查远程模块更新（失败保留旧版，页面提示）
+        if !remoteMeta.isEmpty {
+            Task { await self.checkRemoteUpdates() }
+        }
     }
 
     static var modulesDirectory: URL {
@@ -54,6 +67,21 @@ final class ModuleStore: ObservableObject {
             .sorted { $0.name < $1.name }
         caExists = FileManager.default.fileExists(atPath: Self.caCertificateURL.path)
             && KeychainStore.readData(account: Self.caKeyAccount) != nil
+        if let data = try? Data(contentsOf: Self.remoteMetaURL),
+           let decoded = try? JSONDecoder().decode(
+               [String: ModuleRemoteMeta].self, from: data) {
+            remoteMeta = decoded
+        }
+    }
+
+    static var remoteMetaURL: URL {
+        modulesDirectory.appendingPathComponent("remote-meta.json")
+    }
+
+    private func saveRemoteMeta() {
+        if let data = try? JSONEncoder().encode(remoteMeta) {
+            try? data.write(to: Self.remoteMetaURL, options: [.atomic])
+        }
     }
 
     var enabledModules: [MengYuModule] {
@@ -82,6 +110,8 @@ final class ModuleStore: ObservableObject {
     func deleteModule(_ id: String) {
         let url = Self.modulesDirectory.appendingPathComponent("\(id).sgmodule")
         try? FileManager.default.removeItem(at: url)
+        remoteMeta.removeValue(forKey: id)
+        saveRemoteMeta()
         setEnabled(id, enabled: false)
         reload()
     }
@@ -130,49 +160,114 @@ final class ModuleStore: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    /// 从 URL 导入 Surge/Loon 风格模块：下载模块全文，再把 script-path
-    /// 远程脚本逐个下载内嵌为 [Script Code]，保存为未启用模块。
+    /// 下载模块全文（Egern YAML 先转换）并内嵌远程脚本。
+    private func fetchModuleText(
+        from url: URL
+    ) async throws -> (text: String, fetched: Int, failed: [String]) {
+        let (data, _) = try await URLSession.shared.data(from: url)
+        guard var text = String(data: data, encoding: .utf8) else {
+            throw NSError(domain: "MengYuModule", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "模块内容不是文本"])
+        }
+        if let converted = ModuleEngine.convertEgernYAML(text) {
+            text = converted
+        }
+        let parsed = ModuleEngine.parse(id: "import", text: text)
+        var fetched = 0
+        var failed: [String] = []
+        for script in parsed.scripts where script.code.isEmpty {
+            guard let path = script.scriptPath,
+                  let scriptURL = URL(string: path) else { continue }
+            do {
+                let (scriptData, _) = try await URLSession.shared.data(from: scriptURL)
+                if let code = String(data: scriptData, encoding: .utf8) {
+                    text += "\n[Script Code \(script.name)]\n" + code + "\n"
+                    fetched += 1
+                } else {
+                    failed.append(script.name)
+                }
+            } catch {
+                failed.append(script.name)
+            }
+        }
+        return (text, fetched, failed)
+    }
+
+    /// 从 URL 导入模块（Surge/Loon/Egern YAML）：记住源链接作远程模块，
+    /// 保存为未启用；之后可手动/启动自动更新。
     func importFromURL(_ urlText: String) async -> String {
         guard let url = URL(string: urlText.trimmingCharacters(in: .whitespaces)),
               url.scheme == "https" || url.scheme == "http" else {
             return "导入失败：链接无效"
         }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard var text = String(data: data, encoding: .utf8) else {
-                return "导入失败：模块内容不是文本"
-            }
-            let parsed = ModuleEngine.parse(id: "import", text: text)
-            var fetched = 0
-            var failed: [String] = []
-            for script in parsed.scripts where script.code.isEmpty {
-                guard let path = script.scriptPath,
-                      let scriptURL = URL(string: path) else { continue }
-                do {
-                    let (scriptData, _) = try await URLSession.shared.data(from: scriptURL)
-                    if let code = String(data: scriptData, encoding: .utf8) {
-                        text += "\n[Script Code \(script.name)]\n" + code + "\n"
-                        fetched += 1
-                    } else {
-                        failed.append(script.name)
-                    }
-                } catch {
-                    failed.append(script.name)
-                }
-            }
+            let result = try await fetchModuleText(from: url)
             let id = url.deletingPathExtension().lastPathComponent
-            let module = saveModule(id: id.isEmpty ? "imported-module" : id, text: text)
-            var message = "模块已导入（未启用）：\(module.name)，内嵌远程脚本 \(fetched) 个"
-            if !failed.isEmpty {
-                message += "，脚本下载失败：\(failed.joined(separator: ","))"
+            let module = saveModule(
+                id: id.isEmpty ? "imported-module" : id, text: result.text)
+            remoteMeta[module.id] = ModuleRemoteMeta(
+                sourceURL: url.absoluteString, updatedAt: Date(), lastError: nil)
+            saveRemoteMeta()
+            var message = "远程模块已导入（未启用）：\(module.name)，内嵌远程脚本 \(result.fetched) 个"
+            if !result.failed.isEmpty {
+                message += "，脚本下载失败：\(result.failed.joined(separator: ","))"
             }
             if !module.parseErrors.isEmpty {
                 message += "，解析问题：\(module.parseErrors.joined(separator: "；"))"
             }
-            message += "。启用后断开重连生效。"
+            message += "。启用后断开重连生效，之后可点更新或启动时自动更新。"
             return message
         } catch {
             return "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 更新一个远程模块：有变化才替换（启用状态不变），失败保留旧版。
+    @discardableResult
+    func updateRemoteModule(_ id: String) async -> String {
+        guard let meta = remoteMeta[id],
+              let url = URL(string: meta.sourceURL) else {
+            return "不是远程模块"
+        }
+        updatingIDs.insert(id)
+        defer { updatingIDs.remove(id) }
+        do {
+            let result = try await fetchModuleText(from: url)
+            let current = modules.first { $0.id == id }?.rawText
+            remoteMeta[id] = ModuleRemoteMeta(
+                sourceURL: meta.sourceURL, updatedAt: Date(), lastError: nil)
+            saveRemoteMeta()
+            if current == result.text {
+                reload()
+                return "已是最新，无变化"
+            }
+            let module = saveModule(id: id, text: result.text)
+            var message = "远程模块已更新：\(module.name)，内嵌脚本 \(result.fetched) 个"
+            if !result.failed.isEmpty {
+                message += "，脚本下载失败：\(result.failed.joined(separator: ","))"
+            }
+            message += "。断开重连后生效。"
+            return message
+        } catch {
+            remoteMeta[id] = ModuleRemoteMeta(
+                sourceURL: meta.sourceURL, updatedAt: meta.updatedAt,
+                lastError: error.localizedDescription)
+            saveRemoteMeta()
+            return "更新失败，保留旧版：\(error.localizedDescription)"
+        }
+    }
+
+    /// 启动时自动检查全部远程模块。
+    func checkRemoteUpdates() async {
+        var notes: [String] = []
+        for id in Array(remoteMeta.keys) {
+            let message = await updateRemoteModule(id)
+            if !message.contains("无变化") {
+                notes.append(message)
+            }
+        }
+        if !notes.isEmpty {
+            remoteNotice = notes.joined(separator: "\n")
         }
     }
 

@@ -37,7 +37,7 @@ struct MCPDetectedAddress: Identifiable, Equatable, Sendable {
 final class MCPServer: @unchecked Sendable {
     static let protocolVersion = "2025-03-26"
     static let serverName = "mengyu-ios"
-    static let serverVersion = "0.5.4"
+    static let serverVersion = "0.5.5"
 
     private let requestedPort: UInt16
     private let bindScope: MCPBindScope
@@ -50,6 +50,8 @@ final class MCPServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private(set) var boundPort: UInt16 = 0
+    /// accept 循环非主动停止而退出时回调（供上层自动恢复）。
+    var onUnexpectedExit: (@Sendable () -> Void)?
 
     init(
         port: UInt16,
@@ -161,6 +163,13 @@ final class MCPServer: @unchecked Sendable {
             workerQueue.async { [weak self] in
                 self?.handleClient(fd: clientFD)
             }
+        }
+        if isRunning() {
+            // 非主动 stop 的退出（监听被系统回收等），通知上层自愈
+            stateLock.lock()
+            running = false
+            stateLock.unlock()
+            onUnexpectedExit?()
         }
     }
 
