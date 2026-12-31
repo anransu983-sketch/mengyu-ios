@@ -18,9 +18,15 @@ struct AIChatBubble: Identifiable, Equatable {
         case error(String)
     }
 
-    let id = UUID()
-    let timestamp = Date()
+    let id: UUID
+    let timestamp: Date
     let kind: Kind
+
+    init(id: UUID = UUID(), timestamp: Date = Date(), kind: Kind) {
+        self.id = id
+        self.timestamp = timestamp
+        self.kind = kind
+    }
 }
 
 // MARK: - 轻量原生 Markdown 渲染器（支持标题、加粗/行内代码、列表、代码块、表格）
@@ -253,12 +259,17 @@ struct AIAssistantView: View {
     @ObservedObject var providerStore: AIProviderStore
 
     @State private var bubbles: [AIChatBubble] = []
-    @State private var history: [OpenAIChatMessage] = []
+    @State private var memoryState = AIMemoryState()
+    @State private var memoryLoaded = false
+    @State private var knownProposalStatuses: [String: String] = [:]
     @State private var sessionUsage: OpenAITokenUsage = .zero
     @State private var inputText = ""
     @State private var busy = false
     @State private var runningTask: Task<Void, Never>?
     @State private var showingProviderSheet = false
+    @State private var showingMemorySheet = false
+    @State private var confirmClearChat = false
+    @State private var consolidatingMemory = false
     @State private var refreshingBalance = false
 
     private let quickPrompts: [String] = [
@@ -266,6 +277,7 @@ struct AIAssistantView: View {
         "查看策略组与节点延迟，帮我分析当前出口情况",
         "把 icloud.com 和 apple.com 添加为 DIRECT 直连分流规则",
         "看看最近命中最高的规则和活跃连接流量分布",
+        "抓包分析当前连接，找出广告和追踪域名并提议拦截",
     ]
 
     private static let systemPrompt = """
@@ -278,6 +290,8 @@ struct AIAssistantView: View {
     2. 当用户明确希望切节点、切模式、加分流规则、改配置或回滚时，先用只读工具核对现状，再调用对应的 propose_* 工具提交预览；返回 pending_confirmation 后，清晰告诉用户「已在 App 弹出变更预览，请确认后生效」，不要宣称已经生效。
     3. 严禁要求或回显明文密码、API Key、订阅 token 或节点凭据。
     4. 使用简洁、清晰的中文和结构化 Markdown 回答。
+    5. 你有长期记忆与工作台账（见下方注入内容）：先查记忆再动手，不要重复刚做过的检查，不要重复提出用户已拒绝的变更；实时状态类问题必须重新调用工具。
+    6. 去广告走连接级抓包：用 analyze_ad_traffic 分析活跃连接域名，汇报候选与证据后，经用户同意再用 propose_add_rules 提交 REJECT 规则预览。看不到 HTTPS 正文，与内容同域混排的广告拦不掉，要如实说明，不要冒充内容级去广告。
     """
 
     private var activeProvider: AIProviderProfile? {
@@ -358,7 +372,14 @@ struct AIAssistantView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    clearChat()
+                    showingMemorySheet = true
+                } label: {
+                    Label("记忆", systemImage: "brain.head.profile")
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    confirmClearChat = true
                 } label: {
                     Image(systemName: "trash")
                 }
@@ -367,6 +388,25 @@ struct AIAssistantView: View {
         }
         .sheet(isPresented: $showingProviderSheet) {
             AIProviderListSheet(store: providerStore)
+        }
+        .sheet(isPresented: $showingMemorySheet) {
+            AIMemorySheet(
+                state: $memoryState,
+                consolidating: consolidatingMemory,
+                onPersist: { persistMemory() },
+                onConsolidate: { Task { await consolidateMemory(manual: true) } },
+                onClearAll: { clearAllMemory() }
+            )
+        }
+        .confirmationDialog("清空当前对话？", isPresented: $confirmClearChat, titleVisibility: .visible) {
+            Button("清空对话（保留长期记忆）", role: .destructive) { clearChat() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只清聊天记录，长期记忆与工作台账保留，助手仍记得你的偏好和已做决定。")
+        }
+        .onAppear { loadMemoryIfNeeded() }
+        .onChange(of: hub.proposals) { _, proposals in
+            learnProposalDecisions(proposals)
         }
     }
 
@@ -384,6 +424,14 @@ struct AIAssistantView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
+                            if p.lastQuota?.remainingBalance == nil {
+                                Text("额度未查询")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.orange)
+                            }
                             if let quota = p.lastQuota, let rem = quota.remainingBalance {
                                 Text(String(format: "余额 %.2f %@", rem, quota.currency))
                                     .font(.caption2.monospacedDigit().weight(.medium))
@@ -402,8 +450,8 @@ struct AIAssistantView: View {
                         }
                         if providerStore.hasAPIKey(for: p.id) {
                             let sessionText = sessionUsage.totalTokens > 0
-                                ? "本轮 \(sessionUsage.totalTokens) · 今日 \(p.usage.todayTokens) tokens"
-                                : "今日 \(p.usage.todayTokens) tokens / \(p.usage.todayRequests) 次 · 工具 \(hub.enabledToolCount) 个"
+                                ? "本轮 \(sessionUsage.totalTokens.formatted()) · 今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens"
+                                : "今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens · 工具 \(hub.enabledToolCount) 个 · 记忆 \(memoryState.memories.count) 条"
                             Text(sessionText)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(Color.secondary)
@@ -467,7 +515,7 @@ struct AIAssistantView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("梦屿 AI 诊断与配置助手")
                 .font(.headline)
-            Text("助手跑在主 App 内（不占隧道扩展内存），与 MCP 共用只读工具与受控写工具；所有修改必须经预检校验、Diff 预览和你手动确认后才会生效，并自动留存快照支持一键回滚。")
+            Text("助手跑在主 App 内（不占隧道扩展内存），与 MCP 共用只读工具与受控写工具；所有修改必须经预检校验、Diff 预览和你手动确认后才会生效，并自动留存快照支持一键回滚。对话与长期记忆保存在本机，退出页面不会丢；说「记住…」即可让助手学习你的偏好。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
@@ -677,8 +725,143 @@ struct AIAssistantView: View {
         runningTask = nil
         busy = false
         bubbles = []
-        history = []
         sessionUsage = .zero
+        // 只清对话，长期记忆与工作台账保留。
+        memoryState.bubbles = []
+        memoryState.turns = []
+        memoryState.consolidatedThroughTurn = memoryState.totalTurnsEver
+        persistMemory()
+    }
+
+    private func clearAllMemory() {
+        clearChat()
+        memoryState.memories = []
+        memoryState.ledger = []
+        memoryState.summary = ""
+        memoryState.lastConsolidatedAt = nil
+        persistMemory()
+    }
+
+    // MARK: - 记忆保留与学习
+
+    private func loadMemoryIfNeeded() {
+        guard !memoryLoaded else { return }
+        memoryLoaded = true
+        memoryState = AIMemoryStore.load()
+        knownProposalStatuses = Dictionary(
+            uniqueKeysWithValues: hub.proposals.map { ($0.id, $0.status.rawName) })
+        guard memoryState.retainEnabled, bubbles.isEmpty else { return }
+        bubbles = memoryState.bubbles.map { saved in
+            let kind: AIChatBubble.Kind
+            switch saved.kind {
+            case "user": kind = .user(saved.text)
+            case "assistant": kind = .assistant(text: saved.text, reasoning: saved.reasoning, usage: nil)
+            case "tool":
+                kind = .toolCall(
+                    name: saved.toolName, argsSummary: saved.argsSummary,
+                    outcome: saved.outcome, isError: saved.isError,
+                    outputPreview: saved.outputPreview, proposalID: saved.proposalID)
+            default: kind = .error(saved.text)
+            }
+            return AIChatBubble(id: saved.id, timestamp: saved.timestamp, kind: kind)
+        }
+    }
+
+    private func persistMemory() {
+        AIMemoryEngine.prune(&memoryState)
+        AIMemoryStore.save(memoryState)
+    }
+
+    private func appendBubble(_ bubble: AIChatBubble) {
+        bubbles.append(bubble)
+        guard memoryState.retainEnabled else { return }
+        var saved = AIPersistedBubble(id: bubble.id, timestamp: bubble.timestamp, kind: "error")
+        switch bubble.kind {
+        case .user(let text):
+            saved.kind = "user"
+            saved.text = AIMemoryEngine.cleaned(text)
+        case .assistant(let text, let reasoning, _):
+            saved.kind = "assistant"
+            saved.text = AIMemoryEngine.cleaned(text)
+            saved.reasoning = AIMemoryEngine.cleaned(reasoning, limit: 4000)
+        case .toolCall(let name, let args, let outcome, let isError, let preview, let proposalID):
+            saved.kind = "tool"
+            saved.toolName = name
+            saved.argsSummary = AIMemoryEngine.cleaned(args, limit: 500)
+            saved.outcome = outcome
+            saved.isError = isError
+            saved.outputPreview = AIMemoryEngine.cleaned(preview, limit: 1200)
+            saved.proposalID = proposalID
+        case .error(let text):
+            saved.kind = "error"
+            saved.text = AIMemoryEngine.cleaned(text, limit: 1000)
+        }
+        memoryState.bubbles.append(saved)
+        persistMemory()
+    }
+
+    private func appendTurn(role: String, content: String) {
+        guard memoryState.retainEnabled else { return }
+        memoryState.turns.append(AIPersistedTurn(
+            role: role, content: AIMemoryEngine.cleaned(content)))
+        memoryState.totalTurnsEver += 1
+        persistMemory()
+    }
+
+    private func learnProposalDecisions(_ proposals: [WriteProposal]) {
+        guard memoryLoaded, memoryState.retainEnabled, memoryState.autoLearnEnabled else {
+            knownProposalStatuses = Dictionary(
+                uniqueKeysWithValues: proposals.map { ($0.id, $0.status.rawName) })
+            return
+        }
+        var changed = false
+        for proposal in proposals {
+            let raw = proposal.status.rawName
+            if knownProposalStatuses[proposal.id] != raw, raw != "pending" {
+                AIMemoryEngine.recordProposalDecision(
+                    into: &memoryState, title: proposal.title, statusRawName: raw)
+                changed = true
+            }
+            knownProposalStatuses[proposal.id] = raw
+        }
+        if changed { persistMemory() }
+    }
+
+    /// 用当前模型整理长期记忆：抽取偏好/决定/诊断结论去重合并。
+    /// 自动触发阈值 60 条轮次，手动触发不限；失败只记日志、不打扰对话。
+    private func consolidateMemory(manual: Bool) async {
+        guard !consolidatingMemory, memoryState.retainEnabled else { return }
+        guard manual || AIMemoryEngine.shouldConsolidate(state: memoryState) else { return }
+        guard let provider = activeProvider, isProviderReady else { return }
+        consolidatingMemory = true
+        defer { consolidatingMemory = false }
+        let prompt = AIMemoryEngine.consolidationPrompt(state: memoryState)
+        do {
+            let reply = try await OpenAIClient.chatCompletion(
+                baseURL: provider.baseURL,
+                apiKey: providerStore.apiKey(for: provider.id),
+                model: provider.model,
+                messages: [OpenAIChatMessage(role: .user, content: prompt)],
+                tools: [],
+                temperature: 0.2
+            )
+            providerStore.recordUsage(profileID: provider.id, usage: reply.usage)
+            let parsed = AIMemoryEngine.parseConsolidationResponse(reply.content)
+            if !parsed.summary.isEmpty {
+                memoryState.summary = parsed.summary
+            }
+            _ = AIMemoryEngine.mergeMemories(
+                into: &memoryState,
+                newTexts: parsed.memories.map {
+                    (text: $0.text, category: $0.category, source: "自动整理")
+                })
+            memoryState.consolidatedThroughTurn = memoryState.totalTurnsEver
+            memoryState.lastConsolidatedAt = Date()
+            persistMemory()
+            AppLog.log("[AI记忆] 整理完成，长期记忆 \(memoryState.memories.count) 条")
+        } catch {
+            AppLog.log("[AI记忆] 整理失败：\(error.localizedDescription)")
+        }
     }
 
     private func quickRefreshQuota() async {
@@ -700,16 +883,37 @@ struct AIAssistantView: View {
             return
         }
         guard let registry = hub.registry else {
-            bubbles.append(AIChatBubble(kind: .error("工具注册表尚未初始化")))
+            appendBubble(AIChatBubble(kind: .error("工具注册表尚未初始化")))
             return
         }
 
         inputText = ""
-        bubbles.append(AIChatBubble(kind: .user(prompt)))
-        if history.isEmpty {
-            history.append(OpenAIChatMessage(role: .system, content: Self.systemPrompt))
+        loadMemoryIfNeeded()
+        appendBubble(AIChatBubble(kind: .user(prompt)))
+        appendTurn(role: "user", content: prompt)
+        if memoryState.retainEnabled, memoryState.autoLearnEnabled {
+            let learned = AIMemoryEngine.extractExplicitMemories(from: prompt)
+            if !learned.isEmpty {
+                _ = AIMemoryEngine.mergeMemories(
+                    into: &memoryState,
+                    newTexts: learned.map { (text: $0, category: "偏好", source: "用户明说") })
+                persistMemory()
+            }
         }
-        history.append(OpenAIChatMessage(role: .user, content: prompt))
+        var initialHistory: [OpenAIChatMessage] = [
+            OpenAIChatMessage(
+                role: .system,
+                content: Self.systemPrompt + AIMemoryEngine.contextBlock(state: memoryState))
+        ]
+        if memoryState.retainEnabled {
+            for turn in AIMemoryEngine.recentTurnsForContext(memoryState.turns) {
+                initialHistory.append(OpenAIChatMessage(
+                    role: turn.role == "user" ? .user : .assistant,
+                    content: turn.content))
+            }
+        } else {
+            initialHistory.append(OpenAIChatMessage(role: .user, content: prompt))
+        }
 
         let profileID = provider.id
         let apiKey = providerStore.apiKey(for: profileID)
@@ -723,6 +927,7 @@ struct AIAssistantView: View {
                 busy = false
                 runningTask = nil
             }
+            var history = initialHistory
             let maxRounds = 6
             var turnUsage = OpenAITokenUsage.zero
             var turnHasUsage = false
@@ -760,17 +965,19 @@ struct AIAssistantView: View {
 
                     if reply.toolCalls.isEmpty {
                         let mergedReasoning = collectedReasoning.joined(separator: "\n\n")
-                        bubbles.append(AIChatBubble(kind: .assistant(
+                        appendBubble(AIChatBubble(kind: .assistant(
                             text: reply.content,
                             reasoning: mergedReasoning,
                             usage: turnHasUsage ? turnUsage : nil
                         )))
+                        appendTurn(role: "assistant", content: reply.content)
+                        await consolidateMemory(manual: false)
                         return
                     }
 
                     // 工具调用轮里若模型同时输出了思考/文字，先展示
                     if !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        bubbles.append(AIChatBubble(kind: .assistant(
+                        appendBubble(AIChatBubble(kind: .assistant(
                             text: reply.content,
                             reasoning: reply.reasoning,
                             usage: nil
@@ -797,7 +1004,16 @@ struct AIAssistantView: View {
                             outcome = "已返回"
                         }
                         let preview = String(result.text.prefix(1200))
-                        bubbles.append(AIChatBubble(kind: .toolCall(
+                        if memoryState.retainEnabled {
+                            AIMemoryEngine.recordToolWork(
+                                into: &memoryState,
+                                toolName: call.name,
+                                argsSummary: SensitiveMasker.maskText(call.argumentsJSON),
+                                outcome: outcome,
+                                summary: String(result.text.prefix(300)))
+                            persistMemory()
+                        }
+                        appendBubble(AIChatBubble(kind: .toolCall(
                             name: call.name,
                             argsSummary: SensitiveMasker.maskText(call.argumentsJSON),
                             outcome: outcome,
@@ -814,11 +1030,125 @@ struct AIAssistantView: View {
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    bubbles.append(AIChatBubble(kind: .error(error.localizedDescription)))
+                    appendBubble(AIChatBubble(kind: .error(error.localizedDescription)))
                     return
                 }
             }
-            bubbles.append(AIChatBubble(kind: .error("已达到单轮最大工具调用次数（6 轮），请继续提问。")))
+            appendBubble(AIChatBubble(kind: .error("已达到单轮最大工具调用次数（6 轮），请继续提问。")))
+        }
+    }
+}
+
+
+// MARK: - AI 记忆管理页
+
+struct AIMemorySheet: View {
+    @Binding var state: AIMemoryState
+    let consolidating: Bool
+    let onPersist: () -> Void
+    let onConsolidate: () -> Void
+    let onClearAll: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmClearAll = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle("保留对话与记忆", isOn: $state.retainEnabled)
+                        .onChange(of: state.retainEnabled) { _, enabled in
+                            if enabled {
+                                onPersist()
+                            } else {
+                                AIMemoryStore.deleteFile()
+                            }
+                        }
+                    Toggle("自动学习", isOn: $state.autoLearnEnabled)
+                        .onChange(of: state.autoLearnEnabled) { _, _ in onPersist() }
+                    LabeledContent("已保留对话", value: "\(state.bubbles.count) 条")
+                    LabeledContent("长期记忆", value: "\(state.memories.count) 条")
+                    LabeledContent("工作台账", value: "\(state.ledger.count) 项")
+                    LabeledContent(
+                        "上次整理",
+                        value: state.lastConsolidatedAt.map {
+                            $0.formatted(date: .abbreviated, time: .shortened)
+                        } ?? "尚未整理")
+                    Button {
+                        onConsolidate()
+                    } label: {
+                        if consolidating {
+                            HStack { ProgressView().controlSize(.small); Text("正在整理记忆…") }
+                        } else {
+                            Label("立即整理记忆", systemImage: "brain.head.profile")
+                        }
+                    }
+                    .disabled(consolidating || !state.retainEnabled || state.turns.isEmpty)
+                } header: {
+                    Text("记忆保留与学习")
+                } footer: {
+                    Text("对话、长期记忆与工作台账只存本机沙盒，落盘前脱敏，不含 API Key。说「记住…」「以后…」会即时学习；写提案的确认/拒绝决定也会记下，避免重复提议。每新增 60 条对话自动整理一次。")
+                }
+
+                if !state.memories.isEmpty {
+                    Section("长期记忆") {
+                        ForEach(state.memories.sorted { $0.updatedAt > $1.updatedAt }) { entry in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.text).font(.subheadline)
+                                Text("\(entry.category) · \(entry.source) · \(entry.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    state.memories.removeAll { $0.id == entry.id }
+                                    onPersist()
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !state.ledger.isEmpty {
+                    Section("最近工作台账（防重复）") {
+                        ForEach(state.ledger.sorted { $0.updatedAt > $1.updatedAt }.prefix(20)) { entry in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(entry.toolName) → \(entry.outcome)\(entry.repeatCount > 1 ? "（重复 \(entry.repeatCount) 次）" : "")")
+                                    .font(.caption.monospaced())
+                                Text(entry.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        confirmClearAll = true
+                    } label: {
+                        Label("清空全部记忆", systemImage: "trash")
+                    }
+                }
+            }
+            .navigationTitle("AI 记忆")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .confirmationDialog("清空全部记忆？", isPresented: $confirmClearAll, titleVisibility: .visible) {
+                Button("清空对话、长期记忆与台账", role: .destructive) {
+                    onClearAll()
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("清空后助手将忘记你的偏好与已做决定，可能重复之前的工作。")
+            }
         }
     }
 }
@@ -831,6 +1161,9 @@ struct AIProviderListSheet: View {
 
     @State private var editingProfile: AIProviderProfile?
     @State private var showingNewEditor = false
+    @State private var queryingQuota = false
+    @State private var quotaStatus: String?
+    @State private var quotaIsError = false
 
     var body: some View {
         NavigationStack {
@@ -847,6 +1180,10 @@ struct AIProviderListSheet: View {
                         }
                     }
                 } else {
+                    if let active = store.activeProfile {
+                        quotaDashboard(active)
+                    }
+
                     Section {
                         ForEach(store.profiles) { profile in
                             let isActive = store.activeProfile?.id == profile.id
@@ -869,15 +1206,27 @@ struct AIProviderListSheet: View {
                                                         .foregroundStyle(.orange)
                                                 }
                                             }
-                                            Text("\(profile.model.isEmpty ? "未设模型" : profile.model) · 今日 \(profile.usage.todayTokens) tokens")
+                                            Text("\(profile.model.isEmpty ? "未设模型" : profile.model) · 今日 \(profile.usage.todayTokens.formatted()) · 本月 \(profile.usage.monthTokens.formatted()) tokens")
                                                 .font(.caption2.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
-                                            if let quota = profile.lastQuota {
-                                                Text(quota.summaryText)
+                                            if let quota = profile.lastQuota, let rem = quota.remainingBalance {
+                                                Text(String(format: "剩余额度 %.2f %@", rem, quota.currency))
+                                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                                    .foregroundStyle(
+                                                        profile.thresholds.lowBalanceAlertEnabled
+                                                            && rem <= profile.thresholds.lowBalanceThreshold
+                                                            ? Color.red : Color.green)
+                                            } else {
+                                                Text("剩余额度未查询")
                                                     .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
+                                                    .foregroundStyle(Color.orange)
+                                            }
+                                            if !alerts.isEmpty {
+                                                Text(alerts.joined(separator: "；"))
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(Color.orange)
+                                                    .lineLimit(2)
                                             }
                                         }
                                     }
@@ -930,6 +1279,136 @@ struct AIProviderListSheet: View {
             .sheet(item: $editingProfile) { profile in
                 AIProviderEditorView(store: store, existing: profile)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func quotaDashboard(_ profile: AIProviderProfile) -> some View {
+        let alerts = profile.activeAlerts()
+        let quota = profile.lastQuota
+        let lowBalance = profile.thresholds.lowBalanceAlertEnabled
+            && (quota?.remainingBalance ?? .infinity) <= profile.thresholds.lowBalanceThreshold
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("剩余额度")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if let quota, let rem = quota.remainingBalance {
+                            Text(String(format: "%.2f %@", rem, quota.currency))
+                                .font(.title2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(lowBalance ? Color.red : Color.green)
+                        } else {
+                            Text("未查询")
+                                .font(.title2.weight(.bold))
+                                .foregroundStyle(Color.orange)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        Task { await refreshQuota(profile) }
+                    } label: {
+                        if queryingQuota {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("查询额度", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(queryingQuota || !store.hasAPIKey(for: profile.id))
+                }
+
+                HStack(spacing: 12) {
+                    usageCell(title: "今日消耗", tokens: profile.usage.todayTokens, requests: profile.usage.todayRequests)
+                    usageCell(title: "本月消耗", tokens: profile.usage.monthTokens, requests: profile.usage.monthRequests)
+                }
+
+                if profile.thresholds.monthlyTokenAlertEnabled,
+                   profile.thresholds.monthlyTokenThreshold > 0 {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(
+                            value: Double(min(profile.usage.monthTokens, profile.thresholds.monthlyTokenThreshold)),
+                            total: Double(profile.thresholds.monthlyTokenThreshold))
+                            .tint(profile.usage.monthTokens >= profile.thresholds.monthlyTokenThreshold ? .red : .accentColor)
+                        Text("本月用量 \(profile.usage.monthTokens.formatted()) / 阈值 \(profile.thresholds.monthlyTokenThreshold.formatted()) tokens")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(
+                        profile.thresholds.lowBalanceAlertEnabled
+                            ? String(format: "余额低于 %.2f 时提醒", profile.thresholds.lowBalanceThreshold)
+                            : "余额阈值提醒已关闭",
+                        systemImage: profile.thresholds.lowBalanceAlertEnabled ? "bell.fill" : "bell.slash")
+                    Label(
+                        profile.thresholds.monthlyTokenAlertEnabled
+                            ? "本月用量超 \(profile.thresholds.monthlyTokenThreshold.formatted()) tokens 时提醒"
+                            : "本月用量阈值提醒已关闭",
+                        systemImage: profile.thresholds.monthlyTokenAlertEnabled ? "bell.fill" : "bell.slash")
+                    if let quota {
+                        Text("上次查询 \(quota.checkedAt.formatted(date: .abbreviated, time: .shortened)) · \(quota.summaryText)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption)
+
+                if !alerts.isEmpty {
+                    Label(alerts.joined(separator: "\n"), systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.orange)
+                }
+                if let quotaStatus {
+                    Text(quotaStatus)
+                        .font(.caption)
+                        .foregroundStyle(quotaIsError ? Color.orange : Color.green)
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("额度与消耗 · \(profile.name)")
+        } footer: {
+            Text("消耗按接口返回的 usage 本地累计；剩余额度点「查询额度」向服务商实时查询。阈值在档案「配置」里修改。")
+        }
+    }
+
+    private func usageCell(title: String, tokens: Int, requests: Int) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text("\(tokens.formatted()) tokens")
+                .font(.subheadline.weight(.bold).monospacedDigit())
+            Text("\(requests) 次请求")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func refreshQuota(_ profile: AIProviderProfile) async {
+        let key = store.apiKey(for: profile.id)
+        guard !key.isEmpty else {
+            quotaStatus = "缺少 API Key，先在档案配置里填写。"
+            quotaIsError = true
+            return
+        }
+        queryingQuota = true
+        defer { queryingQuota = false }
+        do {
+            let info = try await OpenAIClient.fetchServerQuota(baseURL: profile.baseURL, apiKey: key)
+            store.updateQuota(profileID: profile.id, quota: info)
+            quotaStatus = "查询成功：\(info.summaryText)"
+            quotaIsError = false
+        } catch {
+            quotaStatus = "查询失败：\(error.localizedDescription)"
+            quotaIsError = true
         }
     }
 }

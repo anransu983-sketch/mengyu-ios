@@ -295,11 +295,11 @@ protocol AgentToolDataSource: Sendable {
     ) async throws
 }
 
-// MARK: - 共用工具注册表（13 个只读工具 + 5 个受控写提案工具，供 MCP 与 App 内 AI 助手共用）
+// MARK: - 共用工具注册表（14 个只读工具 + 5 个受控写提案工具，供 MCP 与 App 内 AI 助手共用）
 
 final class AgentToolRegistry: @unchecked Sendable {
     static let allDefinitions: [AgentToolDefinition] = [
-        // --- 只读工具（13 个） ---
+        // --- 只读工具（14 个） ---
         AgentToolDefinition(
             name: "get_connection_status",
             title: "获取连接状态",
@@ -387,6 +387,14 @@ final class AgentToolRegistry: @unchecked Sendable {
             scope: .logs,
             isWrite: false,
             inputSchemaJSON: #"{"type":"object","properties":{"source":{"type":"string","enum":["app","tunnel","both"],"description":"日志来源，默认 both"},"max_lines":{"type":"integer","description":"每个来源最多返回行数，默认 80，上限 300"}},"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "analyze_ad_traffic",
+            title: "抓包分析广告/追踪域名",
+            description: "连接级抓包去广告：分析当前活跃连接的域名/规则/流量，识别广告与追踪域名并给出 REJECT 拦截规则建议（只分析不生效，生效需再走 propose_add_rules 预览确认）。只能看到连接元数据，看不到 HTTPS 正文；与内容同域混排的广告（如 YouTube 信息流广告）域名级拦截无效，结果中会注明。",
+            scope: .traffic,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#
         ),
         AgentToolDefinition(
             name: "list_config_snapshots",
@@ -939,6 +947,35 @@ final class AgentToolRegistry: @unchecked Sendable {
                 "returnedCount": list.count,
                 "outboundSummary": outboundSummary,
                 "connections": list,
+            ]
+
+        case "analyze_ad_traffic":
+            let snap = try await dataSource.fetchConnections()
+            let rules = (try? await dataSource.fetchRules()) ?? []
+            let candidates = AdTrafficAnalyzer.analyze(connections: snap.connections, rules: rules)
+            let pending = candidates.filter { !$0.alreadyBlocked }
+            return [
+                "totalActiveConnections": snap.connections.count,
+                "candidateCount": candidates.count,
+                "pendingCount": pending.count,
+                "alreadyBlockedCount": candidates.count - pending.count,
+                "candidates": candidates.map { c in
+                    [
+                        "host": c.host,
+                        "matchedSuffix": c.matchedSuffix,
+                        "confidence": c.confidence,
+                        "reason": c.reason,
+                        "connectionCount": c.connectionCount,
+                        "totalBytes": c.totalBytes,
+                        "suggestedRule": c.suggestedRule,
+                        "alreadyBlocked": c.alreadyBlocked,
+                    ] as [String: Any]
+                },
+                "suggestedRules": pending.map { $0.suggestedRule },
+                "limits": "连接级抓包只看域名/IP/端口/命中规则/流量，看不到 HTTPS 的 URL 路径与正文；与内容同域混排的广告域名级拦截无效，需要 MITM 改包（梦屿当前无重写引擎）。",
+                "nextStep": pending.isEmpty
+                    ? "当前活跃连接未发现未拦截的广告/追踪域名，不要重复提议已拦截规则；可让用户打开目标 App 产生广告流量后再分析。"
+                    : "向用户汇报候选与证据，优先高置信项；用户同意后用 propose_add_rules 提交 suggestedRules 预览确认，不要直接宣称已拦截。",
             ]
 
         case "get_proxy_groups":

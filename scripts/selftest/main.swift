@@ -728,6 +728,59 @@ do {
     check("解码硅基流动余额", q3.currency == "CNY" && q3.remainingBalance == 9.25)
 }
 
+
+// 记忆保留与学习：明说即时学习、去重、台账防重复、上下文组装、整理解析
+do {
+    var mem = AIMemoryState()
+    let learned = AIMemoryEngine.extractExplicitMemories(from: "记住：YouTube 优先走圣何塞节点")
+    check("明说记忆提取", learned.count == 1, "\(learned)")
+    check("普通提问不学", AIMemoryEngine.extractExplicitMemories(from: "检查当前连接状态").isEmpty)
+    _ = AIMemoryEngine.mergeMemories(into: &mem, newTexts: learned.map { (text: $0, category: "偏好", source: "用户明说") })
+    _ = AIMemoryEngine.mergeMemories(into: &mem, newTexts: learned.map { (text: $0, category: "偏好", source: "用户明说") })
+    check("记忆去重", mem.memories.count == 1, "count=\(mem.memories.count)")
+    AIMemoryEngine.recordProposalDecision(into: &mem, title: "添加规则 DOMAIN-SUFFIX,example.com,REJECT", statusRawName: "rejected")
+    check("拒绝决定学习", mem.memories.contains { $0.text.contains("不要重复提出") })
+    AIMemoryEngine.recordToolWork(into: &mem, toolName: "get_active_connections", argsSummary: "{}", outcome: "已返回", summary: "活跃连接 12 条")
+    AIMemoryEngine.recordToolWork(into: &mem, toolName: "get_active_connections", argsSummary: "{}", outcome: "已返回", summary: "活跃连接 13 条")
+    check("台账同指纹合并", mem.ledger.count == 1 && mem.ledger.first?.repeatCount == 2,
+          "ledger=\(mem.ledger.count) repeat=\(mem.ledger.first?.repeatCount ?? -1)")
+    let block = AIMemoryEngine.contextBlock(state: mem)
+    check("上下文含防重复", block.contains("不要重复工作") && block.contains("圣何塞"))
+    let parsed = AIMemoryEngine.parseConsolidationResponse(
+        "```json\n{\"summary\":\"阶段摘要\",\"memories\":[{\"text\":\"偏好直连苹果服务\",\"category\":\"偏好\"}]}\n```")
+    check("整理响应解析", parsed.summary == "阶段摘要" && parsed.memories.count == 1)
+    var manyTurns = AIMemoryState()
+    manyTurns.turns = (0..<100).map { AIPersistedTurn(role: "user", content: "第\($0)条") }
+    check("上下文轮次上限", AIMemoryEngine.recentTurnsForContext(manyTurns.turns).count == 60)
+}
+
+// 连接级抓包去广告：已知后缀高置信、关键词中置信、正常域名不误判、已拦截标记
+do {
+    func conn(_ host: String, rule: String = "MATCH", payload: String = "") -> ActiveConnection {
+        ActiveConnection(id: host, host: host, destinationIP: "", destinationPort: "443",
+                         network: "tcp", inboundType: "tun", sourceIP: "", rule: rule,
+                         rulePayload: payload, chains: ["DIRECT"], upload: 100, download: 900, start: "")
+    }
+    let candidates = AdTrafficAnalyzer.analyze(
+        connections: [
+            conn("pagead2.googlesyndication.com"),
+            conn("ads.example-shop.com"),
+            conn("www.youtube.com"),
+            conn("www.adidas.com"),
+            conn("tanx.com", rule: "DOMAIN-SUFFIX", payload: "tanx.com"),
+        ],
+        rules: [RuleItem(index: 0, type: "DOMAIN-SUFFIX", payload: "tanx.com",
+                         proxy: "REJECT", size: 0, hitCount: 3, disabled: false)])
+    check("广告候选数", candidates.count == 3, "count=\(candidates.count) \(candidates.map { $0.host })")
+    check("高置信整后缀规则", candidates.contains {
+        $0.suggestedRule == "DOMAIN-SUFFIX,googlesyndication.com,REJECT" && $0.confidence == "high" })
+    check("中置信单主机规则", candidates.contains {
+        $0.suggestedRule == "DOMAIN,ads.example-shop.com,REJECT" && $0.confidence == "medium" })
+    check("已拦截标记", candidates.first { $0.host == "tanx.com" }?.alreadyBlocked == true)
+    check("正常域名不误判", AdTrafficAnalyzer.classify(host: "www.youtube.com") == nil
+          && AdTrafficAnalyzer.classify(host: "www.adidas.com") == nil)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
