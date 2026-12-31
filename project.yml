@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.1.5"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "0.1.6"
+    CURRENT_PROJECT_VERSION: "7"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Manual
@@ -87,6 +87,8 @@ targets:
     platform: iOS
     sources:
       - path: PacketTunnel
+        excludes:
+          - PlatformInterface.swift
       - path: Shared
     entitlements:
       path: PacketTunnel/PacketTunnel.entitlements
@@ -117,10 +119,7 @@ targets:
           - -lresolv
           - "-Wl,-sectcreate,__TEXT,__entitlements,$(SRCROOT)/PacketTunnel/PacketTunnel.entitlements"
     dependencies:
-      # mihomo 内核静态 xcframework，由 scripts/fetch-core.sh 下载校验后放入 Vendor/
-      - framework: Vendor/Clash.xcframework
-        embed: false
-        link: true
+      # 0.1.6 最小隧道隔离：暂不链接 Vendor/Clash.xcframework，排除内核启动与内存开销
       - sdk: NetworkExtension.framework
   MengYuWidget:
     type: app-extension
