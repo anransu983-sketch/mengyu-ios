@@ -107,9 +107,20 @@ final class ModuleStore: ObservableObject {
         return CACertificateMaterial(certificateDER: der, privateKeyData: key)
     }
 
+    /// MITM 载荷缺失原因（给日志与模块页状态行，避免抓包 0 条无从排查）。
+    var payloadMissingReason: String? {
+        if !mitmEnabled { return "改包开关未开" }
+        if !caExists { return "CA 未生成" }
+        if enabledModules.isEmpty { return "没有已启用模块" }
+        if enabledModules.allSatisfy({ $0.mitmHostnames.isEmpty }) {
+            return "已启用模块没有 [MITM] 域名清单"
+        }
+        return nil
+    }
+
     /// 连接时传给扩展的 MITM 载荷（JSON 字符串）；未启用或无 CA/无启用模块时 nil。
     func extensionPayload() -> String? {
-        guard mitmEnabled, let ca = caMaterial(), !enabledModules.isEmpty else { return nil }
+        guard payloadMissingReason == nil, let ca = caMaterial() else { return nil }
         let payload: [String: Any] = [
             "caCert": ca.certificateDER.base64EncodedString(),
             "caKey": ca.privateKeyData.base64EncodedString(),
@@ -118,6 +129,63 @@ final class ModuleStore: ObservableObject {
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         return String(data: data, encoding: .utf8)
     }
+
+    /// 从 URL 导入 Surge/Loon 风格模块：下载模块全文，再把 script-path
+    /// 远程脚本逐个下载内嵌为 [Script Code]，保存为未启用模块。
+    func importFromURL(_ urlText: String) async -> String {
+        guard let url = URL(string: urlText.trimmingCharacters(in: .whitespaces)),
+              url.scheme == "https" || url.scheme == "http" else {
+            return "导入失败：链接无效"
+        }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            guard var text = String(data: data, encoding: .utf8) else {
+                return "导入失败：模块内容不是文本"
+            }
+            let parsed = ModuleEngine.parse(id: "import", text: text)
+            var fetched = 0
+            var failed: [String] = []
+            for script in parsed.scripts where script.code.isEmpty {
+                guard let path = script.scriptPath,
+                      let scriptURL = URL(string: path) else { continue }
+                do {
+                    let (scriptData, _) = try await URLSession.shared.data(from: scriptURL)
+                    if let code = String(data: scriptData, encoding: .utf8) {
+                        text += "\n[Script Code \(script.name)]\n" + code + "\n"
+                        fetched += 1
+                    } else {
+                        failed.append(script.name)
+                    }
+                } catch {
+                    failed.append(script.name)
+                }
+            }
+            let id = url.deletingPathExtension().lastPathComponent
+            let module = saveModule(id: id.isEmpty ? "imported-module" : id, text: text)
+            var message = "模块已导入（未启用）：\(module.name)，内嵌远程脚本 \(fetched) 个"
+            if !failed.isEmpty {
+                message += "，脚本下载失败：\(failed.joined(separator: ","))"
+            }
+            if !module.parseErrors.isEmpty {
+                message += "，解析问题：\(module.parseErrors.joined(separator: "；"))"
+            }
+            message += "。启用后断开重连生效。"
+            return message
+        } catch {
+            return "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    static let youtubeModule = """
+    #!name=YouTube 去广告（抓包与拦截）
+    #!desc=MITM youtubei 接口抓包并拦截广告接口；QUIC 自动拦截回落 TCP。启用后断开重连，再打开 YouTube 让 AI 读抓包写改写脚本。
+    [URL Rewrite]
+    ^https://www\\.youtube\\.com/(pagead|pcs)/ - reject
+    ^https://s\\.youtube\\.com/api/stats/ads - reject
+    ^https://youtubei\\.googleapis\\.com/youtubei/v1/player/ad_break - reject-dict
+    [MITM]
+    hostname = %APPEND% youtubei.googleapis.com, www.youtube.com, m.youtube.com, music.youtube.com, s.youtube.com
+    """
 
     static let exampleModule = """
     #!name=示例去广告模块

@@ -38,7 +38,8 @@ enum ConfigInjector {
         loopbackEnabled: Bool,
         geodata: GeodataAvailability = .none,
         controllerAddress: String? = nil,
-        controllerSecret: String? = nil
+        controllerSecret: String? = nil,
+        quicBlockHosts: [String] = []
     ) -> String {
         var body = stripTopLevelKeys(userYAML, keys: overriddenKeys)
         body = stripUnavailableGeoReferences(body, geodata: geodata)
@@ -69,6 +70,9 @@ enum ConfigInjector {
             header += "\n  loopback-address:\n    - \(SharedState.loopbackAddress)"
         }
         var result = header + "\n" + body
+        if !quicBlockHosts.isEmpty {
+            result = insertQUICBlockRules(result, hosts: quicBlockHosts)
+        }
         if !containsTopLevelKey(body, key: "dns") {
             result += """
 
@@ -210,6 +214,33 @@ enum ConfigInjector {
             }
         }
         return false
+    }
+
+    /// MITM 域名拦截 UDP/QUIC，逼流量回落 TCP 才能被改包代理解密
+    /// （Surge/Loon YouTube 模块同款做法）。规则插到 rules 最前面。
+    static func insertQUICBlockRules(_ yaml: String, hosts: [String]) -> String {
+        var ruleLines: [String] = []
+        for host in hosts where !host.hasPrefix("-") {
+            if host.hasPrefix("*.") {
+                ruleLines.append(
+                    "  - AND,((DOMAIN-SUFFIX,\(host.dropFirst(2))),(NETWORK,UDP)),REJECT")
+            } else if !host.contains("*") {
+                ruleLines.append(
+                    "  - AND,((DOMAIN,\(host)),(NETWORK,UDP)),REJECT")
+            }
+        }
+        guard !ruleLines.isEmpty else { return yaml }
+        var lines = yaml.split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        if let idx = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces) == "rules:"
+                && !$0.hasPrefix(" ") && !$0.hasPrefix("\t")
+        }) {
+            lines.insert(contentsOf: ruleLines, at: idx + 1)
+            return lines.joined(separator: "\n")
+        }
+        return yaml + "\nrules:\n" + ruleLines.joined(separator: "\n")
+            + "\n  - MATCH,DIRECT\n"
     }
 
     /// 删除指定顶层键及其缩进子行。顶层键 = 行首无缩进的 `key:`。

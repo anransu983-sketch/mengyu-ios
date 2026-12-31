@@ -232,6 +232,8 @@ final class TunnelManager: ObservableObject {
         if let mitmPayload = ModuleStore.shared.extensionPayload() {
             providerConfig["mitmPayload"] = mitmPayload
             AppLog.log("[连接] MITM 改包已启用，模块载荷 \(mitmPayload.utf8.count) 字节")
+        } else if let reason = ModuleStore.shared.payloadMissingReason {
+            AppLog.log("[连接] MITM 改包未启用：\(reason)")
         }
         proto.providerConfiguration = providerConfig
         manager.protocolConfiguration = proto

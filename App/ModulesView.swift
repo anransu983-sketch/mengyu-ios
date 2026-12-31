@@ -13,6 +13,8 @@ struct ModulesView: View {
     @State private var showingImporter = false
     @State private var notice: String?
     @State private var confirmRegenerateCA = false
+    @State private var importURLText = ""
+    @State private var importing = false
 
     var body: some View {
         List {
@@ -20,6 +22,13 @@ struct ModulesView: View {
                 Toggle("MITM 改包", isOn: $store.mitmEnabled)
                 LabeledContent("CA 证书", value: store.caExists ? "已生成" : "未生成")
                 LabeledContent("已启用模块", value: "\(store.enabledModules.count) 个")
+                if let reason = store.payloadMissingReason {
+                    LabeledContent("改包未生效原因", value: reason)
+                        .foregroundStyle(Color.orange)
+                } else {
+                    LabeledContent("改包状态", value: "就绪，断开重连后生效")
+                        .foregroundStyle(Color.green)
+                }
                 if let notice {
                     Text(notice)
                         .font(.caption)
@@ -109,6 +118,29 @@ struct ModulesView: View {
                     notice = "示例模块已保存（未启用）：\(module.name)，改成真实域名后再启用。"
                 } label: {
                     Label("添加示例去广告模块", systemImage: "wand.and.stars")
+                }
+                Button {
+                    let module = store.saveModule(
+                        id: "youtube-adblock", text: ModuleStore.youtubeModule)
+                    store.setEnabled(module.id, enabled: true)
+                    if !store.mitmEnabled { store.mitmEnabled = true }
+                    notice = "YouTube 模块已启用并打开改包开关。确认 CA 已信任后断开重连，再打开 YouTube 播放视频，然后让 AI 助手读抓包继续写改写脚本。"
+                } label: {
+                    Label("一键启用 YouTube 去广告（抓包拦截）", systemImage: "play.rectangle")
+                }
+                HStack {
+                    TextField("粘贴 Surge/Loon 模块链接导入", text: $importURLText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption)
+                    Button(importing ? "导入中" : "导入") {
+                        importing = true
+                        Task {
+                            notice = await store.importFromURL(importURLText)
+                            importing = false
+                        }
+                    }
+                    .disabled(importing || importURLText.isEmpty)
                 }
             } header: {
                 Text("模块")

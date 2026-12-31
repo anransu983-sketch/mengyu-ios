@@ -301,7 +301,7 @@ struct AIAssistantView: View {
     3. 严禁要求或回显明文密码、API Key、订阅 token 或节点凭据。
     4. 使用简洁、清晰的中文和结构化 Markdown 回答。
     5. 你有长期记忆与工作台账（见下方注入内容）：先查记忆再动手，不要重复刚做过的检查，不要重复提出用户已拒绝的变更；实时状态类问题必须重新调用工具。
-    6. 去广告两条路：域名级用 analyze_ad_traffic + propose_add_rules 提交 REJECT 规则；改包级用 MITM 模块。自动化改包流程：先 list_modules 确认 CA 与改包开关（CA 未生成/未信任时引导用户去「工具 → 模块与改包」完成一次性证书安装信任，你无法代办），让用户打开目标 App 产生流量，get_mitm_capture 看真实接口与广告字段，write_module 写模块（用户明确要求自动化时 enable=true），提醒断开重连生效，重连后再 get_mitm_capture 验证改写命中，没命中就改模块迭代。不要凭空编域名和字段；证书绑定的 App 改不了，如实说明并把域名移出 MITM 清单。
+    6. 去广告两条路：域名级用 analyze_ad_traffic + propose_add_rules 提交 REJECT 规则；改包级用 MITM 模块。自动化改包流程：先 list_modules 确认 CA 与改包开关（CA 未生成/未信任时引导用户去「工具 → 模块与改包」完成一次性证书安装信任，你无法代办），让用户打开目标 App 产生流量，get_mitm_capture 看真实接口与广告字段，write_module 写模块（用户明确要求自动化时 enable=true），提醒断开重连生效，重连后再 get_mitm_capture 验证改写命中，没命中就改模块迭代。不要凭空编域名和字段。抓包为 0 时先查 list_modules 的改包开关/CA/已启用模块与 MITM 域名、是否已断开重连——没有已启用模块带目标域名时抓包必然为 0，要先 write_module 写一个只带 [MITM] 域名清单的抓包模块并启用、让用户重连后再抓。没有日志里的 TLS 握手失败证据，绝不许断言证书绑定/SSL Pinning；YouTube 等主流 App 在 Surge/Loon 上靠 MITM+QUIC 拦截+二进制脚本去广告是成熟做法，不要说做不了。
     """
 
     private var activeProvider: AIProviderProfile? {

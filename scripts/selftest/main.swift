@@ -842,6 +842,35 @@ do {
           "\(result.body) applied=\(result.applied)")
 }
 
+
+// Surge 格式脚本行 / Map Local / QUIC 拦截规则注入
+do {
+    let text = """
+    #!name=YT
+    [Script]
+    youtube.response = type=http-response, pattern=^https://youtubei\\.googleapis\\.com/youtubei/v1/(browse|next|player), requires-body=true, binary-body-mode=true, script-path=https://example.com/yt.js, timeout=10
+    [Map Local]
+    ^https://www\\.youtube\\.com/pagead/ data-type=text data=""
+    [MITM]
+    hostname = %APPEND% youtubei.googleapis.com, *.googlevideo.com
+    """
+    let module = ModuleEngine.parse(id: "yt", text: text)
+    check("Surge脚本行解析", module.scripts.count == 1
+          && module.scripts[0].binaryBody
+          && module.scripts[0].scriptPath == "https://example.com/yt.js"
+          && module.scripts[0].pattern.contains("youtubei"),
+          "\(module.scripts)")
+    check("MapLocal近似拒绝", module.urlRewrites.count == 1
+          && module.urlRewrites[0].action == "reject-dict")
+    let yaml = "proxies: []\nrules:\n  - MATCH,DIRECT\n"
+    let injected = ConfigInjector.insertQUICBlockRules(
+        yaml, hosts: module.mitmHostnames)
+    check("QUIC拦截规则注入", injected.contains("AND,((DOMAIN,youtubei.googleapis.com),(NETWORK,UDP)),REJECT")
+          && injected.contains("AND,((DOMAIN-SUFFIX,googlevideo.com),(NETWORK,UDP)),REJECT")
+          && injected.range(of: "REJECT")!.lowerBound < injected.range(of: "MATCH")!.lowerBound,
+          injected)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

@@ -23,6 +23,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var ipcServer: LocalIPCServer?
     private var mitmProxy: MITMProxy?
     private var mitmEnabled = false
+    private var mitmHostnames: [String] = []
     private let lock = NSLock()
     private let coreQueue = DispatchQueue(
         label: "com.suanran.mengyu.core-start", qos: .userInitiated)
@@ -177,6 +178,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             try proxy.start()
             lock.withLock { mitmProxy = proxy }
             mitmEnabled = true
+            mitmHostnames = proxy.mitmHostnames
             breadcrumb("[tunnel] MITM 改包代理已启动，模块 \(modules.map { $0.name }.joined(separator: ","))")
         } catch {
             mitmEnabled = false
@@ -280,8 +282,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             loopbackEnabled: loopbackEnabled,
             geodata: geodata,
             controllerAddress: controllerAddress,
-            controllerSecret: controllerSecret
+            controllerSecret: controllerSecret,
+            quicBlockHosts: mitmEnabled ? mitmHostnames : []
         )
+        if mitmEnabled {
+            breadcrumb("[tunnel] MITM 域名已注入 QUIC/UDP 拦截规则：\(mitmHostnames.joined(separator: ","))")
+        }
         breadcrumb(
             "[tunnel] before service.start 注入后 \(yaml.utf8.count) 字节 "
             + "controller=\(controllerAddress ?? "disabled") "

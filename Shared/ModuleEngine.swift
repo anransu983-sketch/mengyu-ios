@@ -57,6 +57,8 @@ struct ModuleScript: Equatable, Sendable {
     var pattern: String
     var requiresBody: Bool
     var code: String
+    var binaryBody: Bool = false
+    var scriptPath: String? = nil
 }
 
 enum ModuleEngine {
@@ -72,7 +74,7 @@ enum ModuleEngine {
         var section = ""
         var scriptCodeName: String?
         var scriptCodeLines: [String] = []
-        var scriptMeta: [String: (type: String, pattern: String, requiresBody: Bool)] = [:]
+        var scriptMeta: [String: (type: String, pattern: String, requiresBody: Bool, binaryBody: Bool, scriptPath: String?)] = [:]
 
         func flushScriptCode() {
             guard let codeName = scriptCodeName else { return }
@@ -82,7 +84,9 @@ enum ModuleEngine {
                 type: meta?.type ?? "http-response",
                 pattern: meta?.pattern ?? "",
                 requiresBody: meta?.requiresBody ?? true,
-                code: scriptCodeLines.joined(separator: "\n")))
+                code: scriptCodeLines.joined(separator: "\n"),
+                binaryBody: meta?.binaryBody ?? false,
+                scriptPath: meta?.scriptPath))
             scriptCodeName = nil
             scriptCodeLines = []
         }
@@ -149,23 +153,24 @@ enum ModuleEngine {
                     pattern: parts[1], operation: parts[2].lowercased(),
                     arguments: Array(parts.dropFirst(3))))
             case "script":
-                // name type=http-response pattern=^https://... requires-body=true
-                let parts = splitRespectingQuotes(trimmed)
-                guard let scriptName = parts.first else { continue }
-                var type = "http-response"
-                var pattern = ""
-                var requiresBody = true
-                for part in parts.dropFirst() {
-                    if part.hasPrefix("type=") { type = String(part.dropFirst(5)) }
-                    if part.hasPrefix("pattern=") { pattern = String(part.dropFirst(8)) }
-                    if part.hasPrefix("requires-body=") {
-                        requiresBody = part.hasSuffix("true")
+                // 梦屿格式：name type=http-response pattern=^https://... requires-body=true
+                // Surge 格式：name = type=http-response, pattern=^https://..., script-path=https://..., binary-body-mode=true
+                if let parsed = parseScriptLine(trimmed) {
+                    if parsed.pattern.isEmpty {
+                        errors.append("Script \(parsed.name) 缺少 pattern=")
                     }
+                    scriptMeta[parsed.name] = (parsed.type, parsed.pattern,
+                                               parsed.requiresBody,
+                                               parsed.binaryBody, parsed.scriptPath)
+                } else {
+                    errors.append("Script 行无法解析：\(trimmed)")
                 }
-                if pattern.isEmpty {
-                    errors.append("Script \(scriptName) 缺少 pattern=")
+            case "map local":
+                // Surge Map Local 近似为 URL 拒绝（空响应），覆盖广告接口足够。
+                if let pattern = splitRespectingQuotes(trimmed).first {
+                    urlRewrites.append(ModuleURLRewrite(
+                        pattern: pattern, action: "reject-dict", replacement: nil))
                 }
-                scriptMeta[scriptName] = (type, pattern, requiresBody)
             case "mitm":
                 if trimmed.lowercased().hasPrefix("hostname") {
                     let value = trimmed.split(separator: "=", maxSplits: 1)
@@ -183,12 +188,76 @@ enum ModuleEngine {
             }
         }
         flushScriptCode()
+        for (metaName, meta) in scriptMeta
+        where !scripts.contains(where: { $0.name == metaName }) {
+            scripts.append(ModuleScript(
+                name: metaName, type: meta.type, pattern: meta.pattern,
+                requiresBody: meta.requiresBody, code: "",
+                binaryBody: meta.binaryBody, scriptPath: meta.scriptPath))
+        }
 
         return MengYuModule(
             id: id, name: name, desc: desc, rules: rules,
             urlRewrites: urlRewrites, bodyRewrites: bodyRewrites,
             scripts: scripts, mitmHostnames: hostnames,
             rawText: text, parseErrors: errors)
+    }
+
+    /// 解析一行脚本声明，兼容梦屿格式与 Surge 格式。
+    static func parseScriptLine(_ line: String) -> (
+        name: String, type: String, pattern: String,
+        requiresBody: Bool, binaryBody: Bool, scriptPath: String?
+    )? {
+        var name = ""
+        var rest = line
+        if let eq = line.range(of: " = ") {
+            name = String(line[..<eq.lowerBound]).trimmingCharacters(in: .whitespaces)
+            rest = String(line[eq.upperBound...])
+        } else {
+            let parts = splitRespectingQuotes(line)
+            guard let first = parts.first else { return nil }
+            name = first
+            rest = parts.dropFirst().joined(separator: ",")
+        }
+        // 按 key= 切分参数（pattern 里的逗号不误切：只认已知键名边界）
+        let keys = ["type", "pattern", "script-path", "requires-body",
+                    "binary-body-mode", "timeout", "argument", "engine",
+                    "max-size", "script-update-interval"]
+        var params: [String: String] = [:]
+        var positions: [(key: String, start: String.Index, valueStart: String.Index)] = []
+        for key in keys {
+            var searchRange = rest.startIndex..<rest.endIndex
+            while let range = rest.range(of: key + "=", range: searchRange) {
+                let beforeOK = range.lowerBound == rest.startIndex
+                    || rest[rest.index(before: range.lowerBound)] == ","
+                    || rest[rest.index(before: range.lowerBound)] == " "
+                if beforeOK {
+                    positions.append((key, range.lowerBound, range.upperBound))
+                    break
+                }
+                searchRange = range.upperBound..<rest.endIndex
+            }
+        }
+        positions.sort { $0.start < $1.start }
+        for (index, pos) in positions.enumerated() {
+            let end = index + 1 < positions.count
+                ? positions[index + 1].start : rest.endIndex
+            var value = String(rest[pos.valueStart..<end])
+                .trimmingCharacters(in: .whitespaces)
+            if value.hasSuffix(",") { value = String(value.dropLast()) }
+            params[pos.key] = value.trimmingCharacters(in: .whitespaces)
+        }
+        let requiresBody = ["true", "1"].contains(
+            (params["requires-body"] ?? "true").lowercased())
+        let binaryBody = ["true", "1"].contains(
+            (params["binary-body-mode"] ?? "false").lowercased())
+        return (
+            name: name,
+            type: params["type"] ?? "http-response",
+            pattern: params["pattern"] ?? "",
+            requiresBody: requiresBody,
+            binaryBody: binaryBody,
+            scriptPath: params["script-path"])
     }
 
     /// 按空白拆分，但保留双引号内的空格（引号本身去掉）。

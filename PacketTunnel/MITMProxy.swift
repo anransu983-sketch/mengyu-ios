@@ -279,18 +279,40 @@ final class MITMProxy: @unchecked Sendable {
     private func rewriteResponse(
         url: String, response: inout HTTPMessage, body: inout Data
     ) -> [String] {
+        var binaryApplied: [String] = []
+        if body.count <= 4 * 1024 * 1024 {
+            for module in config.modules {
+                for script in module.scripts
+                where script.type == "http-response" && script.binaryBody
+                    && !script.code.isEmpty
+                    && ModuleEngine.regexMatches(script.pattern, url) {
+                    if let scripted = ScriptRunner.runBinary(
+                        script: script, url: url,
+                        status: response.statusCode,
+                        headers: response.headers, body: body) {
+                        if scripted != body {
+                            body = scripted
+                            binaryApplied.append("\(module.name) script \(script.name)")
+                        }
+                    } else {
+                        TunnelLog.log("[mitm] 二进制脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
+                    }
+                }
+            }
+        }
         let contentType = (response.header("content-type") ?? "").lowercased()
         let isText = contentType.contains("json") || contentType.contains("text")
             || contentType.contains("javascript") || contentType.isEmpty
         guard isText, body.count <= 2 * 1024 * 1024,
-              var text = String(data: body, encoding: .utf8) else { return [] }
+              var text = String(data: body, encoding: .utf8) else { return binaryApplied }
         let result = ModuleEngine.applyBodyRewrites(
             url: url, body: text, modules: config.modules)
         text = result.body
-        var applied = result.applied
+        var applied = binaryApplied + result.applied
         for module in config.modules {
             for script in module.scripts
-            where script.type == "http-response"
+            where script.type == "http-response" && !script.binaryBody
+                && !script.code.isEmpty
                 && ModuleEngine.regexMatches(script.pattern, url) {
                 if let scripted = ScriptRunner.run(
                     script: script, url: url,
@@ -318,12 +340,77 @@ final class MITMProxy: @unchecked Sendable {
             line += " 改写[\(applied.joined(separator: ","))]"
         }
         // 给 AI 写模块用的响应样本：仅 JSON、小体积、脱敏截断。
+        if let sampleBody,
+           contentType.lowercased().contains("protobuf")
+            || contentType.lowercased().contains("octet-stream") {
+            line += " proto字段:\(Self.protobufFieldHistogram(sampleBody))"
+        }
         if let sampleBody, contentType.lowercased().contains("json"),
            sampleBody.count <= 64 * 1024,
            let text = String(data: sampleBody, encoding: .utf8) {
             line += " 样本:\(SensitiveMasker.maskText(String(text.prefix(600))))"
         }
         TunnelLog.log(line)
+    }
+
+    /// 顶层 protobuf 字段直方图（字段号:次数/总字节），供 AI 判断广告字段位置。
+    static func protobufFieldHistogram(_ data: Data) -> String {
+        var stats: [Int: (count: Int, bytes: Int)] = [:]
+        var index = data.startIndex
+        func readVarint() -> UInt64? {
+            var result: UInt64 = 0
+            var shift: UInt64 = 0
+            while index < data.endIndex {
+                let byte = data[index]
+                index = data.index(after: index)
+                result |= UInt64(byte & 0x7F) << shift
+                if byte & 0x80 == 0 { return result }
+                shift += 7
+                if shift > 63 { return nil }
+            }
+            return nil
+        }
+        var guardCount = 0
+        while index < data.endIndex, guardCount < 100_000 {
+            guardCount += 1
+            let fieldStart = index
+            guard let tag = readVarint(), tag > 0 else { break }
+            let field = Int(tag >> 3)
+            let wire = Int(tag & 0x07)
+            switch wire {
+            case 0:
+                guard readVarint() != nil else { return histogramText(stats) }
+            case 1:
+                guard data.distance(from: index, to: data.endIndex) >= 8 else {
+                    return histogramText(stats)
+                }
+                index = data.index(index, offsetBy: 8)
+            case 2:
+                guard let length = readVarint(),
+                      length <= UInt64(data.distance(from: index, to: data.endIndex))
+                else { return histogramText(stats) }
+                index = data.index(index, offsetBy: Int(length))
+            case 5:
+                guard data.distance(from: index, to: data.endIndex) >= 4 else {
+                    return histogramText(stats)
+                }
+                index = data.index(index, offsetBy: 4)
+            default:
+                return histogramText(stats)
+            }
+            let size = data.distance(from: fieldStart, to: index)
+            var entry = stats[field] ?? (0, 0)
+            entry.count += 1
+            entry.bytes += size
+            stats[field] = entry
+        }
+        return histogramText(stats)
+    }
+
+    private static func histogramText(_ stats: [Int: (count: Int, bytes: Int)]) -> String {
+        stats.keys.sorted().prefix(40)
+            .map { "\($0):x\(stats[$0]!.count)/\(stats[$0]!.bytes)B" }
+            .joined(separator: ",")
     }
 
     // MARK: 叶子证书
@@ -764,5 +851,68 @@ enum ScriptRunner {
         }
         context.evaluateScript(script.code)
         return doneCalled ? resultBody : nil
+    }
+
+    /// 二进制脚本（Surge binary-body-mode 近似）：$response.bodyBase64 进，
+    /// $done({bodyBase64}) 出；注入 atob/btoa 方便脚本处理字节。
+    static func runBinary(
+        script: ModuleScript, url: String, status: Int,
+        headers: [(name: String, value: String)], body: Data
+    ) -> Data? {
+        guard script.code.count <= 2_000_000,
+              let context = JSContext() else { return nil }
+        var result: Data?
+        var doneCalled = false
+        let done: @convention(block) (JSValue?) -> Void = { value in
+            doneCalled = true
+            guard let value, value.isObject else { return }
+            if let b64 = value.objectForKeyedSubscript("bodyBase64"),
+               b64.isString, let text = b64.toString(),
+               let decoded = Data(base64Encoded: text) {
+                result = decoded
+            } else if let bodyValue = value.objectForKeyedSubscript("body"),
+                      bodyValue.isString, let text = bodyValue.toString() {
+                result = Data(text.utf8)
+            }
+        }
+        context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
+                                    uniquingKeysWith: { first, _ in first })
+        context.setObject(
+            ["url": url, "method": "POST", "headers": headerDict],
+            forKeyedSubscript: "$request" as NSString)
+        context.setObject(
+            ["status": status, "headers": headerDict,
+             "bodyBase64": body.base64EncodedString()],
+            forKeyedSubscript: "$response" as NSString)
+        context.evaluateScript("""
+        var atob = function(s) {
+          var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+          var out = ''; var buffer = 0; var bits = 0;
+          for (var i = 0; i < s.length; i++) {
+            var v = chars.indexOf(s[i]); if (v < 0 || v === 64) continue;
+            buffer = (buffer << 6) | v; bits += 6;
+            if (bits >= 8) { bits -= 8; out += String.fromCharCode((buffer >> bits) & 0xFF); }
+          }
+          return out;
+        };
+        var btoa = function(s) {
+          var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+          var out = '';
+          for (var i = 0; i < s.length; i += 3) {
+            var a = s.charCodeAt(i), b = i + 1 < s.length ? s.charCodeAt(i + 1) : 0,
+                c = i + 2 < s.length ? s.charCodeAt(i + 2) : 0;
+            out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)]
+              + (i + 1 < s.length ? chars[((b & 15) << 2) | (c >> 6)] : '=')
+              + (i + 2 < s.length ? chars[c & 63] : '=');
+          }
+          return out;
+        };
+        """)
+        context.exceptionHandler = { _, exception in
+            TunnelLog.log("[mitm] 二进制脚本 \(script.name) 异常：\(exception?.toString() ?? "?")")
+        }
+        context.evaluateScript(script.code)
+        return doneCalled ? result : nil
     }
 }
