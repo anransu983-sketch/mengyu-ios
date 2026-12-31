@@ -559,7 +559,7 @@ enum ModuleEngine {
                 continue
             }
 
-            if indent == 0, let colon = trimmed.firstIndex(of: ":") {
+            if indent == 0, !trimmed.hasPrefix("- "), let colon = trimmed.firstIndex(of: ":") {
                 flushRule(); flushScript()
                 let key = String(trimmed[..<colon])
                 let value = yamlScalar(String(trimmed[trimmed.index(after: colon)...]))
