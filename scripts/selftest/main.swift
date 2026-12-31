@@ -526,6 +526,13 @@ do {
         func readLogs(source: String, maxLines: Int) async -> (appLog: String, tunnelLog: String) {
             ("app ok password=topsecret", "tunnel ok")
         }
+        func moduleSummaries() async -> [[String: Any]] { [] }
+        func saveModule(id: String, text: String, enable: Bool) async -> [String: Any] {
+            ["id": id, "enabled": enable]
+        }
+        func setModuleEnabled(id: String, enabled: Bool) async -> [String: Any] {
+            ["id": id, "exists": true, "enabled": enabled]
+        }
         func applySetMode(_ mode: ProxyMode) async throws {
             lock.lock(); currentMode = mode; lock.unlock()
         }
