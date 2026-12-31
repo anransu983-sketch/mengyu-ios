@@ -1077,13 +1077,13 @@ final class AgentToolRegistry: @unchecked Sendable {
             return ["count": items.count, "modules": items]
 
         case "get_mitm_capture":
-            let limit = clampInt(arguments["limit"], defaultValue: 60, min: 1, max: 200)
+            let limit = clampInt(arguments["limit"], defaultValue: 30, min: 1, max: 100)
             let logs = await dataSource.readLogs(source: "tunnel", maxLines: 400)
             let lines = logs.tunnelLog.split(separator: "\n").map(String.init)
                 .filter { $0.contains("[mitm]") }
             return [
                 "count": min(lines.count, limit),
-                "capture": Array(lines.suffix(limit)),
+                "capture": lines.suffix(limit).map { String($0.prefix(600)) },
                 "hint": lines.isEmpty
                     ? "暂无抓包记录：确认已安装信任 CA、改包开关与模块已启用、断开重连过，并让用户打开目标 App 产生流量。"
                     : "根据样本里的接口与广告字段写模块，启用后重连再用本工具验证改写命中。",

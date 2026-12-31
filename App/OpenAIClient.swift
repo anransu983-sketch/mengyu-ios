@@ -164,8 +164,8 @@ enum OpenAIClientError: LocalizedError {
 enum OpenAIClient {
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 180
+        config.timeoutIntervalForResource = 300
         return URLSession(configuration: config)
     }()
 
@@ -262,7 +262,7 @@ enum OpenAIClient {
                 var copy = message
                 if !copy.imageDataURLs.isEmpty {
                     copy.imageDataURLs = []
-                    copy.content += "\n（用户附带了图片/视频帧，但当前模型不支持视觉，图片未发送；请如实说明看不到图片，并基于工具数据继续。）"
+                    copy.content = (copy.content ?? "") + "\n（用户附带了图片/视频帧，但当前模型不支持视觉，图片未发送；请如实说明看不到图片，并基于工具数据继续。）"
                 }
                 return copy
             }
@@ -271,7 +271,7 @@ enum OpenAIClient {
             model: cleanModel, messages: effectiveMessages, tools: tools, temperature: temperature)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 90
+        req.timeoutInterval = 180
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = bodyData
