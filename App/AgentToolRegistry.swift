@@ -440,7 +440,7 @@ final class AgentToolRegistry: @unchecked Sendable {
             description: "读取主 App 日志或隧道内核日志的最近若干行（开启脱敏时自动遮蔽凭据与订阅链接）。",
             scope: .logs,
             isWrite: false,
-            inputSchemaJSON: #"{"type":"object","properties":{"source":{"type":"string","enum":["app","tunnel","both"],"description":"日志来源，默认 both"},"max_lines":{"type":"integer","description":"每个来源最多返回行数，默认 80，上限 300"}},"additionalProperties":false}"#
+            inputSchemaJSON: #"{"type":"object","properties":{"source":{"type":"string","enum":["app","tunnel","both"],"description":"日志来源，默认 both"},"max_lines":{"type":"integer","description":"每个来源最多返回行数，默认 40，上限 120；只回尾部关键行，总字数限 8000"}},"additionalProperties":false}"#
         ),
         AgentToolDefinition(
             name: "analyze_ad_traffic",
@@ -481,7 +481,7 @@ final class AgentToolRegistry: @unchecked Sendable {
             description: "读取最近的 MITM 抓包记录（[mitm] 日志：方法、URL、状态、字节、已应用改写、JSON 响应样本脱敏截断）。写去广告模块前先让用户打开目标 App 产生流量，再用本工具看真实接口与广告字段；改完启用后用本工具验证改写是否命中。",
             scope: .logs,
             isWrite: false,
-            inputSchemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回条数，默认 60，上限 200"}},"additionalProperties":false}"#
+            inputSchemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回样本条数，默认 20，上限 50；同类失败只回汇总计数+少量样本"}},"additionalProperties":false}"#
         ),
 
         // --- 受控写提案工具（5 个：全部必须经预览 + 用户手动确认才生效，绝不静默直写） ---
@@ -1534,19 +1534,51 @@ final class AgentToolRegistry: @unchecked Sendable {
 
         case "list_modules":
             let items = await dataSource.moduleSummaries()
-            return ["count": items.count, "modules": items]
+            let slim = items.map { item -> [String: Any] in
+                var row: [String: Any] = [:]
+                for (k, v) in item {
+                    if let s = v as? String { row[k] = String(s.prefix(300)) }
+                    else if let arr = v as? [String] { row[k] = Array(arr.prefix(20)) }
+                    else { row[k] = v }
+                }
+                return row
+            }
+            return ["count": slim.count, "modules": slim]
 
         case "get_mitm_capture":
-            let limit = clampInt(arguments["limit"], defaultValue: 30, min: 1, max: 100)
+            let limit = clampInt(arguments["limit"], defaultValue: 20, min: 1, max: 50)
             let logs = await dataSource.readLogs(source: "tunnel", maxLines: 400)
             let lines = logs.tunnelLog.split(separator: "\n").map(String.init)
                 .filter { $0.contains("[mitm]") }
+            // 同类失败汇总计数，只回少量样本，避免刷屏撑爆上下文。
+            var failureCounts: [String: Int] = [:]
+            var samples: [String] = []
+            var seenFailureKeys = Set<String>()
+            for line in lines {
+                let isFailure = line.contains("失败") || line.contains("-9806") || line.contains("熔断")
+                if isFailure {
+                    let key = Self.captureFailureKey(line)
+                    failureCounts[key, default: 0] += 1
+                    if seenFailureKeys.insert(key).inserted { samples.append(line) }
+                } else {
+                    samples.append(line)
+                }
+            }
+            let hasYoutubei = lines.contains { $0.contains("youtubei") }
+            let trimmed = Array(samples.suffix(limit)).map { String($0.prefix(400)) }
+            var hint = "根据样本里的接口与广告字段写模块，启用后重连再用本工具验证改写命中。"
+            if lines.isEmpty {
+                hint = "暂无抓包记录：先 list_modules 确认改包开关、CA、已启用模块与熔断状态，再提示用户新开目标 App 产生流量后重读，不要空转读日志。"
+            } else if !hasYoutubei {
+                hint = "抓包里没有 youtubei 流量（可能熔断透传、模块未启用或用户未新开 YouTube）：先 list_modules 确认熔断与模块启用状态，提示用户新开 YouTube 播放产生流量后再读，不要空转读日志或凭空写脚本。"
+            }
             return [
-                "count": min(lines.count, limit),
-                "capture": lines.suffix(limit).map { String($0.prefix(600)) },
-                "hint": lines.isEmpty
-                    ? "暂无抓包记录：确认已安装信任 CA、改包开关与模块已启用、断开重连过，并让用户打开目标 App 产生流量。"
-                    : "根据样本里的接口与广告字段写模块，启用后重连再用本工具验证改写命中。",
+                "totalLines": lines.count,
+                "returnedSamples": trimmed.count,
+                "failureSummary": failureCounts.map { ["kind": $0.key, "count": $0.value] as [String: Any] },
+                "hasYoutubei": hasYoutubei,
+                "capture": trimmed,
+                "hint": hint,
             ]
 
         case "get_proxy_groups":
@@ -1701,14 +1733,17 @@ final class AgentToolRegistry: @unchecked Sendable {
 
         case "get_logs":
             let source = ((arguments["source"] as? String)?.lowercased()) ?? "both"
-            let maxLines = clampInt(arguments["max_lines"], defaultValue: 80, min: 1, max: 300)
+            let maxLines = clampInt(arguments["max_lines"], defaultValue: 40, min: 1, max: 120)
             let logs = await dataSource.readLogs(source: source, maxLines: maxLines)
-            var dict: [String: Any] = ["source": source, "maxLines": maxLines]
+            var dict: [String: Any] = ["source": source, "maxLines": maxLines,
+                                       "note": "只回尾部关键行并限总字数 8000，超限已截断"]
             if source == "app" || source == "both" {
-                dict["appLog"] = mask ? SensitiveMasker.maskText(logs.appLog) : logs.appLog
+                let raw = mask ? SensitiveMasker.maskText(logs.appLog) : logs.appLog
+                dict["appLog"] = Self.slimLog(raw, limit: 4000)
             }
             if source == "tunnel" || source == "both" {
-                dict["tunnelLog"] = mask ? SensitiveMasker.maskText(logs.tunnelLog) : logs.tunnelLog
+                let raw = mask ? SensitiveMasker.maskText(logs.tunnelLog) : logs.tunnelLog
+                dict["tunnelLog"] = Self.slimLog(raw, limit: 4000)
             }
             return dict
 
@@ -1768,9 +1803,41 @@ final class AgentToolRegistry: @unchecked Sendable {
         return Swift.max(min, Swift.min(max, raw))
     }
 
+    /// 日志瘦身：保留尾部关键行（错误/改包/连接/熔断等）+ 最后若干行，总字数限额。
+    static func slimLog(_ text: String, limit: Int) -> String {
+        if text.count <= limit { return text }
+        let lines = text.split(separator: "\n").map(String.init)
+        let keywords = ["失败", "错误", "error", "[mitm]", "熔断", "[连接]", "[MCP]", "[变更]", "警告", "超限", "作废"]
+        var picked: [String] = []
+        var seen = Set<Int>()
+        for (idx, line) in lines.enumerated() where keywords.contains(where: { line.contains($0) }) {
+            picked.append(line); seen.insert(idx)
+        }
+        for (idx, line) in lines.enumerated().suffix(15) where !seen.contains(idx) {
+            picked.append(line)
+        }
+        var body = picked.suffix(60).joined(separator: "\n")
+        if body.count > limit { body = String(body.suffix(limit)) }
+        return "（日志已瘦身：原文 \(text.count) 字，只回尾部关键行）\n" + body
+    }
+
+    /// 抓包失败归类键：去掉时间戳与具体子域名，同一类失败合并计数。
+    static func captureFailureKey(_ line: String) -> String {
+        var s = line
+        if let r = s.range(of: "] [mitm] ") { s = String(s[r.upperBound...]) }
+        for token in ["youtubei.googleapis.com", "googlevideo.com"] where s.contains(token) {
+            s = s.replacingOccurrences(of: token, with: "<host>")
+        }
+        // rr2---sn-xxx.googlevideo.com 一类子域名统一
+        if let r = s.range(of: "rr", options: []), s.contains("googlevideo") {
+            s = String(s[..<r.lowerBound]) + "<host>" + (s.contains("上游") ? " 上游 TLS 握手失败" : "")
+        }
+        return String(s.prefix(80))
+    }
+
     private func encodeJSON(_ object: [String: Any]) -> String {
         guard let data = try? JSONSerialization.data(
-            withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+            withJSONObject: object, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }

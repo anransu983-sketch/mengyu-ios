@@ -613,6 +613,13 @@ struct AIAssistantView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if !busy && task.status != "已完成" {
+                    Button("继续") {
+                        inputText = "继续任务"
+                        sendCurrentMessage()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
                 Button("清除") {
                     memoryState.agentTask = nil
                     persistMemory()
@@ -1106,6 +1113,18 @@ struct AIAssistantView: View {
         }
     }
 
+    static func friendlyNetworkError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut: return "请求超时（已自动瘦身重试）：多为上下文过大或节点响应慢。"
+            case .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet:
+                return "网络连接中断（已自动重试）：多为 VPN 切换或节点波动。"
+            default: break
+            }
+        }
+        return "请求失败：\(error.localizedDescription)。"
+    }
+
     private func sendCurrentMessage() {
         let typedPrompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachment = pendingAttachment
@@ -1324,16 +1343,25 @@ struct AIAssistantView: View {
                         )))
                         history.append(OpenAIChatMessage(
                             role: .tool,
-                            content: result.text,
+                            content: String(result.text.prefix(8000)),
                             toolCallID: call.id,
                             toolName: call.name
                         ))
                     }
                 } catch {
                     if Task.isCancelled { return }
+                    // 断线自愈已在客户端内自动瘦身重试；仍失败则保存任务进度，
+                    // 中文说明 + 任务卡「继续」按钮一键续跑，不只甩英文错误。
+                    if var task = memoryState.agentTask {
+                        task.status = "已暂停（断线）"
+                        task.setPending(["网络中断已自动重试仍失败；点任务卡「继续」按已保存进度续跑，不重复已完成步骤"])
+                        memoryState.agentTask = task
+                        persistMemory()
+                    }
                     let hint = attachment?.imageDataURLs.isEmpty == false
                         ? "\n（当前模型可能不支持图片/视频帧分析，换视觉模型再试；文件文本不受影响。）" : ""
-                    appendBubble(AIChatBubble(kind: .error(error.localizedDescription + hint)))
+                    appendBubble(AIChatBubble(kind: .error(
+                        Self.friendlyNetworkError(error) + "任务进度已保存，点上方任务卡「继续」即可续跑。" + hint)))
                     return
                 }
             }

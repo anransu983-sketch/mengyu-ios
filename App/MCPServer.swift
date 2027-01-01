@@ -64,7 +64,7 @@ struct MCPDetectedAddress: Identifiable, Equatable, Sendable {
 final class MCPServer: @unchecked Sendable {
     static let protocolVersion = "2025-03-26"
     static let serverName = "mengyu-ios"
-    static let serverVersion = "0.5.8"
+    static let serverVersion = "0.5.9"
 
     private let requestedPort: UInt16
     private let bindScope: MCPBindScope

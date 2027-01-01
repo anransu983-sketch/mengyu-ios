@@ -777,7 +777,9 @@ do {
     check("整理响应解析", parsed.summary == "阶段摘要" && parsed.memories.count == 1)
     var manyTurns = AIMemoryState()
     manyTurns.turns = (0..<100).map { AIPersistedTurn(role: "user", content: "第\($0)条") }
-    check("上下文轮次上限", AIMemoryEngine.recentTurnsForContext(manyTurns.turns).count == 60)
+    check("上下文轮次上限", AIMemoryEngine.recentTurnsForContext(manyTurns.turns).count == 24)
+    check("日志瘦身限长", AgentToolRegistry.slimLog(String(repeating: "普通行\n", count: 2000) + "[mitm] 失败行", limit: 4000).count <= 4100)
+    check("抓包失败归类合并", AgentToolRegistry.captureFailureKey("[2027-01-01T00:00:00Z] [mitm] youtubei.googleapis.com 上游 TLS 握手失败") == AgentToolRegistry.captureFailureKey("[2027-01-01T00:01:00Z] [mitm] youtubei.googleapis.com 上游 TLS 握手失败"))
 }
 
 // 连接级抓包去广告：已知后缀高置信、关键词中置信、正常域名不误判、已拦截标记
