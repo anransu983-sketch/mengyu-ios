@@ -107,6 +107,31 @@ struct MCPView: View {
                         Text(scope.title).tag(scope)
                     }
                 }
+                if hub.bindScope == .lanAndTailscale {
+                    Label("风险：监听 0.0.0.0 后，局域网/Tailnet 内设备都能连到 MCP 端口（仍须令牌，除非开启下方免令牌）。只在自己的网络里开启，用完切回仅本机。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Color.orange)
+                }
+                Toggle("Tailnet 免令牌", isOn: $hub.tailnetTokenlessEnabled)
+                if hub.tailnetTokenlessEnabled {
+                    Label("已开启：tailnet 地址段（100.64.0.0/10）连接可不带 Bearer 令牌，靠你的 tailnet 私有网络与 ACL 兜底。仅在自己 tailnet 内开启；局域网其他地址与本机仍须令牌。云端经 tailnet 连手机时用此项（手机 MCP 是 HTTP，令牌无法经 HTTPS 凭据注入送达）。",
+                          systemImage: "lock.open.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Color.orange)
+                }
+                LabeledContent("当前监听", value: hub.isServerRunning
+                    ? "\(hub.bindScope.bindAddress):\(hub.activePort)"
+                    : "未启动（\(hub.bindScope.bindAddress):\(hub.port)）")
+                    .font(.footnote.monospaced())
+                if let at = hub.lastRemoteConnectionAt {
+                    LabeledContent("最近远程连接",
+                                   value: "\(at.formatted(date: .abbreviated, time: .standard)) · \(hub.lastRemoteSource ?? "?")")
+                        .font(.footnote)
+                } else {
+                    LabeledContent("最近远程连接", value: "暂无")
+                        .font(.footnote)
+                }
 
                 HStack {
                     Text("监听端口")

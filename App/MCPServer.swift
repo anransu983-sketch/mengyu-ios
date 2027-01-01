@@ -22,6 +22,33 @@ enum MCPBindScope: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// MCP 鉴权判定（纯逻辑可测）。
+/// 「Tailnet 免令牌」默认关；开启后仅 tailnet 地址段（100.64.0.0/10）可不带 Bearer，
+/// 靠 tailnet 私有网络与 ACL 兜底；局域网其他地址与本机行为不变，仍须令牌。
+enum MCPAuthPolicy {
+    static func isLoopback(_ ip: String) -> Bool {
+        ip == "127.0.0.1" || ip == "::1" || ip.hasPrefix("127.")
+    }
+
+    static func isTailnet(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 100 && (64...127).contains(parts[1])
+    }
+
+    static func isAuthorized(
+        peerIP: String, authorization: String?, expectedToken: String,
+        tailnetTokenlessEnabled: Bool, bindScope: MCPBindScope
+    ) -> Bool {
+        if tailnetTokenlessEnabled, bindScope == .lanAndTailscale,
+           isTailnet(peerIP), !isLoopback(peerIP) {
+            return true
+        }
+        guard let authorization, !expectedToken.isEmpty else { return false }
+        return authorization == "Bearer \(expectedToken)"
+    }
+}
+
 struct MCPDetectedAddress: Identifiable, Equatable, Sendable {
     var id: String { "\(interface)-\(ip)" }
     var interface: String
@@ -42,6 +69,9 @@ final class MCPServer: @unchecked Sendable {
     private let requestedPort: UInt16
     private let bindScope: MCPBindScope
     private let tokenProvider: @Sendable () -> String
+    private let tailnetTokenlessProvider: @Sendable () -> Bool
+    /// 最近远程（非本机）连接回调：来源 IP。
+    var onRemoteConnection: (@Sendable (String) -> Void)?
     private let registry: AgentToolRegistry
     private let acceptQueue = DispatchQueue(label: "com.suanran.mengyu.mcp.accept", qos: .utility)
     private let workerQueue = DispatchQueue(
@@ -57,11 +87,13 @@ final class MCPServer: @unchecked Sendable {
         port: UInt16,
         bindScope: MCPBindScope,
         tokenProvider: @escaping @Sendable () -> String,
+        tailnetTokenlessProvider: @escaping @Sendable () -> Bool = { false },
         registry: AgentToolRegistry
     ) {
         self.requestedPort = port
         self.bindScope = bindScope
         self.tokenProvider = tokenProvider
+        self.tailnetTokenlessProvider = tailnetTokenlessProvider
         self.registry = registry
     }
 
@@ -173,6 +205,19 @@ final class MCPServer: @unchecked Sendable {
         }
     }
 
+    static func peerIP(fd: Int32) -> String {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getpeername(fd, sa, &len) == 0
+            }
+        }
+        guard ok else { return "" }
+        let ip = UInt32(bigEndian: addr.sin_addr.s_addr)
+        return "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
+    }
+
     private func handleClient(fd: Int32) {
         defer { close(fd) }
         var one: Int32 = 1
@@ -201,11 +246,22 @@ final class MCPServer: @unchecked Sendable {
             return
         }
 
-        // 校验 Bearer 令牌（所有非 OPTIONS 请求均须鉴权）
+        // 鉴权：默认所有非 OPTIONS 请求须 Bearer 令牌；「Tailnet 免令牌」开启后
+        // 仅 tailnet 地址段可免（见 MCPAuthPolicy），本机与局域网行为不变。
+        let peerIP = Self.peerIP(fd: fd)
+        if !MCPAuthPolicy.isLoopback(peerIP) {
+            onRemoteConnection?(peerIP)
+        }
         let expectedToken = tokenProvider()
-        guard let auth = request.headers["authorization"],
-              !expectedToken.isEmpty,
-              constantTimeEquals(auth, "Bearer \(expectedToken)") else {
+        let authorized = MCPAuthPolicy.isAuthorized(
+            peerIP: peerIP, authorization: request.headers["authorization"],
+            expectedToken: expectedToken,
+            tailnetTokenlessEnabled: tailnetTokenlessProvider(),
+            bindScope: bindScope)
+            || (request.headers["authorization"].map {
+                !expectedToken.isEmpty && constantTimeEquals($0, "Bearer \(expectedToken)")
+            } ?? false)
+        guard authorized else {
             writeResponse(
                 fd: fd,
                 status: "401 Unauthorized",

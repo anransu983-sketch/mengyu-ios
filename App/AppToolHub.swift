@@ -397,6 +397,9 @@ final class AppToolHub: ObservableObject {
     private static let recoveriesKey = "mengyu.mcp.autoRecoveries.v1"
     private static let lastStartedKey = "mengyu.mcp.lastStartedAt.v1"
     private static let lastErrorKey = "mengyu.mcp.lastError.v1"
+    private static let tailnetTokenlessKey = "mengyu.mcp.tailnetTokenless.v1"
+    private static let lastRemoteAtKey = "mengyu.mcp.lastRemoteAt.v1"
+    private static let lastRemoteSourceKey = "mengyu.mcp.lastRemoteSource.v1"
     private static let tokenAccount = "mcp.bearer.token"
 
     @Published var policy: ToolAccessPolicy {
@@ -422,6 +425,16 @@ final class AppToolHub: ObservableObject {
     @Published private(set) var autoRecoveries = 0
     @Published private(set) var activePort: UInt16 = 0
     @Published var lastServerError: String?
+    /// Tailnet 免令牌（默认关；仅 tailnet 地址段可免 Bearer，见 MCPAuthPolicy）。
+    @Published var tailnetTokenlessEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(tailnetTokenlessEnabled, forKey: Self.tailnetTokenlessKey)
+            UserDefaults.standard.synchronize()
+            AppLog.log("[MCP] Tailnet 免令牌=\(tailnetTokenlessEnabled ? "开" : "关")")
+        }
+    }
+    @Published private(set) var lastRemoteConnectionAt: Date?
+    @Published private(set) var lastRemoteSource: String?
     @Published private(set) var detectedAddresses: [MCPDetectedAddress] = []
     @Published private(set) var activityEntries: [ToolActivityEntry] = []
     @Published private(set) var proposals: [WriteProposal] = []
@@ -473,6 +486,10 @@ final class AppToolHub: ObservableObject {
         self.lastStartedAt = lastStartedTS > 0
             ? Date(timeIntervalSince1970: lastStartedTS) : nil
         self.lastServerError = UserDefaults.standard.string(forKey: Self.lastErrorKey)
+        self.tailnetTokenlessEnabled = UserDefaults.standard.bool(forKey: Self.tailnetTokenlessKey)
+        let remoteTS = UserDefaults.standard.double(forKey: Self.lastRemoteAtKey)
+        self.lastRemoteConnectionAt = remoteTS > 0 ? Date(timeIntervalSince1970: remoteTS) : nil
+        self.lastRemoteSource = UserDefaults.standard.string(forKey: Self.lastRemoteSourceKey)
         AppLog.log("[MCP] 冷启动期望状态=\(UserDefaults.standard.bool(forKey: Self.enabledKey) ? "开" : "关")，累计自动恢复 \(UserDefaults.standard.integer(forKey: Self.recoveriesKey)) 次")
         self.policyBox = LockedValue(initialPolicy)
         self.tokenBox = LockedValue(token)
@@ -688,8 +705,24 @@ final class AppToolHub: ObservableObject {
             port: port,
             bindScope: bindScope,
             tokenProvider: { tBox.get() },
+            tailnetTokenlessProvider: {
+                // 在任意队列读取期望值：UserDefaults 线程安全
+                UserDefaults.standard.bool(forKey: "mengyu.mcp.tailnetTokenless.v1")
+            },
             registry: registry
         )
+        srv.onRemoteConnection = { [weak self] source in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastRemoteConnectionAt = Date()
+                self.lastRemoteSource = source
+                UserDefaults.standard.set(
+                    self.lastRemoteConnectionAt!.timeIntervalSince1970,
+                    forKey: Self.lastRemoteAtKey)
+                UserDefaults.standard.set(source, forKey: Self.lastRemoteSourceKey)
+                AppLog.log("[MCP] 远程连接来源 \(source)")
+            }
+        }
         srv.onUnexpectedExit = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.serverEnabledDesired else { return }

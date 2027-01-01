@@ -1171,6 +1171,31 @@ do {
           && block.contains("受控写"))
 }
 
+// MCP 远程/Tailnet 免令牌判定
+do {
+    check("tailnet地址段判定", MCPAuthPolicy.isTailnet("100.100.1.2")
+          && !MCPAuthPolicy.isTailnet("192.168.1.2")
+          && !MCPAuthPolicy.isTailnet("100.200.1.2"))
+    check("免令牌默认关须令牌", !MCPAuthPolicy.isAuthorized(
+        peerIP: "100.100.1.2", authorization: nil, expectedToken: "tok",
+        tailnetTokenlessEnabled: false, bindScope: .lanAndTailscale))
+    check("免令牌开tailnet可免", MCPAuthPolicy.isAuthorized(
+        peerIP: "100.100.1.2", authorization: nil, expectedToken: "tok",
+        tailnetTokenlessEnabled: true, bindScope: .lanAndTailscale))
+    check("免令牌开局域网仍须令牌", !MCPAuthPolicy.isAuthorized(
+        peerIP: "192.168.1.9", authorization: nil, expectedToken: "tok",
+        tailnetTokenlessEnabled: true, bindScope: .lanAndTailscale))
+    check("免令牌开本机仍须令牌", !MCPAuthPolicy.isAuthorized(
+        peerIP: "127.0.0.1", authorization: nil, expectedToken: "tok",
+        tailnetTokenlessEnabled: true, bindScope: .lanAndTailscale))
+    check("仅本机监听免令牌不生效", !MCPAuthPolicy.isAuthorized(
+        peerIP: "100.100.1.2", authorization: nil, expectedToken: "tok",
+        tailnetTokenlessEnabled: true, bindScope: .loopbackOnly))
+    check("令牌正确放行", MCPAuthPolicy.isAuthorized(
+        peerIP: "192.168.1.9", authorization: "Bearer tok", expectedToken: "tok",
+        tailnetTokenlessEnabled: false, bindScope: .lanAndTailscale))
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
