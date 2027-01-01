@@ -19,6 +19,11 @@ struct ProxiesView: View {
     @State private var failedDelayNodes: Set<String> = []
     @State private var errorMessage: String?
     @ObservedObject private var latencyHistory = LatencyHistoryStore.shared
+    @ObservedObject private var nodeIcons = NodeIconStore.shared
+    @State private var detailSelection: NodeDetailSelection?
+    @State private var testingAll = false
+    @State private var testAllMessage: String?
+    @State private var recentlyTested: Set<String> = []
 
     private var filteredGroups: [ProxyGroupInfo] {
         let base = snapshot.groups.filter { group in
@@ -48,6 +53,18 @@ struct ProxiesView: View {
             .navigationTitle("代理")
             .toolbar {
                 if tunnel.status == .connected {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            Task { await runAllGroupsDelayTest() }
+                        } label: {
+                            if testingAll {
+                                ProgressView()
+                            } else {
+                                Label("测全部", systemImage: "bolt.fill")
+                            }
+                        }
+                        .disabled(testingAll || loading)
+                    }
                     ToolbarItem(placement: .primaryAction) {
                         Button {
                             Task { await refreshAll() }
@@ -100,6 +117,17 @@ struct ProxiesView: View {
                 .pickerStyle(.segmented)
             }
 
+            if testingAll {
+                Section {
+                    HStack(spacing: 8) {
+                        PulseDot(color: .accentColor)
+                        Text("正在测试节点").font(.subheadline.weight(.medium))
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+
             if let errorMessage {
                 Section {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -130,6 +158,36 @@ struct ProxiesView: View {
         .searchable(text: $searchText, prompt: "搜索策略组或节点")
         .refreshable {
             await refreshAll()
+        }
+        .overlay(alignment: .bottom) {
+            if testingAll || testAllMessage != nil {
+                HStack(spacing: 8) {
+                    if testingAll { PulseDot(color: .accentColor) }
+                    Text(testingAll ? "正在测试所有节点组…" : (testAllMessage ?? ""))
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.accentColor.opacity(0.35), lineWidth: 0.8))
+                .padding(.bottom, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: testingAll)
+        .animation(.easeInOut(duration: 0.25), value: testAllMessage)
+        .sheet(item: $detailSelection) { selection in
+            NodeDetailSheet(
+                groupName: selection.groupName,
+                nodeName: selection.nodeName,
+                protocolName: snapshot.nodesByName[selection.nodeName]?.type ?? "节点",
+                isSelected: snapshot.groups.first(where: { $0.name == selection.groupName })?.now == selection.nodeName,
+                isSelectable: snapshot.groups.first(where: { $0.name == selection.groupName })?.isSelectable ?? false,
+                delay: delayForNode(selection.nodeName),
+                isTesting: testingNodes.contains(selection.nodeName) || testingGroups.contains(selection.groupName),
+                onSelect: { Task { await selectNode(group: selection.groupName, node: selection.nodeName) } },
+                onTest: { Task { await runSingleNodeDelayTest(selection.nodeName) } }
+            )
+            .presentationDetents([.medium, .large])
         }
     }
 
@@ -232,57 +290,55 @@ struct ProxiesView: View {
         let isTestingNode = testingNodes.contains(nodeName) || testingGroups.contains(group.name)
 
         Button {
-            if group.isSelectable {
-                Task { await selectNode(group: group.name, node: nodeName) }
-            } else {
-                Task { await runSingleNodeDelayTest(nodeName) }
-            }
+            detailSelection = NodeDetailSelection(groupName: group.name, nodeName: nodeName)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 4) {
-                    Text(nodeName)
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 2)
-                    if isSelected {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 5) {
+                        NodeIconView(value: nodeIcons.icon(for: nodeName))
+                        Text(nodeName)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Text(node?.type ?? "节点")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                    if isTestingNode {
+                        Text("测速中…").font(.caption2).foregroundStyle(.secondary)
+                    } else if recentlyTested.contains(nodeName) {
+                        Text("已测速")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+                Spacer(minLength: 2)
+                VStack(alignment: .trailing, spacing: 4) {
+                    if isTestingNode {
+                        PulseDot(color: .accentColor)
+                    } else if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.footnote)
                             .foregroundStyle(Color.accentColor)
                     }
-                }
-                HStack {
-                    Text(node?.type ?? "节点")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if isTestingNode {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else if let delay {
+                    if let delay {
                         Text("\(delay) ms")
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundStyle(Self.delayColor(delay))
                     } else if isTimedOut {
-                        Text("超时")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.red)
+                        Text("超时").font(.caption2.weight(.medium)).foregroundStyle(.red)
                     } else {
-                        Text("—")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                        Text("—").font(.caption2).foregroundStyle(.tertiary)
                     }
-                }
-                if isTestingNode {
-                    HStack(spacing: 6) {
-                        PulseDot(color: .accentColor)
-                        Text("测速中…").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    .frame(height: 26, alignment: .leading)
-                } else {
-                    LatencySparkline(points: latencyHistory.points(for: nodeName))
+                    LatencySparkline(points: latencyHistory.points(for: nodeName),
+                                     height: 22, showPlaceholder: false)
+                        .frame(width: 58)
                 }
             }
             .padding(10)
@@ -298,6 +354,11 @@ struct ProxiesView: View {
         }
         .buttonStyle(PressBounceStyle())
         .contextMenu {
+            Button {
+                detailSelection = NodeDetailSelection(groupName: group.name, nodeName: nodeName)
+            } label: {
+                Label("节点详情", systemImage: "info.circle")
+            }
             if group.isSelectable {
                 Button {
                     Task { await selectNode(group: group.name, node: nodeName) }
@@ -394,6 +455,7 @@ struct ProxiesView: View {
                 liveDelays[name] = delay
                 failedDelayNodes.remove(name)
                 latencyHistory.record(node: name, delay: delay)
+                recentlyTested.insert(name)
             }
             if let group = snapshot.groups.first(where: { $0.name == groupName }) {
                 for member in group.all where result[member] == nil {
@@ -417,6 +479,7 @@ struct ProxiesView: View {
                 liveDelays[nodeName] = delay
                 failedDelayNodes.remove(nodeName)
                 latencyHistory.record(node: nodeName, delay: delay)
+                recentlyTested.insert(nodeName)
             } else {
                 liveDelays.removeValue(forKey: nodeName)
                 failedDelayNodes.insert(nodeName)
@@ -425,6 +488,193 @@ struct ProxiesView: View {
         } catch {
             liveDelays.removeValue(forKey: nodeName)
             failedDelayNodes.insert(nodeName)
+        }
+    }
+
+    private func runAllGroupsDelayTest() async {
+        guard !testingAll else { return }
+        let groups = filteredGroups
+        guard !groups.isEmpty else { return }
+        testingAll = true
+        testAllMessage = nil
+        AppLog.log("[代理] 一键测全部：\(groups.count) 个策略组")
+        for group in groups {
+            await runGroupDelayTest(group.name)
+        }
+        testingAll = false
+        testAllMessage = "测速完成：\(groups.count) 个策略组"
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        if !testingAll { testAllMessage = nil }
+    }
+}
+
+struct NodeDetailSelection: Identifiable {
+    let groupName: String
+    let nodeName: String
+    var id: String { groupName + "|" + nodeName }
+}
+
+/// 节点详情 sheet：真实延迟历史大曲线与统计，选择/单独测速/换图标。
+struct NodeDetailSheet: View {
+    let groupName: String
+    let nodeName: String
+    let protocolName: String
+    let isSelected: Bool
+    let isSelectable: Bool
+    let delay: Int?
+    let isTesting: Bool
+    var onSelect: () -> Void
+    var onTest: () -> Void
+
+    @ObservedObject private var latencyHistory = LatencyHistoryStore.shared
+    @ObservedObject private var nodeIcons = NodeIconStore.shared
+    @State private var showIconPicker = false
+    @Environment(\.dismiss) private var dismiss
+
+    private static let symbolChoices = ["bolt.fill", "globe", "paperplane.fill", "shield.fill",
+                                        "antenna.radiowaves.left.and.right", "wifi", "server.rack",
+                                        "location.fill", "star.fill", "heart.fill", "flame.fill", "leaf.fill"]
+    private static let emojiChoices = ["🚀", "🌏", "⚡", "🛡️", "📡", "🔥", "⭐", "🍀", "🐳", "🦊", "🌸", "🎮"]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 8) {
+                        NodeIconView(value: nodeIcons.icon(for: nodeName), size: 22)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(nodeName).font(.title3.weight(.semibold)).lineLimit(2)
+                            HStack(spacing: 6) {
+                                Text(protocolName)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                                Text("所属：\(groupName)").font(.caption).foregroundStyle(.secondary)
+                                if isSelected {
+                                    Label("当前选中", systemImage: "checkmark.circle.fill")
+                                        .font(.caption).foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                        Spacer()
+                        if isTesting { PulseDot(color: .accentColor) }
+                    }
+
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if let delay {
+                            Text("\(delay)").font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(DelayTier.color(delay))
+                            Text("ms").font(.headline).foregroundStyle(.secondary)
+                        } else {
+                            Text("暂无延迟").font(.title3.weight(.medium)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if isTesting {
+                            Text("测速中…").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+
+                    LatencyBigChart(points: latencyHistory.points(for: nodeName))
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 12))
+
+                    if let stats = latencyHistory.stats(for: nodeName) {
+                        Text("最近 \(stats.count) 次测速 · 最低 \(stats.min)ms · 平均 \(stats.avg)ms · 最高 \(stats.max)ms")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("暂无测速记录").font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    VStack(spacing: 10) {
+                        if isSelectable && !isSelected {
+                            Button {
+                                onSelect(); dismiss()
+                            } label: {
+                                Label("选择此节点", systemImage: "checkmark.circle").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        Button {
+                            onTest()
+                        } label: {
+                            Label(isTesting ? "测速中…" : "单独测速", systemImage: "bolt.horizontal")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isTesting)
+                        HStack(spacing: 10) {
+                            Button {
+                                showIconPicker = true
+                            } label: {
+                                Label("换图标", systemImage: "photo").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            Button(role: .destructive) {
+                                nodeIcons.setIcon(nil, for: nodeName)
+                            } label: {
+                                Label("恢复默认图标", systemImage: "arrow.uturn.backward").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(nodeIcons.icon(for: nodeName) == nil)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("节点详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showIconPicker) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text("符号").font(.headline)
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 14) {
+                                ForEach(Self.symbolChoices, id: \.self) { symbol in
+                                    Button {
+                                        nodeIcons.setIcon("sf:" + symbol, for: nodeName)
+                                        showIconPicker = false
+                                    } label: {
+                                        Image(systemName: symbol).font(.title2)
+                                            .frame(width: 44, height: 44)
+                                            .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                                    }
+                                    .buttonStyle(PressBounceStyle())
+                                }
+                            }
+                            Text("表情").font(.headline)
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 14) {
+                                ForEach(Self.emojiChoices, id: \.self) { emoji in
+                                    Button {
+                                        nodeIcons.setIcon("emoji:" + emoji, for: nodeName)
+                                        showIconPicker = false
+                                    } label: {
+                                        Text(emoji).font(.title2)
+                                            .frame(width: 44, height: 44)
+                                            .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                                    }
+                                    .buttonStyle(PressBounceStyle())
+                                }
+                            }
+                        }
+                        .padding(16)
+                    }
+                    .navigationTitle("选择图标")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { showIconPicker = false }
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
+            }
         }
     }
 }

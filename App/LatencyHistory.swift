@@ -46,7 +46,7 @@ enum DelayTier {
     }
 }
 
-private struct SparklineShape: Shape {
+struct SparklineShape: Shape {
     let points: [Int]
     func path(in rect: CGRect) -> Path {
         var path = Path()
@@ -131,6 +131,91 @@ struct LatencyTrendArrow: View {
             } else {
                 Image(systemName: "minus")
                     .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// 节点自定义图标：SF Symbol 或 emoji，落盘 UserDefaults，恢复默认即清除。
+@MainActor
+final class NodeIconStore: ObservableObject {
+    static let shared = NodeIconStore()
+    private static let key = "mengyu.nodeIcons.v1"
+    @Published private(set) var icons: [String: String] = [:]
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.key),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            icons = decoded
+        }
+    }
+    func icon(for node: String) -> String? { icons[node] }
+    func setIcon(_ value: String?, for node: String) {
+        if let value { icons[node] = value } else { icons.removeValue(forKey: node) }
+        if let data = try? JSONEncoder().encode(icons) {
+            UserDefaults.standard.set(data, forKey: Self.key)
+        }
+    }
+}
+
+/// 节点图标渲染：值形如 "sf:bolt.fill" 或 "emoji:🚀"，无自定义时不显示。
+struct NodeIconView: View {
+    let value: String?
+    var size: CGFloat = 15
+    var body: some View {
+        if let value {
+            if value.hasPrefix("sf:") {
+                Image(systemName: String(value.dropFirst(3)))
+                    .font(.system(size: size)).foregroundStyle(Color.accentColor)
+            } else if value.hasPrefix("emoji:") {
+                Text(String(value.dropFirst(6))).font(.system(size: size + 1))
+            }
+        }
+    }
+}
+
+extension LatencyHistoryStore {
+    /// 最近 24 次统计（真实历史，不足如实报次数）。
+    func stats(for node: String) -> (count: Int, min: Int, avg: Int, max: Int)? {
+        let list = points(for: node)
+        guard !list.isEmpty else { return nil }
+        return (list.count, list.min() ?? 0, list.reduce(0, +) / list.count, list.max() ?? 0)
+    }
+}
+
+/// 节点详情大曲线：面积填充主题色 + 分档色线条 + 数据点；不足 2 点显示占位。
+struct LatencyBigChart: View {
+    let points: [Int]
+    @State private var progress: CGFloat = 0
+    var body: some View {
+        MotionAware { motion, theme in
+            Group {
+                if points.count >= 2, let last = points.last {
+                    ZStack {
+                        SparklineShape(points: points)
+                            .fill(LinearGradient(colors: [theme.primary.opacity(0.28), theme.primary.opacity(0.03)],
+                                                 startPoint: .top, endPoint: .bottom))
+                        SparklineShape(points: points)
+                            .trim(from: 0, to: progress)
+                            .stroke(DelayTier.color(last),
+                                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+                    }
+                    .frame(height: 120)
+                    .onAppear {
+                        withAnimation(motion.anim(MotionToken.gentle)) { progress = 1 }
+                    }
+                    .onChange(of: points.count) { _, _ in
+                        progress = motion.active ? 0.55 : 1
+                        withAnimation(motion.anim(MotionToken.gentle)) { progress = 1 }
+                    }
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.title3).foregroundStyle(.tertiary)
+                        Text(points.isEmpty ? "暂无测速记录，测速后显示曲线" : "只有 1 次记录，再测一次成曲线")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 120)
+                }
             }
         }
     }
