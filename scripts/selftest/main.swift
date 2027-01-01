@@ -781,8 +781,8 @@ do {
     check("日志瘦身限长", AgentToolRegistry.slimLog(String(repeating: "普通行\n", count: 2000) + "[mitm] 失败行", limit: 4000).count <= 4100)
     var streamAcc = OpenAIClient.StreamAccumulator()
     streamAcc.feed("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\",\"content\":\"你\"}}]}")
-    streamAcc.feed("data: {\"choices\":[{\"delta\":{\"content\":\"好\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"get_logs\",\"arguments\":\"{\\\"source\\\":"}}]}}]}")
-    streamAcc.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"app\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}")
+    streamAcc.feed(#"data: {"choices":[{"delta":{"content":"好","tool_calls":[{"index":0,"id":"c1","function":{"name":"get_logs","arguments":"{\"source\":"}}]}}]}"#)
+    streamAcc.feed(#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"app\"}"}}],"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#)
     streamAcc.feed("data: [DONE]")
     let streamReply = streamAcc.reply()
     check("流式累积", streamReply.content == "你好" && streamReply.reasoning == "想"
