@@ -1054,7 +1054,7 @@ do {
           && !AgentLoopPolicy.shouldContinue(step: 1, cancelled: false, hasToolCalls: false))
     check("进度含步数与skill",
           AgentLoopPolicy.progressText(step: 3, action: "调用 get_logs", skillName: "连接故障排查")
-              .contains("第 3/28 步"))
+              .contains("第 3 步（目标 8 步内）"))
     let rules = AgentPrompt.hardRules
     check("提示词结论纪律",
           rules.contains("无握手失败原文证据不得断言证书绑定")

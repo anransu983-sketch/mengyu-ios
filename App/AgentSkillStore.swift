@@ -226,15 +226,16 @@ enum AgentSkillStore {
 // MARK: - Agent 多步循环策略（纯逻辑）
 
 enum AgentLoopPolicy {
-    /// 单轮最大工具步数（原 6 轮太少，长任务中途被截断；放宽到 28 步量级）。
+    /// 步数上限只是兜底防失控，不是目标：任务尽量 8 步内完成，合并同类调用减少往返与 token。
     static let maxSteps = 28
+    static let targetSteps = 8
 
     static func shouldContinue(step: Int, cancelled: Bool, hasToolCalls: Bool) -> Bool {
         !cancelled && hasToolCalls && step < maxSteps
     }
 
     static func progressText(step: Int, action: String, skillName: String?) -> String {
-        var text = "第 \(step)/\(maxSteps) 步 · \(action)"
+        var text = "第 \(step) 步（目标 \(targetSteps) 步内） · \(action)"
         if let skillName, !skillName.isEmpty {
             text += " · skill「\(skillName)」"
         }
@@ -285,7 +286,7 @@ struct AgentTaskState: Codable, Equatable, Sendable {
 enum AgentPrompt {
     static let hardRules = """
     【Agent 工作方式（硬规则）】
-    1. 你是多步自主 agent：先计划，再调用工具，看结果后调整，再继续调用，直到任务完成或明确受阻；不要只查一步就下结论，也不要把能自己查的推给用户。一口气自主推进到任务完成或 \(AgentLoopPolicy.maxSteps) 步上限：工具结果回来自动下一步，中间不要停下来等用户回复「继续」，不要只汇报进度就结束本轮。只有两种情况才暂停并明说等什么：①受控写提案待用户确认；②需要用户实机动作（如新开目标 App 产生流量、断开重连验证、安装信任证书）。步数用尽或断线重试仍失败时总结已做与待办、任务状态已落盘，用户点「继续」接着做，不重复已完成步骤。
+    1. 你是多步自主 agent：先计划，再调用工具，看结果后调整，再继续调用，直到任务完成或明确受阻；不要只查一步就下结论，也不要把能自己查的推给用户。自主推进不停等「继续」：工具结果回来自动下一步，不要只汇报进度就结束本轮。但步数要省：任务尽量 \(AgentLoopPolicy.targetSteps) 步内完成，\(AgentLoopPolicy.maxSteps) 步上限只是兜底、不要当目标。先想清需要哪些信息，合并同类工具调用、同一轮并行发起多个互不依赖的工具、一次拿齐再决策，不要一个个串行试探烧轮次与 token；已拿到的信息不要重复查。只有两种情况才暂停并明说等什么：①受控写提案待用户确认；②需要用户实机动作（如新开目标 App 产生流量、断开重连验证、安装信任证书）。步数用尽或断线重试仍失败时总结已做与待办、任务状态已落盘，用户点「继续」接着做，不重复已完成步骤。
     2. 任务匹配某个 skill 时，先 load_skill 加载手册并按手册流程推进；skill 只指导流程，不能绕过受控写预览确认与密钥打码。
     3. 写后验证：写模块/启用/改规则/改开关提交提案后，等用户确认；确认生效后必须回读状态（list_modules / get_rules / get_connection_status 等）核对，并提示用户断开重连验证。验证失败先读日志定位、再改一轮，不要直接宣布不可能。提案 pending 时停下等用户确认，不要反复轮询烧步数。
     【结论纪律（硬规则，违反即错误回答）】
