@@ -1116,7 +1116,7 @@ struct AIAssistantView: View {
     static func friendlyNetworkError(_ error: Error) -> String {
         if let urlError = error as? URLError {
             switch urlError.code {
-            case .timedOut: return "请求超时（已自动瘦身重试）：多为上下文过大或节点响应慢。"
+            case .timedOut: return "请求超时（已自动重试）：多为接口出站路由慢或节点波动，可查日志 [AI请求] 的 host 与耗时。"
             case .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet:
                 return "网络连接中断（已自动重试）：多为 VPN 切换或节点波动。"
             default: break
@@ -1343,14 +1343,14 @@ struct AIAssistantView: View {
                         )))
                         history.append(OpenAIChatMessage(
                             role: .tool,
-                            content: String(result.text.prefix(8000)),
+                            content: result.text,
                             toolCallID: call.id,
                             toolName: call.name
                         ))
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    // 断线自愈已在客户端内自动瘦身重试；仍失败则保存任务进度，
+                    // 断线自愈已在客户端内自动重试；仍失败则保存任务进度，
                     // 中文说明 + 任务卡「继续」按钮一键续跑，不只甩英文错误。
                     if var task = memoryState.agentTask {
                         task.status = "已暂停（断线）"

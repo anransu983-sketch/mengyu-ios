@@ -94,8 +94,8 @@ enum AIMemoryEngine {
     /// 每新增这么多条对话轮次自动整理一次长期记忆（避免频繁烧 token）。
     static let consolidateEveryTurns = 60
     /// 每轮请求最多带入的历史轮次与总字数（均衡版：记得住，又不把上下文撑爆）。
-    static let contextMaxTurns = 24
-    static let contextMaxChars = 20_000
+    static let contextMaxTurns = 60
+    static let contextMaxChars = 60_000
 
     static func cleaned(_ text: String, limit: Int = 20_000) -> String {
         let masked = SensitiveMasker.maskText(text)
@@ -220,22 +220,22 @@ enum AIMemoryEngine {
         guard state.retainEnabled else { return "" }
         var lines: [String] = []
         if !state.summary.isEmpty {
-            lines.append("【历史对话摘要】\n\(String(state.summary.prefix(1200)))")
+            lines.append("【历史对话摘要】\n\(String(state.summary.prefix(3000)))")
         }
         if state.memories.contains(where: { !$0.isInvalidated }) {
-            let recent = state.memories.filter { !$0.isInvalidated }.sorted { $0.updatedAt > $1.updatedAt }.prefix(40)
+            let recent = state.memories.filter { !$0.isInvalidated }.sorted { $0.updatedAt > $1.updatedAt }.prefix(120)
             let body = recent.map { "- [\($0.category)] \($0.text)" }.joined(separator: "\n")
-            lines.append("【长期记忆（用户偏好、已做决定、诊断结论；与当前请求冲突时以当前请求为准）】\n\(String(body.prefix(4000)))")
+            lines.append("【长期记忆（用户偏好、已做决定、诊断结论；与当前请求冲突时以当前请求为准）】\n\(String(body.prefix(12_000)))")
         }
         if state.ledger.contains(where: { !$0.isInvalidated }) {
             let fmt = DateFormatter()
             fmt.dateFormat = "MM-dd HH:mm"
-            let recent = state.ledger.filter { !$0.isInvalidated }.sorted { $0.updatedAt > $1.updatedAt }.prefix(12)
+            let recent = state.ledger.filter { !$0.isInvalidated }.sorted { $0.updatedAt > $1.updatedAt }.prefix(30)
             let body = recent.map { entry in
                 let repeatText = entry.repeatCount > 1 ? "（已重复 \(entry.repeatCount) 次）" : ""
                 return "- \(fmt.string(from: entry.updatedAt)) \(entry.toolName) \(entry.argsSummary) → \(entry.outcome)：\(entry.summary)\(repeatText)"
             }.joined(separator: "\n")
-            lines.append("【最近已做的工作台账】\n\(String(body.prefix(2000)))")
+            lines.append("【最近已做的工作台账】\n\(String(body.prefix(6000)))")
         }
         guard !lines.isEmpty else { return "" }
         lines.append("""

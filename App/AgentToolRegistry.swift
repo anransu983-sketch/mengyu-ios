@@ -440,7 +440,7 @@ final class AgentToolRegistry: @unchecked Sendable {
             description: "读取主 App 日志或隧道内核日志的最近若干行（开启脱敏时自动遮蔽凭据与订阅链接）。",
             scope: .logs,
             isWrite: false,
-            inputSchemaJSON: #"{"type":"object","properties":{"source":{"type":"string","enum":["app","tunnel","both"],"description":"日志来源，默认 both"},"max_lines":{"type":"integer","description":"每个来源最多返回行数，默认 40，上限 120；只回尾部关键行，总字数限 8000"}},"additionalProperties":false}"#
+            inputSchemaJSON: #"{"type":"object","properties":{"source":{"type":"string","enum":["app","tunnel","both"],"description":"日志来源，默认 both"},"max_lines":{"type":"integer","description":"每个来源最多返回行数，默认 80，上限 300；原文过长时用 offset 分段按需读取，不硬截断丢弃"},"offset":{"type":"integer","description":"从尾部往前跳过的行数，默认 0，分段读更早日志"}},"additionalProperties":false}"#
         ),
         AgentToolDefinition(
             name: "analyze_ad_traffic",
@@ -481,7 +481,7 @@ final class AgentToolRegistry: @unchecked Sendable {
             description: "读取最近的 MITM 抓包记录（[mitm] 日志：方法、URL、状态、字节、已应用改写、JSON 响应样本脱敏截断）。写去广告模块前先让用户打开目标 App 产生流量，再用本工具看真实接口与广告字段；改完启用后用本工具验证改写是否命中。",
             scope: .logs,
             isWrite: false,
-            inputSchemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回样本条数，默认 20，上限 50；同类失败只回汇总计数+少量样本"}},"additionalProperties":false}"#
+            inputSchemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回样本条数，默认 30，上限 100；同类失败做去重汇总计数，样本保留原文"}},"additionalProperties":false}"#
         ),
 
         // --- 受控写提案工具（5 个：全部必须经预览 + 用户手动确认才生效，绝不静默直写） ---
@@ -1534,19 +1534,10 @@ final class AgentToolRegistry: @unchecked Sendable {
 
         case "list_modules":
             let items = await dataSource.moduleSummaries()
-            let slim = items.map { item -> [String: Any] in
-                var row: [String: Any] = [:]
-                for (k, v) in item {
-                    if let s = v as? String { row[k] = String(s.prefix(300)) }
-                    else if let arr = v as? [String] { row[k] = Array(arr.prefix(20)) }
-                    else { row[k] = v }
-                }
-                return row
-            }
-            return ["count": slim.count, "modules": slim]
+            return ["count": items.count, "modules": items]
 
         case "get_mitm_capture":
-            let limit = clampInt(arguments["limit"], defaultValue: 20, min: 1, max: 50)
+            let limit = clampInt(arguments["limit"], defaultValue: 30, min: 1, max: 100)
             let logs = await dataSource.readLogs(source: "tunnel", maxLines: 400)
             let lines = logs.tunnelLog.split(separator: "\n").map(String.init)
                 .filter { $0.contains("[mitm]") }
@@ -1565,7 +1556,7 @@ final class AgentToolRegistry: @unchecked Sendable {
                 }
             }
             let hasYoutubei = lines.contains { $0.contains("youtubei") }
-            let trimmed = Array(samples.suffix(limit)).map { String($0.prefix(400)) }
+            let trimmed = Array(samples.suffix(limit)).map { String($0.prefix(600)) }
             var hint = "根据样本里的接口与广告字段写模块，启用后重连再用本工具验证改写命中。"
             if lines.isEmpty {
                 hint = "暂无抓包记录：先 list_modules 确认改包开关、CA、已启用模块与熔断状态，再提示用户新开目标 App 产生流量后重读，不要空转读日志。"
@@ -1733,17 +1724,18 @@ final class AgentToolRegistry: @unchecked Sendable {
 
         case "get_logs":
             let source = ((arguments["source"] as? String)?.lowercased()) ?? "both"
-            let maxLines = clampInt(arguments["max_lines"], defaultValue: 40, min: 1, max: 120)
-            let logs = await dataSource.readLogs(source: source, maxLines: maxLines)
+            let maxLines = clampInt(arguments["max_lines"], defaultValue: 80, min: 1, max: 300)
+            let offset = clampInt(arguments["offset"], defaultValue: 0, min: 0, max: 100000)
+            let logs = await dataSource.readLogs(source: source, maxLines: maxLines + offset)
             var dict: [String: Any] = ["source": source, "maxLines": maxLines,
-                                       "note": "只回尾部关键行并限总字数 8000，超限已截断"]
+                                       "note": "原文返回；过长时调大 max_lines 或用 offset 分段读取"]
             if source == "app" || source == "both" {
                 let raw = mask ? SensitiveMasker.maskText(logs.appLog) : logs.appLog
-                dict["appLog"] = Self.slimLog(raw, limit: 4000)
+                dict["appLog"] = Self.logSegment(raw, offset: offset, maxLines: maxLines)
             }
             if source == "tunnel" || source == "both" {
                 let raw = mask ? SensitiveMasker.maskText(logs.tunnelLog) : logs.tunnelLog
-                dict["tunnelLog"] = Self.slimLog(raw, limit: 4000)
+                dict["tunnelLog"] = Self.logSegment(raw, offset: offset, maxLines: maxLines)
             }
             return dict
 
@@ -1803,22 +1795,14 @@ final class AgentToolRegistry: @unchecked Sendable {
         return Swift.max(min, Swift.min(max, raw))
     }
 
-    /// 日志瘦身：保留尾部关键行（错误/改包/连接/熔断等）+ 最后若干行，总字数限额。
-    static func slimLog(_ text: String, limit: Int) -> String {
-        if text.count <= limit { return text }
-        let lines = text.split(separator: "\n").map(String.init)
-        let keywords = ["失败", "错误", "error", "[mitm]", "熔断", "[连接]", "[MCP]", "[变更]", "警告", "超限", "作废"]
-        var picked: [String] = []
-        var seen = Set<Int>()
-        for (idx, line) in lines.enumerated() where keywords.contains(where: { line.contains($0) }) {
-            picked.append(line); seen.insert(idx)
-        }
-        for (idx, line) in lines.enumerated().suffix(15) where !seen.contains(idx) {
-            picked.append(line)
-        }
-        var body = picked.suffix(60).joined(separator: "\n")
-        if body.count > limit { body = String(body.suffix(limit)) }
-        return "（日志已瘦身：原文 \(text.count) 字，只回尾部关键行）\n" + body
+    /// 日志分段读取：offset 为从尾部往前跳过的行数，原文返回不硬截断。
+    static func logSegment(_ text: String, offset: Int, maxLines: Int) -> String {
+        let lines = text.split(separator: "
+", omittingEmptySubsequences: false).map(String.init)
+        let end = max(0, lines.count - offset)
+        let start = max(0, end - maxLines)
+        return lines[start..<end].joined(separator: "
+")
     }
 
     /// 抓包失败归类键：去掉时间戳与具体子域名，同一类失败合并计数。

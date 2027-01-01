@@ -286,11 +286,11 @@ enum OpenAIClient {
             }
         }
         // VPN 断开重连会杀掉在途请求（network connection was lost）/上下文过大响应慢超时：
-        // 自动重试本步（最多 2 次），重试时换瘦身上下文（截工具结果、只留系统+最近若干条），
+        // 自动重试本步（最多 2 次），上下文不截断（用户明确不要限额），靠流式+连接复用降断线，
         // 不把断线当一轮结束。
         var lastError: Error?
         for attempt in 0..<3 {
-            let attemptMessages = attempt == 0 ? effectiveMessages : Self.slimmed(effectiveMessages)
+            let attemptMessages = effectiveMessages
             let bodyData = try buildChatRequestBody(
                 model: cleanModel, messages: attemptMessages, tools: tools,
                 temperature: temperature, stream: true)
@@ -333,23 +333,6 @@ enum OpenAIClient {
             }
         }
         throw lastError ?? OpenAIClientError.invalidBaseURL
-    }
-
-    /// 重试用瘦身上下文：系统消息截断、工具结果截 1500 字、只留最近 14 条非系统消息。
-    static func slimmed(_ messages: [OpenAIChatMessage]) -> [OpenAIChatMessage] {
-        let system = messages.filter { $0.role == .system }.prefix(2).map { m -> OpenAIChatMessage in
-            var c = m; c.content = String((m.content ?? "").prefix(6000)); c.imageDataURLs = []; return c
-        }
-        let rest = messages.filter { $0.role != .system }.suffix(14).map { m -> OpenAIChatMessage in
-            var c = m
-            let limit = m.role == .tool ? 1500 : 4000
-            if let content = m.content, content.count > limit {
-                c.content = String(content.prefix(limit)) + "…（重试瘦身已截断）"
-            }
-            c.imageDataURLs = []
-            return c
-        }
-        return Array(system) + Array(rest)
     }
 
     /// 按服务商真实接口查询服务端余额（支持 DeepSeek / OpenRouter / 硅基流动 / 常见中转计费接口，不支持时如实说明）。

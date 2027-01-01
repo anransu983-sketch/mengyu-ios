@@ -777,8 +777,8 @@ do {
     check("整理响应解析", parsed.summary == "阶段摘要" && parsed.memories.count == 1)
     var manyTurns = AIMemoryState()
     manyTurns.turns = (0..<100).map { AIPersistedTurn(role: "user", content: "第\($0)条") }
-    check("上下文轮次上限", AIMemoryEngine.recentTurnsForContext(manyTurns.turns).count == 24)
-    check("日志瘦身限长", AgentToolRegistry.slimLog(String(repeating: "普通行\n", count: 2000) + "[mitm] 失败行", limit: 4000).count <= 4100)
+    check("上下文轮次上限", AIMemoryEngine.recentTurnsForContext(manyTurns.turns).count == 60)
+    check("日志分段读取", AgentToolRegistry.logSegment("a\nb\nc\nd", offset: 1, maxLines: 2) == "b\nc")
     var streamAcc = OpenAIClient.StreamAccumulator()
     streamAcc.feed("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\",\"content\":\"你\"}}]}")
     streamAcc.feed(#"data: {"choices":[{"delta":{"content":"好","tool_calls":[{"index":0,"id":"c1","function":{"name":"get_logs","arguments":"{\"source\":"}}]}}]}"#)
