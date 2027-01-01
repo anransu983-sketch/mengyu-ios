@@ -2,7 +2,7 @@ import SwiftUI
 // MARK: - Skill 管理页（内置 + 用户自定义）
 
 struct AgentSkillSheet: View {
-    @Environment(\\.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
     @State private var userSkills: [AgentSkill] = AgentSkillStore.loadUserSkills()
     @State private var editing: AgentSkill?
     @State private var showingNew = false
@@ -94,7 +94,7 @@ struct AgentSkillSheet: View {
 struct AgentSkillEditorView: View {
     let skill: AgentSkill?
     let onSave: (AgentSkill) -> Void
-    @Environment(\\.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var trigger = ""
     @State private var bodyText = ""
