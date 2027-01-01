@@ -999,6 +999,28 @@ do {
     check("坏载荷解码失败可见", ModulePayloadCodec.decode("{\"v\":2,\"data\":\"@@@\"}") == nil)
 }
 
+
+// DeepSeek 多币种余额：CNY 9.38 + USD 0.00 应取 CNY，不误报 0.00 USD
+do {
+    let sample = """
+    {"is_available":true,"balance_infos":[
+      {"currency":"USD","total_balance":"0.00","granted_balance":"0.00","topped_up_balance":"0.00"},
+      {"currency":"CNY","total_balance":"9.38","granted_balance":"0.00","topped_up_balance":"9.38"}]}
+    """
+    let quota = try? OpenAIClient.decodeDeepSeekBalance(Data(sample.utf8))
+    check("DeepSeek多币种取非零CNY", quota?.currency == "CNY"
+          && abs((quota?.remainingBalance ?? -1) - 9.38) < 0.001
+          && quota?.summaryText.contains("9.38 CNY") == true,
+          "\(String(describing: quota))")
+    let zeroSample = """
+    {"balance_infos":[{"currency":"USD","total_balance":"0.00"},
+                      {"currency":"CNY","total_balance":"0.00"}]}
+    """
+    let zeroQuota = try? OpenAIClient.decodeDeepSeekBalance(Data(zeroSample.utf8))
+    check("DeepSeek全零取CNY", zeroQuota?.currency == "CNY"
+          && zeroQuota?.remainingBalance == 0)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

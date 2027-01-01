@@ -522,10 +522,23 @@ enum OpenAIClient {
     static func decodeDeepSeekBalance(_ data: Data) throws -> OpenAIQuotaInfo {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let infos = root["balance_infos"] as? [[String: Any]],
-              let first = infos.first else {
+              !infos.isEmpty else {
             throw OpenAIClientError.invalidResponse("DeepSeek 余额响应缺少 balance_infos")
         }
-        let currency = first["currency"] as? String ?? "CNY"
+        // balance_infos 含多币种条目（如 CNY 有余额、USD 为 0.00）：
+        // 优先取非零余额条目（同为非零优先 CNY），避免取到 0.00 USD 误报低余额。
+        let entries = infos.map { info in
+            (info: info,
+             currency: info["currency"] as? String ?? "CNY",
+             total: doubleValue(info["total_balance"]) ?? 0)
+        }
+        let nonzero = entries.filter { $0.total > 0 }
+        let chosen = nonzero.max { a, b in
+            if a.total != b.total { return a.total < b.total }
+            return a.currency != "CNY" && b.currency == "CNY"
+        } ?? entries.first { $0.currency == "CNY" } ?? entries[0]
+        let first = chosen.info
+        let currency = chosen.currency
         let total = doubleValue(first["total_balance"])
         let granted = doubleValue(first["granted_balance"])
         let topped = doubleValue(first["topped_up_balance"])
@@ -533,6 +546,9 @@ enum OpenAIClient {
         if let total { parts.append(String(format: "总余额 %.2f %@", total, currency)) }
         if let topped, topped > 0 { parts.append(String(format: "充值 %.2f", topped)) }
         if let granted, granted > 0 { parts.append(String(format: "赠送 %.2f", granted)) }
+        for entry in nonzero where entry.currency != currency {
+            parts.append(String(format: "另有 %.2f %@", entry.total, entry.currency))
+        }
         return OpenAIQuotaInfo(
             providerLabel: "DeepSeek",
             currency: currency,
