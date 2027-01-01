@@ -204,6 +204,7 @@ struct ModulesView: View {
                 Text("点模块查看/编辑全文。AI 助手写的模块先以未启用草稿保存，你确认或明确要求自动化后才启用；停用开关即时标记，断开重连后生效。链接导入的是远程模块，启动时自动检查更新，也可手动点更新，更新后断开重连生效。")
             }
         }
+        .mengyuAnimated(store.modules.count)
         .navigationTitle("模块与改包")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { store.reload() }
@@ -288,6 +289,8 @@ struct ModuleEditorView: View {
                 }
             }
             .navigationTitle(existing?.name ?? "新建模块")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

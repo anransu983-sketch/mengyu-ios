@@ -132,6 +132,7 @@ struct ProfilesView: View {
                     }
                 }
             }
+            .mengyuAnimated(store.profiles.count)
             .navigationTitle("配置")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -396,6 +397,8 @@ struct ProfileEditorView: View {
                 }
             }
             .navigationTitle(isCreating ? "新建配置" : "编辑配置")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

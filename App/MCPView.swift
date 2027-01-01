@@ -380,7 +380,10 @@ struct MCPView: View {
                 }
             }
         }
+        .mengyuAnimated(hub.pendingProposals.count)
         .navigationTitle("MCP 服务")
+        .mengyuEntrance()
+        .mengyuTint()
         .onAppear {
             portText = String(hub.port)
             hub.refreshDetectedAddresses()

@@ -325,3 +325,92 @@ extension View {
         }
     }
 }
+
+// MARK: - 子页通用组件（空状态/加载/反馈/列表过渡）
+
+/// 空状态专属动画：主题玻璃图标轻量弹跳入场 + 文案淡入。
+struct MengyuEmptyState: View {
+    let title: String
+    let systemImage: String
+    var description: String? = nil
+    @State private var dropped = false
+    var body: some View {
+        MotionAware { motion, theme in
+            VStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(theme.gradient)
+                    .frame(width: 76, height: 76)
+                    .mengyuGlass()
+                    .offset(y: dropped || !motion.active ? 0 : -16)
+                    .scaleEffect(dropped || !motion.active ? 1 : 0.75)
+                    .onAppear {
+                        withAnimation(motion.anim(MotionToken.bouncy)) { dropped = true }
+                    }
+                Text(title).font(.headline)
+                if let description {
+                    Text(description)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 28)
+            .padding(.horizontal, 24)
+            .mengyuEntrance()
+        }
+    }
+}
+
+/// 加载行：点阵波浪替代转圈（降级时 DotWaveLoader 内部回退 ProgressView）。
+struct MengyuLoadingRow: View {
+    let text: String
+    var body: some View {
+        MotionAware { motion, theme in
+            HStack(spacing: 10) {
+                DotWaveLoader(theme: theme, motion: motion)
+                Text(text).foregroundStyle(.secondary)
+            }
+            .mengyuEntrance()
+        }
+    }
+}
+
+private struct FeedbackModifier: ViewModifier {
+    let isError: Bool
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background((isError ? Color.red : Color.green).opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .mengyuEntrance()
+    }
+}
+
+private struct AnimatedValueModifier<Value: Equatable>: ViewModifier {
+    let value: Value
+    func body(content: Content) -> some View {
+        MotionAware { motion, _ in
+            content.animation(motion.anim(MotionToken.gentle), value: value)
+        }
+    }
+}
+
+extension View {
+    /// 成功/失败反馈横幅质感（底色 + 弹性入场）。
+    func mengyuFeedback(isError: Bool) -> some View {
+        modifier(FeedbackModifier(isError: isError))
+    }
+    /// 列表增删/分段切换过渡动画（尊重动效开关与减弱动态效果）。
+    func mengyuAnimated<Value: Equatable>(_ value: Value) -> some View {
+        modifier(AnimatedValueModifier(value: value))
+    }
+    /// 列表行增删过渡。
+    func mengyuRowTransition() -> some View {
+        transition(.asymmetric(
+            insertion: .move(edge: .top).combined(with: .opacity),
+            removal: .opacity))
+    }
+}

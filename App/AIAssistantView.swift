@@ -1415,7 +1415,7 @@ struct AIMemorySheet: View {
                         onConsolidate()
                     } label: {
                         if consolidating {
-                            HStack { ProgressView().controlSize(.small); Text("正在整理记忆…") }
+                            MengyuLoadingRow(text: "正在整理记忆…")
                         } else {
                             Label("立即整理记忆", systemImage: "brain.head.profile")
                         }
@@ -1482,7 +1482,10 @@ struct AIMemorySheet: View {
                     }
                 }
             }
+            .mengyuAnimated(state.memories.count)
             .navigationTitle("AI 记忆")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1626,7 +1629,10 @@ struct AIProviderListSheet: View {
                     Text("API Key 仅保存在本机 Keychain，默认打码显示，不进日志、不进备份导出。")
                 }
             }
+            .mengyuAnimated(store.profiles.count)
             .navigationTitle("AI 助手档案")
+            .mengyuEntrance()
+            .mengyuTint()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -2040,6 +2046,8 @@ struct AIProviderEditorView: View {
                 }
             }
             .navigationTitle(existing == nil ? "新增 API 档案" : "编辑 API 档案")
+            .mengyuEntrance()
+            .mengyuTint()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }

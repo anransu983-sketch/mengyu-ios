@@ -39,7 +39,12 @@ struct MengYuWidgetView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: entry.running ? "shield.fill" : "shield.slash")
-                    .foregroundStyle(entry.running ? .green : .secondary)
+                    .foregroundStyle(entry.running
+                        ? AnyShapeStyle(LinearGradient(
+                            colors: [Color(hue: 0.60, saturation: 0.45, brightness: 1.0),
+                                     Color(hue: 0.60, saturation: 0.85, brightness: 0.62)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                        : AnyShapeStyle(Color.secondary))
                 Text("梦屿").font(.headline)
             }
             Text(entry.running ? "已连接" : "未连接")
@@ -53,7 +58,15 @@ struct MengYuWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .containerBackground(.background, for: .widget)
+        .containerBackground(for: .widget) {
+            ZStack {
+                Color(.systemBackground)
+                LinearGradient(
+                    colors: [Color(hue: 0.60, saturation: 0.55, brightness: 0.95).opacity(0.28),
+                             Color(hue: 0.60, saturation: 0.85, brightness: 0.62).opacity(0.10)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
         .widgetURL(URL(string: "mengyu://home"))
     }
 }

@@ -343,11 +343,8 @@ struct ConnectionsAnalyticsView: View {
     var body: some View {
         Group {
             if tunnel.status != .connected {
-                ContentUnavailableView(
-                    "隧道未连接",
-                    systemImage: "chart.bar.xaxis",
-                    description: Text("连接 VPN 后可查看实时速率、活跃连接与出口流量分布。")
-                )
+                MengyuEmptyState(title: "隧道未连接", systemImage: "chart.bar.xaxis",
+                                 description: "连接 VPN 后可查看实时速率、活跃连接与出口流量分布。")
             } else {
                 List {
                     Section("实时概览") {
@@ -355,7 +352,7 @@ struct ConnectionsAnalyticsView: View {
                             metricBox(
                                 title: "下载速率",
                                 value: ClashAPIClient.formatSpeed(traffic?.down ?? 0),
-                                color: .green
+                                color: .accentColor
                             )
                             Divider()
                             metricBox(
@@ -395,6 +392,7 @@ struct ConnectionsAnalyticsView: View {
                             Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                                 .font(.footnote)
                                 .foregroundStyle(.red)
+                                .mengyuFeedback(isError: true)
                         }
                     }
 
@@ -411,8 +409,8 @@ struct ConnectionsAnalyticsView: View {
                     if segment == 0 {
                         if filteredConnections.isEmpty {
                             Section {
-                                Text(searchText.isEmpty ? "当前暂无活跃连接" : "没有匹配的活跃连接")
-                                    .foregroundStyle(.secondary)
+                                MengyuEmptyState(title: searchText.isEmpty ? "当前暂无活跃连接" : "没有匹配的活跃连接",
+                                                 systemImage: "waveform.path.ecg")
                             }
                         } else {
                             Section("连接列表（左滑可单条断开）") {
@@ -462,7 +460,7 @@ struct ConnectionsAnalyticsView: View {
                     } else {
                         Section("按最终出口聚合") {
                             if outboundStats.isEmpty {
-                                Text("暂无活跃连接数据").foregroundStyle(.secondary)
+                                MengyuEmptyState(title: "暂无活跃连接数据", systemImage: "chart.pie")
                             } else {
                                 ForEach(outboundStats) { item in
                                     HStack {
@@ -483,7 +481,7 @@ struct ConnectionsAnalyticsView: View {
 
                         Section("活跃域名流量 Top 25") {
                             if hostStats.isEmpty {
-                                Text("暂无活跃连接数据").foregroundStyle(.secondary)
+                                MengyuEmptyState(title: "暂无活跃连接数据", systemImage: "chart.pie")
                             } else {
                                 ForEach(hostStats) { item in
                                     HStack {
@@ -509,7 +507,11 @@ struct ConnectionsAnalyticsView: View {
                 .refreshable { await pollOnce() }
             }
         }
+        .mengyuAnimated(segment)
+        .mengyuAnimated(snapshot.connections.count)
         .navigationTitle("流量与连接分析")
+        .mengyuEntrance()
+        .mengyuTint()
         .toolbar {
             if tunnel.status == .connected {
                 ToolbarItem(placement: .primaryAction) {
@@ -615,11 +617,8 @@ struct RulesView: View {
     var body: some View {
         Group {
             if tunnel.status != .connected {
-                ContentUnavailableView(
-                    "隧道未连接",
-                    systemImage: "list.bullet.rectangle",
-                    description: Text("连接 VPN 后可查看当前内核生效的分流规则与真实命中次数。")
-                )
+                MengyuEmptyState(title: "隧道未连接", systemImage: "list.bullet.rectangle",
+                                 description: "连接 VPN 后可查看当前内核生效的分流规则与真实命中次数。")
             } else {
                 List {
                     Section {
@@ -637,6 +636,7 @@ struct RulesView: View {
                             Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                                 .font(.footnote)
                                 .foregroundStyle(.red)
+                                .mengyuFeedback(isError: true)
                         }
                     }
 
@@ -644,11 +644,10 @@ struct RulesView: View {
                         Section {
                             if loading {
                                 HStack(spacing: 10) {
-                                    ProgressView()
-                                    Text("正在读取规则…").foregroundStyle(.secondary)
+                                    MengyuLoadingRow(text: "正在读取规则…")
                                 }
                             } else {
-                                Text(segment == 0 ? "本次连接还没有规则命中记录，浏览网页后刷新" : "没有匹配的规则")
+                                MengyuEmptyState(title: segment == 0 ? "还没有规则命中记录" : "没有匹配的规则", systemImage: "list.bullet.rectangle", description: segment == 0 ? "浏览网页后刷新即可看到命中排行。" : nil)
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -696,7 +695,11 @@ struct RulesView: View {
                 .refreshable { await reload() }
             }
         }
+        .mengyuAnimated(segment)
+        .mengyuAnimated(hitRules.count)
         .navigationTitle("规则与命中")
+        .mengyuEntrance()
+        .mengyuTint()
         .toolbar {
             if tunnel.status == .connected {
                 ToolbarItem(placement: .primaryAction) {
@@ -796,6 +799,7 @@ struct RuleMatchToolView: View {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(.red)
+                                .mengyuFeedback(isError: true)
                 }
             }
 
@@ -829,7 +833,11 @@ struct RuleMatchToolView: View {
                 }
             }
         }
+        .mengyuAnimated(busy)
+        .mengyuAnimated(result != nil)
         .navigationTitle("规则诊断")
+        .mengyuEntrance()
+        .mengyuTint()
     }
 
     private func runMatch() async {
@@ -918,6 +926,7 @@ struct DNSToolView: View {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(.red)
+                                .mengyuFeedback(isError: true)
                 }
             }
 
@@ -971,7 +980,11 @@ struct DNSToolView: View {
                 }
             }
         }
+        .mengyuAnimated(busy)
+        .mengyuAnimated(explain != nil)
         .navigationTitle("DNS 查询与追踪")
+        .mengyuEntrance()
+        .mengyuTint()
     }
 
     private func runLookup() async {

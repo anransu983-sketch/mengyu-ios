@@ -73,13 +73,12 @@ struct ProxiesView: View {
     }
 
     private var disconnectedPlaceholder: some View {
-        ContentUnavailableView {
-            Label("隧道未连接", systemImage: "bolt.slash")
-        } description: {
-            Text("连接 VPN 后即可查看内核实时策略组、切换节点并测速。")
-        } actions: {
+        VStack(spacing: 4) {
+            MengyuEmptyState(title: "隧道未连接", systemImage: "bolt.slash",
+                             description: "连接 VPN 后即可查看内核实时策略组、切换节点并测速。")
             Button("去首页连接") { onGoHome() }
                 .buttonStyle(.borderedProminent)
+                .mengyuEntrance(delay: 0.08)
         }
     }
 

@@ -623,6 +623,8 @@ struct ImportView: View {
                 }
             }
             .navigationTitle("导入配置")
+            .mengyuEntrance()
+            .mengyuTint()
             .onChange(of: store.importSuccessCount) { _, _ in
                 // 导入成功自动关闭导入页，配置页与主页显示结果
                 dismiss()
@@ -681,7 +683,7 @@ struct LogView: View {
             .pickerStyle(.segmented)
             .padding()
             ScrollView {
-                Text(currentText.isEmpty ? "暂无日志" : currentText)
+                Group { if currentText.isEmpty { MengyuEmptyState(title: "暂无日志", systemImage: "doc.text") } else { Text(currentText) } }
                     .font(.system(.caption, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
@@ -689,6 +691,8 @@ struct LogView: View {
             }
         }
         .navigationTitle("运行日志")
+        .mengyuEntrance()
+        .mengyuTint()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {

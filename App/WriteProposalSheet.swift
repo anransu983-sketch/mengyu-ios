@@ -117,6 +117,8 @@ struct WriteProposalConfirmSheet: View {
                 }
             }
             .navigationTitle("确认受控变更")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

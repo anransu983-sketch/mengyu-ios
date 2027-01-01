@@ -11,6 +11,8 @@ struct MengYuApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .buttonStyle(PressBounceStyle())
+                .mengyuTint()
         }
     }
 }

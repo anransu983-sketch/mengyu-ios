@@ -54,7 +54,10 @@ struct AgentSkillSheet: View {
                     Text("上下文只注入已启用 skill 的名称与触发说明，正文按任务自动选用或 load_skill 加载。skill 只指导流程，不得绕过受控写确认与密钥打码；手册不要写真实凭据。点自定义 skill 可编辑，内置可停用不可删。")
                 }
             }
+            .mengyuAnimated(allSkills.count)
             .navigationTitle("Skill")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -117,6 +120,8 @@ struct AgentSkillEditorView: View {
                 }
             }
             .navigationTitle(skill == nil ? "新增 Skill" : "编辑 Skill")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -181,6 +186,8 @@ struct AgentPersonaSheet: View {
                 }
             }
             .navigationTitle("人格档案")
+            .mengyuEntrance()
+            .mengyuTint()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
