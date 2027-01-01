@@ -16,6 +16,13 @@ struct ContentView: View {
     @State private var editingActiveProfile: ConfigProfile?
     @State private var activeShortcutTool: MengYuTool?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(MotionPrefs.enabledKey) private var motionEnabled = true
+    @AppStorage(MotionPrefs.themeKey) private var themeID = MengYuTheme.ocean.rawValue
+    @Namespace private var tabIndicator
+
+    private var theme: MengYuTheme { MengYuTheme(rawValue: themeID) ?? .ocean }
+    private var motion: MotionEnv { MotionEnv(enabled: motionEnabled, reduceMotion: reduceMotion) }
 
     @State private var homeMode: ProxyMode = .rule
     @State private var homeTraffic: TrafficSnapshot?
@@ -49,6 +56,9 @@ struct ContentView: View {
                 }
                 .tag(3)
         }
+        .tint(theme.primary)
+        .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge: .bottom) { customTabBar }
         .overlay(alignment: .top) {
             if let notice = toolHub.latestNotice {
                 ChangeNoticeBanner(
@@ -117,14 +127,50 @@ struct ContentView: View {
         }
     }
 
+    private var customTabBar: some View {
+        let items: [(Int, String, String)] = [
+            (0, "首页", "house.fill"), (1, "代理", "square.grid.2x2"),
+            (2, "工具", "briefcase.fill"), (3, "配置", "slider.horizontal.3")
+        ]
+        return HStack(spacing: 4) {
+            ForEach(items, id: \.0) { item in
+                Button {
+                    withAnimation(motion.anim(MotionToken.snappy)) { selectedTab = item.0 }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: item.2)
+                            .font(.system(size: 19, weight: .semibold))
+                            .symbolEffect(.bounce, value: selectedTab == item.0)
+                        Text(item.1).font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(selectedTab == item.0 ? theme.primary : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background {
+                        if selectedTab == item.0 {
+                            Capsule()
+                                .fill(theme.primary.opacity(0.14))
+                                .matchedGeometryEffect(id: "tabIndicator", in: tabIndicator)
+                        }
+                    }
+                }
+                .buttonStyle(SpringPressStyle(motion: motion))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .background(.ultraThinMaterial)
+    }
+
     private var homeTab: some View {
         NavigationStack {
             List {
                 Section {
                     HStack(spacing: 12) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 10, height: 10)
+                        MorphingStatusIcon(
+                            state: tunnel.status == .connected ? .on
+                                : (tunnel.isOn ? .connecting : .off),
+                            theme: theme, motion: motion)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
                                 Text(statusText)
@@ -144,6 +190,9 @@ struct ContentView: View {
                                 Text("内核：\(tunnel.coreVersion)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                            }
+                            if tunnel.isOn && tunnel.status != .connected {
+                                DotWaveLoader(theme: theme, motion: motion)
                             }
                         }
                         Spacer()
@@ -166,6 +215,12 @@ struct ContentView: View {
                         .labelsHidden()
                     }
                     .padding(.vertical, 4)
+                    .padding(.horizontal, 4)
+                    .glassCard(theme: theme,
+                               breathing: tunnel.isOn && tunnel.status != .connected,
+                               motion: motion)
+                    .listRowBackground(Color.clear)
+                    .bounceIn(motion: motion)
 
                     if tunnel.status == .connected {
                         Picker("出站模式", selection: Binding(
@@ -186,8 +241,14 @@ struct ContentView: View {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
                     if let message = store.message {
-                        Label(message, systemImage: store.messageIsError
-                              ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        HStack(spacing: 8) {
+                            if store.messageIsError {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                            } else {
+                                SuccessBounce(theme: theme, motion: motion)
+                            }
+                            Text(message)
+                        }
                             .font(.subheadline.bold())
                             .foregroundStyle(store.messageIsError ? .red : .green)
                             .padding(10)
@@ -210,7 +271,7 @@ struct ContentView: View {
                                             .foregroundStyle(.secondary)
                                         Text(ClashAPIClient.formatSpeed(homeTraffic?.down ?? 0))
                                             .font(.subheadline.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(.green)
+                                            .foregroundStyle(theme.derived(0))
                                         Text("累计 \(ClashAPIClient.formatBytes(homeTraffic?.downTotal ?? 0))")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -222,7 +283,7 @@ struct ContentView: View {
                                             .foregroundStyle(.secondary)
                                         Text(ClashAPIClient.formatSpeed(homeTraffic?.up ?? 0))
                                             .font(.subheadline.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(.blue)
+                                            .foregroundStyle(theme.derived(2))
                                         Text("累计 \(ClashAPIClient.formatBytes(homeTraffic?.upTotal ?? 0))")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -308,9 +369,10 @@ struct ContentView: View {
                                         in: RoundedRectangle(cornerRadius: 10)
                                     )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SpringPressStyle(motion: motion))
                             }
                         }
+                        .bounceIn(motion: motion, delay: 0.05)
                         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                         .listRowBackground(Color.clear)
                     } header: {
@@ -371,6 +433,22 @@ struct ContentView: View {
                     LabeledContent("本地控制器", value: "127.0.0.1:\(SharedState.controllerPort)")
                     LabeledContent("回流地址", value: SharedState.loopbackAddress)
                     Text("回环开关在下次连接 VPN 时生效。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("界面") {
+                    Toggle("界面动效", isOn: $motionEnabled)
+                    Picker("主题色", selection: $themeID) {
+                        ForEach(MengYuTheme.allCases) { item in
+                            HStack(spacing: 8) {
+                                Circle().fill(item.primary).frame(width: 14, height: 14)
+                                Text(item.title)
+                            }
+                            .tag(item.rawValue)
+                        }
+                    }
+                    Text("动效遵循系统「减弱动态效果」设置，开启时自动降级为淡入淡出。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

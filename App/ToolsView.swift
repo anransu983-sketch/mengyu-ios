@@ -157,6 +157,12 @@ struct ToolsView: View {
 
     @State private var searchText = ""
     @State private var selectedCategory: MengYuToolCategory = .all
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(MotionPrefs.enabledKey) private var motionEnabled = true
+    @AppStorage(MotionPrefs.themeKey) private var themeID = MengYuTheme.ocean.rawValue
+    @Namespace private var chipIndicator
+    private var theme: MengYuTheme { MengYuTheme(rawValue: themeID) ?? .ocean }
+    private var motion: MotionEnv { MotionEnv(enabled: motionEnabled, reduceMotion: reduceMotion) }
 
     private var visibleTools: [MengYuTool] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -182,23 +188,28 @@ struct ToolsView: View {
                         HStack(spacing: 8) {
                             ForEach(MengYuToolCategory.allCases) { category in
                                 Button {
-                                    selectedCategory = category
+                                    withAnimation(motion.anim(MotionToken.snappy)) {
+                                        selectedCategory = category
+                                    }
                                 } label: {
                                     Text(category.rawValue)
                                         .font(.subheadline.weight(.medium))
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 6)
-                                        .background(
-                                            selectedCategory == category
-                                                ? Color.accentColor
-                                                : Color(.secondarySystemGroupedBackground),
-                                            in: Capsule()
-                                        )
+                                        .background {
+                                            if selectedCategory == category {
+                                                Capsule().fill(theme.primary)
+                                                    .matchedGeometryEffect(
+                                                        id: "chipIndicator", in: chipIndicator)
+                                            } else {
+                                                Capsule().fill(Color(.secondarySystemGroupedBackground))
+                                            }
+                                        }
                                         .foregroundStyle(
                                             selectedCategory == category ? .white : .primary
                                         )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SpringPressStyle(motion: motion))
                             }
                         }
                         .padding(.vertical, 2)

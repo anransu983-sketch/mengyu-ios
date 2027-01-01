@@ -1,0 +1,243 @@
+import SwiftUI
+
+// MARK: - 设计令牌（借鉴动效库思路的原生实现，不引入网页库）
+// Popmotion 弹簧/磁吸、Color.js 配色联动、Three.js 玻璃质感、
+// Anime.js 点阵波浪、Flubber 形状变形、Matter.js 轻量弹跳。
+
+/// 界面动效开关与主题色：单一数据源，UserDefaults 持久化。
+enum MotionPrefs {
+    static let enabledKey = "mengyu.motion.enabled"
+    static let themeKey = "mengyu.theme.id"
+}
+
+enum MengYuTheme: String, CaseIterable, Identifiable {
+    case ocean, violet, emerald, amber
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .ocean: return "海蓝"
+        case .violet: return "紫罗兰"
+        case .emerald: return "翡翠"
+        case .amber: return "琥珀"
+        }
+    }
+    /// 主题基色（HSB 色相），其余颜色全部由它派生，保证联动。
+    var hue: Double {
+        switch self {
+        case .ocean: return 0.60
+        case .violet: return 0.75
+        case .emerald: return 0.42
+        case .amber: return 0.10
+        }
+    }
+    var primary: Color { Color(hue: hue, saturation: 0.78, brightness: 0.92) }
+    var deep: Color { Color(hue: hue, saturation: 0.85, brightness: 0.62) }
+    var light: Color { Color(hue: hue, saturation: 0.45, brightness: 1.0) }
+    var glow: Color { primary.opacity(0.35) }
+    /// 图表/策略组派生色：同色系色相微移，深浅交替，肉眼可辨。
+    func derived(_ index: Int) -> Color {
+        let shift = Double(index % 5) * 0.045 - 0.09
+        let sat = 0.55 + Double(index % 3) * 0.16
+        let bri = 0.95 - Double(index % 2) * 0.18
+        return Color(hue: (hue + shift).truncatingRemainder(dividingBy: 1),
+                     saturation: sat, brightness: bri)
+    }
+    var gradient: LinearGradient {
+        LinearGradient(colors: [light, primary, deep],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+/// 统一弹簧参数令牌。
+enum MotionToken {
+    static let snappy = Animation.spring(response: 0.32, dampingFraction: 0.78)
+    static let gentle = Animation.spring(response: 0.5, dampingFraction: 0.85)
+    static let bouncy = Animation.spring(response: 0.45, dampingFraction: 0.62)
+    static let fade = Animation.easeInOut(duration: 0.22)
+}
+
+/// 动效环境：开关关或系统减弱动态效果时降级为淡入淡出。
+struct MotionEnv {
+    let enabled: Bool
+    let reduceMotion: Bool
+    var active: Bool { enabled && !reduceMotion }
+    func anim(_ spring: Animation) -> Animation { active ? spring : MotionToken.fade }
+}
+
+/// 读取动效偏好的视图包装：各页面用 @AppStorage 绑定后构造 MotionEnv。
+extension View {
+    /// 卡片弹性入场（Popmotion 磁吸回弹感），降级时仅淡入。
+    func bounceIn(motion: MotionEnv, delay: Double = 0) -> some View {
+        modifier(BounceInModifier(motion: motion, delay: delay))
+    }
+    /// 毛玻璃 + 主题渐变光晕卡片（Three.js 玻璃质感的原生近似）。
+    func glassCard(theme: MengYuTheme, breathing: Bool, motion: MotionEnv) -> some View {
+        modifier(GlassCardModifier(theme: theme, breathing: breathing, motion: motion))
+    }
+}
+
+private struct BounceInModifier: ViewModifier {
+    let motion: MotionEnv
+    let delay: Double
+    @State private var shown = false
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .scaleEffect(shown || !motion.active ? 1 : 0.96)
+            .offset(y: shown || !motion.active ? 0 : 10)
+            .onAppear {
+                withAnimation(motion.anim(MotionToken.bouncy).delay(delay)) { shown = true }
+            }
+    }
+}
+
+private struct GlassCardModifier: ViewModifier {
+    let theme: MengYuTheme
+    let breathing: Bool
+    let motion: MotionEnv
+    @State private var glowOn = false
+    func body(content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(theme.gradient.opacity(breathing && motion.active
+                              ? (glowOn ? 0.30 : 0.14) : 0.16))
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(theme.primary.opacity(0.35), lineWidth: 1)
+                }
+            }
+            .onAppear { startBreathing() }
+            .onChange(of: breathing) { _, _ in startBreathing() }
+    }
+    private func startBreathing() {
+        guard breathing, motion.active else { glowOn = false; return }
+        withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+            glowOn = true
+        }
+    }
+}
+
+/// 按钮按压回弹（Popmotion 弹簧）。
+struct SpringPressStyle: ButtonStyle {
+    let motion: MotionEnv
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && motion.active ? 0.95 : 1)
+            .animation(motion.anim(MotionToken.snappy), value: configuration.isPressed)
+    }
+}
+
+/// 连接中点阵波浪加载（Anime.js 点阵聚合的原生近似）。
+struct DotWaveLoader: View {
+    let theme: MengYuTheme
+    let motion: MotionEnv
+    var body: some View {
+        if motion.active {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let t = context.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 5) {
+                    ForEach(0..<5, id: \.self) { i in
+                        Circle()
+                            .fill(theme.derived(i))
+                            .frame(width: 7, height: 7)
+                            .offset(y: sin(t * 4.2 + Double(i) * 0.7) * 4)
+                    }
+                }
+            }
+            .frame(height: 16)
+            .accessibilityLabel("连接中")
+        } else {
+            ProgressView().controlSize(.small)
+        }
+    }
+}
+
+/// 连接状态形状变形图标（Flubber 形状过渡的原生近似）：
+/// 断开=圆环、连接中=三角、已连接=六边形，边数插值动画过渡。
+struct MorphingStatusShape: Shape {
+    var sides: Double // 0=圆, 3=三角, 6=六边形
+    var animatableData: Double {
+        get { sides }
+        set { sides = newValue }
+    }
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2
+        var path = Path()
+        let steps = 72
+        for i in 0...steps {
+            let angle = Double(i) / Double(steps) * 2 * .pi - .pi / 2
+            let r: Double
+            if sides < 0.5 {
+                r = radius
+            } else {
+                let sector = 2 * .pi / sides
+                let a = angle.truncatingRemainder(dividingBy: sector)
+                let poly = cos(sector / 2) / cos(a - sector / 2)
+                let blend = min(1, sides / 3)
+                r = radius * (1 - blend + blend * poly * 0.92)
+            }
+            let point = CGPoint(x: center.x + cos(angle) * r,
+                                y: center.y + sin(angle) * r)
+            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct MorphingStatusIcon: View {
+    enum State { case off, connecting, on }
+    let state: State
+    let theme: MengYuTheme
+    let motion: MotionEnv
+    private var sides: Double {
+        switch state {
+        case .off: return 0
+        case .connecting: return 3
+        case .on: return 6
+        }
+    }
+    private var symbol: String {
+        switch state {
+        case .off: return "power"
+        case .connecting: return "waveform"
+        case .on: return "checkmark.shield.fill"
+        }
+    }
+    var body: some View {
+        ZStack {
+            MorphingStatusShape(sides: sides)
+                .fill(state == .off
+                      ? AnyShapeStyle(Color.secondary.opacity(0.18))
+                      : AnyShapeStyle(theme.gradient))
+                .frame(width: 44, height: 44)
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(state == .off ? Color.secondary : .white)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .animation(motion.anim(MotionToken.bouncy), value: sides)
+        .accessibilityHidden(true)
+    }
+}
+
+/// 成功反馈轻量弹跳（Matter.js 物理感，仅用于成功提示，不满屏）。
+struct SuccessBounce: View {
+    let theme: MengYuTheme
+    let motion: MotionEnv
+    @State private var dropped = false
+    var body: some View {
+        Image(systemName: "checkmark.circle.fill")
+            .font(.title3)
+            .foregroundStyle(theme.primary)
+            .offset(y: dropped || !motion.active ? 0 : -14)
+            .scaleEffect(dropped || !motion.active ? 1 : 0.7)
+            .onAppear {
+                withAnimation(motion.anim(MotionToken.bouncy)) { dropped = true }
+            }
+    }
+}
