@@ -1797,12 +1797,10 @@ final class AgentToolRegistry: @unchecked Sendable {
 
     /// 日志分段读取：offset 为从尾部往前跳过的行数，原文返回不硬截断。
     static func logSegment(_ text: String, offset: Int, maxLines: Int) -> String {
-        let lines = text.split(separator: "
-", omittingEmptySubsequences: false).map(String.init)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let end = max(0, lines.count - offset)
         let start = max(0, end - maxLines)
-        return lines[start..<end].joined(separator: "
-")
+        return lines[start..<end].joined(separator: "\n")
     }
 
     /// 抓包失败归类键：去掉时间戳与具体子域名，同一类失败合并计数。
