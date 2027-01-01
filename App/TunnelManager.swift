@@ -229,9 +229,22 @@ final class TunnelManager: ObservableObject {
             "ipcPort": NSNumber(value: SharedState.ipcPort),
             "controllerPort": NSNumber(value: SharedState.controllerPort),
         ]
-        if let mitmPayload = ModuleStore.shared.extensionPayload() {
-            providerConfig["mitmPayload"] = mitmPayload
-            AppLog.log("[连接] MITM 改包已启用，模块载荷 \(mitmPayload.utf8.count) 字节")
+        if let info = ModuleStore.shared.extensionPayloadInfo() {
+            if ModulePayloadCodec.shouldIncludePayload(
+                configBytes: configYAML.utf8.count, payloadBytes: info.encodedBytes) {
+                providerConfig["mitmPayload"] = info.payload
+                ModuleStore.shared.notePayloadTooLarge(nil)
+                AppLog.log(
+                    "[连接] MITM 改包已启用，模块载荷原始 \(info.rawBytes) 字节"
+                    + "，去重省 \(info.dedupSavedBytes) 字节"
+                    + "，压缩后 \(info.encodedBytes) 字节")
+            } else {
+                // 超限兜底：丢改包载荷保连接，绝不丢配置 YAML。
+                let notice = "模块载荷过大（压缩后 \(info.encodedBytes) 字节，"
+                    + "原始 \(info.rawBytes) 字节），改包未启用，连接不受影响"
+                ModuleStore.shared.notePayloadTooLarge(notice)
+                AppLog.log("[连接] \(notice)")
+            }
         } else if let reason = ModuleStore.shared.payloadMissingReason {
             AppLog.log("[连接] MITM 改包未启用：\(reason)")
         }
@@ -243,20 +256,35 @@ final class TunnelManager: ObservableObject {
             try await manager.saveToPreferences()
             AppLog.log("[连接] saveToPreferences 成功（带配置全文 \(configYAML.utf8.count) 字节）")
         } catch {
-            // 配置太大时 providerConfiguration 可能超偏好上限：
-            // 退回只传名称/开关/IPC 令牌，扩展读 App Group 镜像配置。
+            // 保存失败先丢 MITM 载荷重试，配置 YAML 必须保留；
+            // 只有配置本身超限才退回镜像通道（扩展读 App Group 镜像）。
             AppLog.log(
-                "[连接] 带全文保存 VPN 偏好失败（\(Self.describe(error))），退回镜像通道")
-            proto.providerConfiguration = [
-                "configName": configName,
-                "loopbackEnabled": NSNumber(value: loopback),
-                "ipcSecret": secret,
-                "ipcPort": NSNumber(value: SharedState.ipcPort),
-                "controllerPort": NSNumber(value: SharedState.controllerPort),
-            ]
+                "[连接] 带全文保存 VPN 偏好失败（\(Self.describe(error))），"
+                + "丢弃模块载荷保配置重试")
+            if providerConfig.removeValue(forKey: "mitmPayload") != nil {
+                let notice = "模块载荷过大，改包未启用，连接不受影响"
+                ModuleStore.shared.notePayloadTooLarge(notice)
+                AppLog.log("[连接] \(notice)")
+            }
+            proto.providerConfiguration = providerConfig
             manager.protocolConfiguration = proto
-            try await manager.saveToPreferences()
-            AppLog.log("[连接] saveToPreferences 成功（镜像通道，无全文）")
+            do {
+                try await manager.saveToPreferences()
+                AppLog.log("[连接] saveToPreferences 成功（无模块载荷，配置全文保留）")
+            } catch {
+                AppLog.log(
+                    "[连接] 无载荷保存仍失败（\(Self.describe(error))），退回镜像通道")
+                proto.providerConfiguration = [
+                    "configName": configName,
+                    "loopbackEnabled": NSNumber(value: loopback),
+                    "ipcSecret": secret,
+                    "ipcPort": NSNumber(value: SharedState.ipcPort),
+                    "controllerPort": NSNumber(value: SharedState.controllerPort),
+                ]
+                manager.protocolConfiguration = proto
+                try await manager.saveToPreferences()
+                AppLog.log("[连接] saveToPreferences 成功（镜像通道，无全文）")
+            }
         }
         do {
             try await manager.loadFromPreferences()

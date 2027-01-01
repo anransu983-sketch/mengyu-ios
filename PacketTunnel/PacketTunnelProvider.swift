@@ -148,21 +148,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func startMITMIfConfigured(_ providerConfig: [String: Any]?) {
-        guard let payloadText = providerConfig?["mitmPayload"] as? String,
-              let data = payloadText.data(using: .utf8),
-              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let caCertB64 = payload["caCert"] as? String,
-              let caKeyB64 = payload["caKey"] as? String,
-              let caCert = Data(base64Encoded: caCertB64),
-              let caKey = Data(base64Encoded: caKeyB64),
-              let moduleItems = payload["modules"] as? [[String: Any]] else {
+        guard let payloadText = providerConfig?["mitmPayload"] as? String else {
             mitmEnabled = false
             return
         }
-        let modules = moduleItems.compactMap { item -> MengYuModule? in
-            guard let id = item["id"] as? String,
-                  let text = item["text"] as? String else { return nil }
-            return ModuleEngine.parse(id: id, text: text)
+        guard let decoded = ModulePayloadCodec.decode(payloadText) else {
+            mitmEnabled = false
+            breadcrumb("[tunnel] MITM 模块载荷解码失败（\(payloadText.utf8.count) 字节），改包未启用，连接不受影响")
+            return
+        }
+        let caCert = decoded.caCert
+        let caKey = decoded.caKey
+        let modules = decoded.modules.map {
+            ModuleEngine.parse(id: $0.id, text: $0.text)
         }
         guard !modules.isEmpty else {
             mitmEnabled = false

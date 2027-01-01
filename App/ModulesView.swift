@@ -22,6 +22,16 @@ struct ModulesView: View {
                 Toggle("MITM 改包", isOn: $store.mitmEnabled)
                 LabeledContent("CA 证书", value: store.caExists ? "已生成" : "未生成")
                 LabeledContent("已启用模块", value: "\(store.enabledModules.count) 个")
+                if let info = store.extensionPayloadInfo() {
+                    LabeledContent(
+                        "模块载荷",
+                        value: "原始 \(info.rawBytes) B · 压缩后 \(info.encodedBytes) B")
+                }
+                if let tooLarge = store.payloadTooLargeNotice {
+                    Text(tooLarge)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                }
                 if let reason = store.payloadMissingReason {
                     LabeledContent("改包未生效原因", value: reason)
                         .foregroundStyle(Color.orange)

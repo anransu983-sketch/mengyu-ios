@@ -148,16 +148,24 @@ final class ModuleStore: ObservableObject {
         return nil
     }
 
-    /// 连接时传给扩展的 MITM 载荷（JSON 字符串）；未启用或无 CA/无启用模块时 nil。
-    func extensionPayload() -> String? {
+    /// 载荷过大被丢弃时的提示（模块页与日志可见，连接本身不受影响）。
+    @Published private(set) var payloadTooLargeNotice: String?
+
+    func notePayloadTooLarge(_ notice: String?) {
+        payloadTooLargeNotice = notice
+    }
+
+    /// 连接时传给扩展的 MITM 载荷（去重+zlib 压缩，见 ModulePayloadCodec）；
+    /// 未启用或无 CA/无启用模块时 nil。
+    func extensionPayloadInfo() -> ModulePayloadCodec.Encoded? {
         guard payloadMissingReason == nil, let ca = caMaterial() else { return nil }
-        let payload: [String: Any] = [
-            "caCert": ca.certificateDER.base64EncodedString(),
-            "caKey": ca.privateKeyData.base64EncodedString(),
-            "modules": enabledModules.map { ["id": $0.id, "text": $0.rawText] },
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        return String(data: data, encoding: .utf8)
+        return ModulePayloadCodec.encode(
+            caCert: ca.certificateDER, caKey: ca.privateKeyData,
+            modules: enabledModules.map { (id: $0.id, text: $0.rawText) })
+    }
+
+    func extensionPayload() -> String? {
+        extensionPayloadInfo()?.payload
     }
 
     /// 下载模块全文（Egern YAML 先转换）并内嵌远程脚本。

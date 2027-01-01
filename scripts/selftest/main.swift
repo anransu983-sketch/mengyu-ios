@@ -958,6 +958,47 @@ do {
           "\(String(describing: line))")
 }
 
+
+// 模块载荷去重+压缩：同一大脚本被 8 个条目重复内嵌（0.5.5 真机超限复现）
+do {
+    let bigScript = (0..<4000).map { "var x\($0) = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';" }
+        .joined(separator: "\n")
+    var moduleText = "#!name=big\n[Script]\n"
+    for i in 0..<8 {
+        moduleText += "s\(i) type=http-response pattern=^https://a\\.example\\.com/\(i) requires-body=true\n"
+    }
+    for i in 0..<8 {
+        moduleText += "[Script Code s\(i)]\n" + bigScript + "\n"
+    }
+    moduleText += "[MITM]\nhostname = %APPEND% a.example.com\n"
+    let encoded = ModulePayloadCodec.encode(
+        caCert: Data(repeating: 1, count: 800),
+        caKey: Data(repeating: 2, count: 200),
+        modules: [(id: "big", text: moduleText)])
+    check("载荷编码成功", encoded != nil)
+    if let encoded {
+        check("载荷原始超限复现", encoded.rawBytes > 524_288, "raw=\(encoded.rawBytes)")
+        check("载荷压缩后远低于预算",
+              encoded.encodedBytes < 100_000
+              && ModulePayloadCodec.shouldIncludePayload(
+                  configBytes: 6501, payloadBytes: encoded.encodedBytes),
+              "encoded=\(encoded.encodedBytes) dedupSaved=\(encoded.dedupSavedBytes)")
+        check("载荷去重省字节", encoded.dedupSavedBytes > 300_000,
+              "dedupSaved=\(encoded.dedupSavedBytes)")
+        let decoded = ModulePayloadCodec.decode(encoded.payload)
+        check("载荷还原一致", decoded?.modules.first?.text == moduleText
+              && decoded?.caCert.count == 800 && decoded?.caKey.count == 200)
+        let parsed = decoded.map { ModuleEngine.parse(id: "big", text: $0.modules[0].text) }
+        check("还原后脚本齐全", parsed?.scripts.count == 8
+              && parsed?.scripts.allSatisfy { $0.code.contains("x3999") } == true)
+    }
+    // 超限兜底：配置保留、载荷丢弃的判定
+    check("超限丢载荷保配置",
+          !ModulePayloadCodec.shouldIncludePayload(configBytes: 6501, payloadBytes: 505_891)
+          && ModulePayloadCodec.shouldIncludePayload(configBytes: 6501, payloadBytes: 100_000))
+    check("坏载荷解码失败可见", ModulePayloadCodec.decode("{\"v\":2,\"data\":\"@@@\"}") == nil)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
