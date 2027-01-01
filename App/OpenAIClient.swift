@@ -162,12 +162,30 @@ enum OpenAIClientError: LocalizedError {
 /// - 适配 DeepSeek / OpenRouter / 硅基流动 / 兼容计费接口的服务端余额查询
 /// - API Key 仅放请求头，绝不写入日志。
 enum OpenAIClient {
-    private static let session: URLSession = {
+    /// AI 请求绕过系统代理开关（默认开）：梦屿连接时会把系统代理指向自家改包/内核端口，
+    /// AI 接口请求若再走系统代理会多绕一跳且受 MITM 熔断影响；绕过后仍经 TUN 按分流规则出站，
+    /// 不擅自改用户分流规则。关掉则恢复跟随系统代理。
+    static var bypassSystemProxy: Bool {
+        get { UserDefaults.standard.object(forKey: "mengyu.ai.bypassSystemProxy") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "mengyu.ai.bypassSystemProxy") }
+    }
+
+    private static func makeSession(bypassProxy: Bool) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 180
         config.timeoutIntervalForResource = 300
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 4
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if bypassProxy {
+            config.connectionProxyDictionary = [:]
+        }
         return URLSession(configuration: config)
-    }()
+    }
+
+    private static let bypassSession = makeSession(bypassProxy: true)
+    private static let systemSession = makeSession(bypassProxy: false)
+    private static var session: URLSession { bypassSystemProxy ? bypassSession : systemSession }
 
     /// 规范化 Base URL：去掉尾部 `/`；若用户只填了域名（无路径），自动补 `/v1`。
     static func normalizedBaseURL(_ raw: String) -> URL? {
@@ -274,23 +292,40 @@ enum OpenAIClient {
         for attempt in 0..<3 {
             let attemptMessages = attempt == 0 ? effectiveMessages : Self.slimmed(effectiveMessages)
             let bodyData = try buildChatRequestBody(
-                model: cleanModel, messages: attemptMessages, tools: tools, temperature: temperature)
+                model: cleanModel, messages: attemptMessages, tools: tools,
+                temperature: temperature, stream: true)
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = attempt == 0 ? 180 : 120
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = bodyData
+            let started = Date()
             do {
-                let (data, response) = try await session.data(for: req)
+                // 流式输出：首字节与增量持续到达，长思考不再整段无字节等到超时被掐。
+                let (bytes, response) = try await session.bytes(for: req)
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    var data = Data()
+                    for try await byte in bytes { data.append(byte); if data.count > 65536 { break } }
                     throw OpenAIClientError.httpError(http.statusCode, extractAPIError(data))
                 }
-                return try decodeChatReply(data)
+                var acc = StreamAccumulator()
+                for try await line in bytes.lines {
+                    acc.feed(line)
+                }
+                let reply = acc.reply()
+                AppLog.log("[AI请求] host=\(url.host ?? "?") attempt=\(attempt) body=\(bodyData.count)B "
+                    + "耗时=\(Int(Date().timeIntervalSince(started)))s 流式=是 绕系统代理=\(bypassSystemProxy)")
+                if reply.content.isEmpty && reply.toolCalls.isEmpty && reply.reasoning.isEmpty {
+                    throw OpenAIClientError.invalidResponse("流式响应为空")
+                }
+                return reply
             } catch let error as URLError
             where [.networkConnectionLost, .cannotConnectToHost,
                    .notConnectedToInternet, .timedOut].contains(error.code) {
                 lastError = error
+                AppLog.log("[AI请求] 失败 host=\(url.host ?? "?") attempt=\(attempt) body=\(bodyData.count)B "
+                    + "耗时=\(Int(Date().timeIntervalSince(started)))s 错误码=\(error.code.rawValue) \(error.localizedDescription)")
                 if attempt < 2 {
                     try? await Task.sleep(
                         nanoseconds: UInt64(attempt + 1) * 1_500_000_000)
@@ -393,13 +428,18 @@ enum OpenAIClient {
         model: String,
         messages: [OpenAIChatMessage],
         tools: [[String: Any]],
-        temperature: Double = 0.3
+        temperature: Double = 0.3,
+        stream: Bool = false
     ) throws -> Data {
         var payload: [String: Any] = [
             "model": model,
             "messages": messages.map { $0.toJSONObject() },
             "temperature": max(0.0, min(2.0, temperature)),
         ]
+        if stream {
+            payload["stream"] = true
+            payload["stream_options"] = ["include_usage": true]
+        }
         if !tools.isEmpty {
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -427,6 +467,54 @@ enum OpenAIClient {
             }
         }
         return ids.sorted()
+    }
+
+    /// SSE 流式增量累积（纯逻辑可自测）：content/reasoning_content/tool_calls 按 index 拼。
+    struct StreamAccumulator {
+        var content = ""
+        var reasoning = ""
+        var finishReason = ""
+        var usage: OpenAITokenUsage?
+        private var calls: [Int: (id: String, name: String, args: String)] = [:]
+
+        mutating func feed(_ line: String) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("data:") else { return }
+            let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            guard payload != "[DONE]", let data = payload.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if let u = decodeUsage(root["usage"] as? [String: Any]) { usage = u }
+            guard let choices = root["choices"] as? [[String: Any]], let first = choices.first else { return }
+            if let fr = first["finish_reason"] as? String, !fr.isEmpty { finishReason = fr }
+            guard let delta = first["delta"] as? [String: Any] else { return }
+            if let c = delta["content"] as? String { content += c }
+            if let r = delta["reasoning_content"] as? String { reasoning += r }
+            if let r = delta["reasoning"] as? String { reasoning += r }
+            if let rawCalls = delta["tool_calls"] as? [[String: Any]] {
+                for item in rawCalls {
+                    let idx = (item["index"] as? NSNumber)?.intValue ?? calls.count
+                    var entry = calls[idx] ?? (id: "call_\(idx)", name: "", args: "")
+                    if let id = item["id"] as? String, !id.isEmpty { entry.id = id }
+                    if let fn = item["function"] as? [String: Any] {
+                        if let n = fn["name"] as? String { entry.name += n }
+                        if let a = fn["arguments"] as? String { entry.args += a }
+                    }
+                    calls[idx] = entry
+                }
+            }
+        }
+
+        func reply() -> OpenAICompletionReply {
+            let (cleaned, inlineThink) = extractThinkTag(from: content)
+            var r = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inlineThink.isEmpty { r = r.isEmpty ? inlineThink : r + "\n\n" + inlineThink }
+            let toolCalls = calls.sorted { $0.key < $1.key }
+                .filter { !$0.value.name.isEmpty }
+                .map { OpenAIToolCall(id: $0.value.id, name: $0.value.name,
+                                      argumentsJSON: $0.value.args.isEmpty ? "{}" : $0.value.args) }
+            return OpenAICompletionReply(content: cleaned, reasoning: r, toolCalls: toolCalls,
+                                         finishReason: finishReason, usage: usage)
+        }
     }
 
     static func decodeChatReply(_ data: Data) throws -> OpenAICompletionReply {

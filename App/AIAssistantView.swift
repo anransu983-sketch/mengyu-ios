@@ -1606,6 +1606,16 @@ struct AIProviderListSheet: View {
                 }
 
                 Section {
+                    Toggle("AI 请求绕过系统代理", isOn: Binding(
+                        get: { OpenAIClient.bypassSystemProxy },
+                        set: { OpenAIClient.bypassSystemProxy = $0 }))
+                } header: {
+                    Text("连接稳定性")
+                } footer: {
+                    Text("默认开：AI 接口请求不走梦屿系统代理那一跳（避免绕行自家改包端口导致慢/断），仍经 TUN 按你的分流规则出站，不改分流规则。若接口域名被分流进慢节点仍断，可让 AI 助手提议给该域名加 DIRECT 规则（预览确认后生效）。")
+                }
+
+                Section {
                     Button {
                         showingNewEditor = true
                     } label: {
