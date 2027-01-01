@@ -1149,6 +1149,28 @@ do {
     check("熔断成功清零", breaker.openHosts(now: t0).isEmpty)
 }
 
+// 夭夭人格包纯逻辑
+do {
+    let persona = AgentPersonaEngine.resolve(selectedID: "yaoyao")
+    check("人格档案加载", persona?.name == "夭夭"
+          && persona?.systemPrompt.contains("称用户为「主人」") == true
+          && persona?.systemPrompt.contains("先给结论") == true
+          && persona?.systemPrompt.contains("已证实 / 嫌疑 / 待验证") == true
+          && persona?.disclaimer.contains("不是 Muse 本人") == true
+          && persona?.disclaimer.contains("接口档案所选模型") == true)
+    check("人格可关回普通助手",
+          AgentPersonaEngine.resolve(selectedID: AgentPersonaEngine.plainID) == nil
+          && AgentPersonaEngine.resolve(selectedID: nil) == nil
+          && AgentPersonaEngine.resolve(selectedID: "unknown") == nil)
+    let block = persona?.contextBlock ?? ""
+    check("人格种子含公开事实偏好", block.contains("mihomo")
+          && block.contains("模块支持远程更新")
+          && block.contains("只作参考借鉴")
+          && block.contains("直链")
+          && block.contains("不进聊天")
+          && block.contains("受控写"))
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

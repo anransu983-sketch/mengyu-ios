@@ -147,3 +147,45 @@ struct AgentSkillEditorView: View {
         }
     }
 }
+
+// MARK: - 人格档案页（可查看/切换/关闭）
+
+struct AgentPersonaSheet: View {
+    @Binding var selectedID: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Picker("人格", selection: $selectedID) {
+                        Text("夭夭（内置人格包）").tag(AgentPersonaEngine.yaoyao.id)
+                        Text("普通助手（关闭人格）").tag(AgentPersonaEngine.plainID)
+                    }
+                    .pickerStyle(.inline)
+                    .onChange(of: selectedID) { _, value in
+                        AgentPersonaStore.selectedID = value
+                    }
+                } footer: {
+                    Text(AgentPersonaEngine.yaoyao.disclaimer)
+                }
+                Section("人格提示词（可查看）") {
+                    Text(AgentPersonaEngine.yaoyao.systemPrompt)
+                        .font(.footnote)
+                }
+                Section("初始记忆种子（可查看）") {
+                    ForEach(AgentPersonaEngine.yaoyao.memorySeeds, id: \.self) { seed in
+                        Text(seed).font(.footnote)
+                    }
+                }
+            }
+            .navigationTitle("人格档案")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}

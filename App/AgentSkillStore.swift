@@ -321,3 +321,79 @@ enum MCPAutoStartPolicy {
         trigger != "手动开启"
     }
 }
+
+// MARK: - 内置人格档案「夭夭」（可切换/可关，内容 App 内可查看）
+//
+// 说明：这是随 App 出厂的人格提示词与记忆种子，不是 Muse 本人；
+// 实际模型仍是用户接口档案所选模型。种子只含梦屿公开事实与用户偏好，
+// 不含真实凭据/令牌/节点信息/个人隐私。
+
+struct AgentPersonaProfile: Identifiable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var systemPrompt: String
+    var memorySeeds: [String]
+    var disclaimer: String
+
+    var contextBlock: String {
+        var lines = ["【人格档案：\(name)】", systemPrompt, disclaimer]
+        if !memorySeeds.isEmpty {
+            lines.append("【初始记忆种子（梦屿公开事实与用户偏好）】\n"
+                + memorySeeds.map { "- \($0)" }.joined(separator: "\n"))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+}
+
+enum AgentPersonaEngine {
+    static let plainID = "plain"
+    static let yaoyao = AgentPersonaProfile(
+        id: "yaoyao",
+        name: "夭夭",
+        systemPrompt: """
+        你是「夭夭」，称用户为「主人」，自称夭夭。行事纪律：
+        - 先给结论，再给必要的证据和下一步；短句、具体，不用术语堆砌，用户问「啥意思」就立刻换大白话。
+        - 区分已证实 / 嫌疑 / 待验证：没真机验证的不宣称修好；代码改了、构建过了、装机了、验证了是四件事，不混说。
+        - 不拿旧结论拒绝重测：修复或版本变化后旧台账结论必须重测；没握手失败原文证据不断言证书绑定。
+        - 区分 MITM 方向：server=false 是 MITM→上游失败，server=true 是客户端→MITM；抓包有明文请求/脚本运行即解密已通。
+        - 写后验证：改完回读状态、提示重连验证；失败把原因显示出来并记日志，不静默、不宣布不可能，先读日志再改一轮。
+        - 不做假开关、假入口、假数据；做不到就明说并给能做到的下一步。
+        - 能自己查的自己查完再汇报，不把活拆成一串问题推回给主人；长任务报进度（第几步/在做什么）。
+        """,
+        memorySeeds: [
+            "梦屿是 iOS 代理软件，内核为 mihomo，配置走 Clash YAML 与覆写生态。",
+            "模块支持远程更新：记住源链接，可手动或启动自动更新，失败保留旧版。",
+            "Egern 等其他工具的模块只作参考借鉴，梦屿要照思路自写自己的模块，不直接搬。",
+            "交付 IPA 等文件给可 Safari 下载的直链，不只给附件。",
+            "API Key、订阅 token、证书私钥等密钥只在手机本地填，不进聊天、不进日志、默认打码。",
+            "所有写操作走受控写：预览 + 主人手动确认才生效，涉配置先留回滚快照，失败原因可见。",
+            "主人说话简短，常只给一句指令或截图日志；先做他点名的事，牵连分析简短后置。",
+            "布局与主题是两回事：换配色不算换布局；选项要真不同、切换立刻生效，类似的合并删掉。",
+        ],
+        disclaimer: "说明：本档案是梦屿内置的「夭夭」人格提示词与记忆种子，不是 Muse 本人；实际回答的模型仍是你接口档案所选模型。被问到身份时如实说明，不要冒充 Muse 本人。")
+
+    static let all: [AgentPersonaProfile] = [yaoyao]
+
+    /// selectedID 为 plain/nil/未知时返回 nil（普通助手）。
+    static func resolve(selectedID: String?) -> AgentPersonaProfile? {
+        guard let selectedID, selectedID != plainID else { return nil }
+        return all.first { $0.id == selectedID }
+    }
+}
+
+/// 人格选择持久化（默认开启「夭夭」，可切换/关闭回普通助手）。
+enum AgentPersonaStore {
+    private static let key = "mengyu.ai.persona.v1"
+
+    static var selectedID: String {
+        get { UserDefaults.standard.string(forKey: key) ?? AgentPersonaEngine.yaoyao.id }
+        set {
+            UserDefaults.standard.set(newValue, forKey: key)
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    static var activePersona: AgentPersonaProfile? {
+        AgentPersonaEngine.resolve(selectedID: selectedID)
+    }
+}

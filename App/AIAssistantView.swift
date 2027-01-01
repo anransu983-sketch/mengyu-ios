@@ -283,6 +283,8 @@ struct AIAssistantView: View {
     @State private var agentProgress = ""
     @State private var activeSkillName: String?
     @State private var showingSkillSheet = false
+    @State private var showingPersonaSheet = false
+    @State private var personaID = AgentPersonaStore.selectedID
 
     private let quickPrompts: [String] = [
         "检查当前连接状态、出站模式和扩展内存占用",
@@ -390,6 +392,14 @@ struct AIAssistantView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    showingPersonaSheet = true
+                } label: {
+                    Label(personaID == AgentPersonaEngine.plainID ? "人格·关" : "人格·夭夭",
+                          systemImage: "person.crop.circle")
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
                     showingSkillSheet = true
                 } label: {
                     Label("Skill", systemImage: "wand.and.stars")
@@ -415,6 +425,9 @@ struct AIAssistantView: View {
         }
         .sheet(isPresented: $showingProviderSheet) {
             AIProviderListSheet(store: providerStore)
+        }
+        .sheet(isPresented: $showingPersonaSheet) {
+            AgentPersonaSheet(selectedID: $personaID)
         }
         .sheet(isPresented: $showingSkillSheet) {
             AgentSkillSheet()
@@ -1142,7 +1155,8 @@ struct AIAssistantView: View {
                 goal: prompt, skillName: matchedSkill?.name)
         }
         persistMemory()
-        var systemContent = Self.systemPrompt + "\n" + AgentPrompt.hardRules
+        var systemContent = (AgentPersonaEngine.resolve(selectedID: personaID)?.contextBlock ?? "")
+            + Self.systemPrompt + "\n" + AgentPrompt.hardRules
             + AgentSkillEngine.contextIndex(skills: allSkills)
             + AIMemoryEngine.contextBlock(state: memoryState)
         if let task = memoryState.agentTask {
