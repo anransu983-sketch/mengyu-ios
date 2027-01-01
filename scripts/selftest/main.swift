@@ -1025,3 +1025,11 @@ if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
 print("全部自测通过")
+
+// CONNECT 响应解析：状态码 + 粘包剩余字节
+let connectSample = Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8) + Data([0x16, 0x03, 0x01])
+let connectParsed = ConnectResponse.parse(connectSample)
+check("connect状态码", connectParsed?.status == 200)
+check("connect剩余字节", connectParsed?.leftover == Data([0x16, 0x03, 0x01]))
+check("connect不完整", ConnectResponse.parse(Data("HTTP/1.1 200 OK\r\n".utf8)) == nil)
+check("connect非200", ConnectResponse.statusCode(headerBlock: "HTTP/1.1 403 Forbidden") == 403)

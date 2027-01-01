@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import Security
 import JavaScriptCore
+import Network
 
 // MARK: - MITM 改包代理（隧道扩展内）
 //
@@ -127,11 +128,18 @@ final class MITMProxy: @unchecked Sendable {
         guard let upstream = connectUpstreamProxy() else { return }
         defer { close(upstream) }
         let connectRequest = "CONNECT \(connectTarget) HTTP/1.1\r\nHost: \(connectTarget)\r\n\r\n"
-        guard sendAll(upstream, Data(connectRequest.utf8)),
-              let response = SocketReader(fd: upstream).readHeaderBlock(),
-              response.contains(" 200") else { return }
+        guard sendAll(upstream, Data(connectRequest.utf8)) else { return }
+        let upstreamReader = SocketReader(fd: upstream)
+        guard let response = upstreamReader.readHeaderBlock(),
+              ConnectResponse.statusCode(headerBlock: response) == 200 else {
+            TunnelLog.log("[mitm] 透传上游 CONNECT 失败 target=\(connectTarget)")
+            return
+        }
         guard sendAll(clientFD, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
         else { return }
+        if !upstreamReader.buffered.isEmpty {
+            _ = sendAll(clientFD, upstreamReader.buffered)
+        }
         if !reader.buffered.isEmpty {
             _ = sendAll(upstream, reader.buffered)
         }
@@ -298,47 +306,27 @@ final class MITMProxy: @unchecked Sendable {
                 }
             }
 
-            // 上游：经 mihomo 入站 CONNECT 后 TLS 客户端连接
-            guard let upstreamFD = connectUpstreamProxy() else { return }
-            let connectRequest = "CONNECT \(host):\(port) HTTP/1.1\r\nHost: \(host):\(port)\r\n\r\n"
-            guard sendAll(upstreamFD, Data(connectRequest.utf8)),
-                  let connectResponse = SocketReader(fd: upstreamFD).readHeaderBlock(),
-                  connectResponse.contains(" 200") else {
-                close(upstreamFD)
-                TunnelLog.log("[mitm] \(host) 上游 CONNECT 失败")
-                return
-            }
-            let upstreamTLS = TLSConnection(fd: upstreamFD, isServer: false)
-            guard upstreamTLS.startClient(host: host) else {
-                upstreamTLS.close()
-                close(upstreamFD)
-                TunnelLog.log("[mitm] \(host) 上游 TLS 握手失败")
-                return
-            }
+            // 上游：URLSession 经 mihomo 入站 HTTP CONNECT 代理发 HTTPS。
+            // SecureTransport 客户端在扩展内对 Google 等站点握手即被断（-9806），
+            // 改用系统现代 TLS 栈；分流仍由 mihomo 按 CONNECT 目标决定。
             request.headers.removeAll {
-                ["accept-encoding", "proxy-connection", "connection"]
+                ["accept-encoding", "proxy-connection", "connection",
+                 "host", "content-length"]
                     .contains($0.name.lowercased())
             }
-            request.headers.append(("Accept-Encoding", "identity"))
-            request.headers.append(("Connection", "close"))
-            if request.header("host") == nil {
-                request.headers.append(("Host", host))
-            }
-            _ = upstreamTLS.write(request.serialized(body: requestBody))
-            let upstreamReader = TLSReader(tls: upstreamTLS)
-            guard let responseBlock = upstreamReader.readHeaderBlock(),
-                  var response = HTTPMessage.parse(responseBlock) else {
-                upstreamTLS.close()
-                close(upstreamFD)
+            guard let fetched = UpstreamFetcher.fetch(
+                url: url, method: request.method,
+                headers: request.headers, body: requestBody,
+                proxyPort: config.upstreamPort) else {
+                TunnelLog.log("[mitm] \(host) 上游 HTTPS 请求失败（见上一行诊断）")
                 return
             }
-            var responseBody = upstreamReader.readBody(headers: response.headers)
-            upstreamTLS.close()
-            close(upstreamFD)
+            var response = fetched.message
+            var responseBody = fetched.body
 
             let applied = rewriteResponse(url: url, response: &response, body: &responseBody)
             response.headers.removeAll {
-                ["content-encoding", "transfer-encoding", "connection"]
+                ["content-encoding", "transfer-encoding", "connection", "content-length"]
                     .contains($0.name.lowercased())
             }
             let clientClose = (request.header("connection") ?? "")
@@ -815,12 +803,14 @@ func stSSLClose(_ ctx: SSLContextRef) -> OSStatus
 
 private let errSSLWouldBlock: OSStatus = -9843
 private let errSSLClosed: OSStatus = -9806
+private let errSSLClosedGraceful: OSStatus = -9805
 
 final class TLSConnection: @unchecked Sendable {
     private let fd: Int32
     private let isServer: Bool
     private var context: SSLContextRef?
     private var retainedSelf: Unmanaged<TLSConnection>?
+    var lastIOErrno: Int32 = 0
 
     init(fd: Int32, isServer: Bool) {
         self.fd = fd
@@ -861,6 +851,12 @@ final class TLSConnection: @unchecked Sendable {
                 return n == requested ? errSecSuccess : errSSLWouldBlock
             }
             length.pointee = 0
+            if n == 0 { return errSSLClosedGraceful }
+            let code = errno
+            conn.lastIOErrno = code
+            if code == EAGAIN || code == EWOULDBLOCK || code == EINTR {
+                return errSSLWouldBlock
+            }
             return errSSLClosed
         }, { connection, data, length in
             let conn = Unmanaged<TLSConnection>.fromOpaque(connection).takeUnretainedValue()
@@ -871,16 +867,26 @@ final class TLSConnection: @unchecked Sendable {
                 return n == requested ? errSecSuccess : errSSLWouldBlock
             }
             length.pointee = 0
+            let code = errno
+            conn.lastIOErrno = code
+            if code == EAGAIN || code == EWOULDBLOCK || code == EINTR {
+                return errSSLWouldBlock
+            }
             return errSSLClosed
         })
         var status: OSStatus = errSSLWouldBlock
         var attempts = 0
-        while status == errSSLWouldBlock && attempts < 200 {
+        let deadline = Date().addingTimeInterval(35)
+        while status == errSSLWouldBlock && Date() < deadline {
             status = stSSLHandshake(ctx)
             attempts += 1
+            if status == errSSLWouldBlock {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLOUT), revents: 0)
+                _ = poll(&pfd, 1, 1000)
+            }
         }
         if status != errSecSuccess {
-            TunnelLog.log("[mitm] TLS 握手状态码 \(status) server=\(isServer)")
+            TunnelLog.log("[mitm] TLS 握手状态码 \(status) server=\(isServer) attempts=\(attempts) ioErrno=\(lastIOErrno)")
         }
         return status == errSecSuccess
     }
@@ -924,6 +930,121 @@ final class TLSConnection: @unchecked Sendable {
         }
         retainedSelf?.release()
         retainedSelf = nil
+    }
+}
+
+
+// MARK: - 上游 HTTPS（URLSession + mihomo CONNECT 代理）
+
+enum UpstreamFetcher {
+    struct Result {
+        var message: HTTPMessage
+        var body: Data
+    }
+
+    private final class Delegate: NSObject, URLSessionDataDelegate {
+        var data = Data()
+        var response: HTTPURLResponse?
+        var error: Error?
+        let semaphore = DispatchSemaphore(value: 0)
+        private var finished = false
+        private let lock = NSLock()
+        let cap = 16 * 1024 * 1024
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            self.response = response as? HTTPURLResponse
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            if self.data.count < cap {
+                self.data.append(data.prefix(cap - self.data.count))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            // 3xx 原样回给 App，不跟随
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            lock.lock()
+            if !finished {
+                finished = true
+                self.error = error
+                semaphore.signal()
+            }
+            lock.unlock()
+        }
+    }
+
+    static func fetch(url: String, method: String,
+                      headers: [(name: String, value: String)],
+                      body: Data, proxyPort: Int) -> Result? {
+        guard let target = URL(string: url),
+              let port = NWEndpoint.Port(rawValue: UInt16(proxyPort)) else {
+            TunnelLog.log("[mitm] 上游 URL 无效")
+            return nil
+        }
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
+        var proxy = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+        proxy.allowFailover = false
+        let config = URLSessionConfiguration.ephemeral
+        config.proxyConfigurations = [proxy]
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+
+        var request = URLRequest(url: target)
+        request.httpMethod = method
+        request.timeoutInterval = 30
+        for header in headers {
+            request.setValue(header.value, forHTTPHeaderField: header.name)
+        }
+        if !body.isEmpty {
+            request.httpBody = body
+        }
+        let delegate = Delegate()
+        let session = URLSession(configuration: config, delegate: delegate,
+                                 delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
+        let wait = delegate.semaphore.wait(timeout: .now() + 65)
+        if wait == .timedOut {
+            task.cancel()
+            session.invalidateAndCancel()
+            TunnelLog.log("[mitm] 上游 HTTPS 超时 host=\(target.host ?? "?")")
+            return nil
+        }
+        session.finishTasksAndInvalidate()
+        if let error = delegate.error {
+            let nsError = error as NSError
+            TunnelLog.log("[mitm] 上游 HTTPS 失败 host=\(target.host ?? "?") domain=\(nsError.domain) code=\(nsError.code)")
+            return nil
+        }
+        guard let http = delegate.response else {
+            TunnelLog.log("[mitm] 上游 HTTPS 无响应 host=\(target.host ?? "?")")
+            return nil
+        }
+        var message = HTTPMessage(
+            startLine: "HTTP/1.1 \(http.statusCode) OK")
+        message.statusCode = http.statusCode
+        for (name, value) in http.allHeaderFields {
+            message.headers.append(
+                (name: String(describing: name),
+                 value: String(describing: value)))
+        }
+        return Result(message: message, body: delegate.data)
     }
 }
 
