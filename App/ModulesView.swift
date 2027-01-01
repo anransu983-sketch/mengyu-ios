@@ -34,6 +34,15 @@ struct ModulesView: View {
                     }
                 }
                 LabeledContent("已启用模块", value: "\(store.enabledModules.count) 个")
+                if !store.enabledModules.isEmpty {
+                    LabeledContent("载荷含模块", value: store.enabledModules.map { $0.name }.joined(separator: "、"))
+                        .font(.footnote)
+                }
+                if let breaker = store.circuitBreakerNotice {
+                    Text(breaker)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                }
                 if let info = store.extensionPayloadInfo() {
                     LabeledContent(
                         "模块载荷",

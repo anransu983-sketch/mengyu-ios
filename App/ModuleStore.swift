@@ -39,6 +39,8 @@ final class ModuleStore: ObservableObject {
     /// 当前连接是否已实际带 MITM 载荷生效（连接时由 TunnelManager 回报）。
     @Published private(set) var activeInCurrentConnection = false
     @Published private(set) var lastReloadAt: Date?
+    /// 最近熔断状态（从隧道日志尾部读，扩展 fail-open 时可见）。
+    @Published private(set) var circuitBreakerNotice: String?
 
     private static let mitmEnabledKey = "mengyu.mitm.enabled"
     private static let enabledIDsKey = "mengyu.modules.enabledIDs"
@@ -73,6 +75,10 @@ final class ModuleStore: ObservableObject {
         mitmEnabled = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
         enabledIDs = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
         lastReloadAt = Date()
+        let tail = SharedState.readLog().split(separator: "\n").suffix(200)
+        circuitBreakerNotice = tail.last {
+            $0.contains("熔断开启") || $0.contains("熔断透传")
+        }.map(String.init)
         let files = (try? FileManager.default.contentsOfDirectory(
             at: Self.modulesDirectory, includingPropertiesForKeys: nil)) ?? []
         modules = files

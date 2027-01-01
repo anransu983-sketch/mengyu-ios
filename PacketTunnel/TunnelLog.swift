@@ -25,6 +25,15 @@ enum TunnelLog {
         SharedState.appendLog(line)
     }
 
+    private static let deduper = FailureLogDeduper()
+
+    /// 同类失败去重限频（60 秒窗口合并计数），不刷屏淹没有效行。
+    static func logDeduped(key: String, _ line: String) {
+        if let out = deduper.line(key: key, message: line) {
+            log(out)
+        }
+    }
+
     static func snapshot() -> String {
         lock.lock()
         defer { lock.unlock() }

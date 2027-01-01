@@ -28,6 +28,8 @@ final class MITMProxy: @unchecked Sendable {
     private let lock = NSLock()
     private let slots = DispatchSemaphore(value: 24)
     private var identityCache: [String: SecIdentity] = [:]
+    /// fail-open 熔断（上游连续失败 5 次 → 该 host 透传 300 秒，冷却后自动重试）。
+    static let circuitBreaker = MITMCircuitBreaker()
     private let identityLock = NSLock()
 
     init(port: UInt16, config: Configuration) {
@@ -112,7 +114,15 @@ final class MITMProxy: @unchecked Sendable {
             let hostPort = request.target.split(separator: ":")
             let host = String(hostPort.first ?? "").lowercased()
             let targetPort = hostPort.count > 1 ? Int(hostPort[1]) ?? 443 : 443
-            if ModuleEngine.hostnameMatches(host, patterns: mitmHostnames) {
+            if ModuleEngine.hostnameMatches(host, patterns: mitmHostnames),
+               Self.circuitBreaker.shouldBypass(host: host) {
+                TunnelLog.logDeduped(
+                    key: "breaker-bypass|\(host)",
+                    "[mitm] 熔断透传 host=\(host)（冷却期内不解密，先保证能用）")
+                handlePassthrough(
+                    clientFD: clientFD, reader: reader,
+                    connectTarget: request.target)
+            } else if ModuleEngine.hostnameMatches(host, patterns: mitmHostnames) {
                 handleMITM(clientFD: clientFD, reader: reader, host: host, port: targetPort)
             } else {
                 handlePassthrough(
@@ -255,7 +265,9 @@ final class MITMProxy: @unchecked Sendable {
         let caCertificate = SecCertificateCreateWithData(
             nil, config.ca.certificateDER as CFData)
         guard tls.startServer(identity: identity, chain: caCertificate) else {
-            TunnelLog.log("[mitm] \(host) TLS 握手失败，客户端 ALPN=\(offeredALPN)（h2-only 说明客户端不接受 http/1.1 降级；含 http/1.1 则多为 CA 未完全信任或证书绑定）")
+            TunnelLog.logDeduped(
+                key: "tls-handshake|\(host)",
+                "[mitm] \(host) TLS 握手失败 server=true（客户端→MITM 方向），客户端 ALPN=\(offeredALPN)（h2-only 说明客户端不接受 http/1.1 降级；含 http/1.1 则查 CA 信任，勿凭此断言证书绑定）")
             tls.close()
             return
         }
@@ -318,9 +330,15 @@ final class MITMProxy: @unchecked Sendable {
                 url: url, method: request.method,
                 headers: request.headers, body: requestBody,
                 proxyPort: config.upstreamPort) else {
-                TunnelLog.log("[mitm] \(host) 上游 HTTPS 请求失败（见上一行诊断）")
+                TunnelLog.logDeduped(
+                    key: "upstream-fail|\(host)",
+                    "[mitm] \(host) 上游 HTTPS 请求失败 server=false（MITM→上游方向，已重试 1 次仍失败）")
+                if let notice = Self.circuitBreaker.recordFailure(host: host) {
+                    TunnelLog.log(notice)
+                }
                 return
             }
+            Self.circuitBreaker.recordSuccess(host: host)
             var response = fetched.message
             var responseBody = fetched.body
 
@@ -434,16 +452,10 @@ final class MITMProxy: @unchecked Sendable {
         if !applied.isEmpty {
             line += " 改写[\(applied.joined(separator: ","))]"
         }
-        // 给 AI 写模块用的响应样本：仅 JSON、小体积、脱敏截断。
-        if let sampleBody,
-           contentType.lowercased().contains("protobuf")
-            || contentType.lowercased().contains("octet-stream") {
-            line += " proto字段:\(Self.protobufFieldHistogram(sampleBody))"
-        }
-        if let sampleBody, contentType.lowercased().contains("json"),
-           sampleBody.count <= 64 * 1024,
-           let text = String(data: sampleBody, encoding: .utf8) {
-            line += " 样本:\(SensitiveMasker.maskText(String(text.prefix(600))))"
+        // 给 agent 写模块用的响应样本：文本给脱敏样本，二进制/非 JSON 给
+        // protobuf 直方图 + hex 前缀（不被 content-type 变体挡住）。
+        if let sampleBody {
+            line += CaptureSample.describe(body: sampleBody, contentType: contentType)
         }
         TunnelLog.log(line)
     }
@@ -886,7 +898,9 @@ final class TLSConnection: @unchecked Sendable {
             }
         }
         if status != errSecSuccess {
-            TunnelLog.log("[mitm] TLS 握手状态码 \(status) server=\(isServer) attempts=\(attempts) ioErrno=\(lastIOErrno)")
+            TunnelLog.logDeduped(
+                key: "tls-status|\(status)|\(isServer)",
+                "[mitm] TLS 握手状态码 \(status) server=\(isServer) attempts=\(attempts) ioErrno=\(lastIOErrno)（server=false 为上游方向，server=true 为客户端方向）")
         }
         return status == errSecSuccess
     }
@@ -985,9 +999,34 @@ enum UpstreamFetcher {
         }
     }
 
+    /// 上游失败自动重试一次再报失败，日志带重试次数与最终结果。
     static func fetch(url: String, method: String,
                       headers: [(name: String, value: String)],
                       body: Data, proxyPort: Int) -> Result? {
+        for attempt in 1...2 {
+            if let result = fetchOnce(
+                url: url, method: method, headers: headers,
+                body: body, proxyPort: proxyPort, attempt: attempt) {
+                if attempt > 1 {
+                    TunnelLog.log("[mitm] 上游重试成功 host=\(URL(string: url)?.host ?? "?") 第 \(attempt) 次")
+                }
+                return result
+            }
+            if attempt == 1 {
+                TunnelLog.logDeduped(
+                    key: "upstream-retry|\(URL(string: url)?.host ?? "?")",
+                    "[mitm] 上游第 1 次失败，自动重试 1 次 host=\(URL(string: url)?.host ?? "?")")
+            }
+        }
+        TunnelLog.logDeduped(
+            key: "upstream-final-fail|\(URL(string: url)?.host ?? "?")",
+            "[mitm] 上游重试后仍失败 host=\(URL(string: url)?.host ?? "?")（共尝试 2 次）")
+        return nil
+    }
+
+    private static func fetchOnce(url: String, method: String,
+                      headers: [(name: String, value: String)],
+                      body: Data, proxyPort: Int, attempt: Int) -> Result? {
         guard let target = URL(string: url),
               let port = NWEndpoint.Port(rawValue: UInt16(proxyPort)) else {
             TunnelLog.log("[mitm] 上游 URL 无效")

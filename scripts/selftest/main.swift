@@ -1118,6 +1118,37 @@ do {
           && !MCPAutoStartPolicy.shouldCountRecovery(trigger: "手动开启"))
 }
 
+// MITM 样本/去重/熔断纯逻辑
+do {
+    // protobuf: field1 varint=150, field2 bytes "abc"
+    let proto = Data([0x08, 0x96, 0x01, 0x12, 0x03, 0x61, 0x62, 0x63])
+    let emptyCT = CaptureSample.describe(body: proto, contentType: "")
+    check("二进制样本空ct给直方图hex", emptyCT.contains("proto字段:1:x1") && emptyCT.contains("hex前"), emptyCT)
+    let octet = CaptureSample.describe(body: proto, contentType: "application/octet-stream")
+    check("二进制样本octet给直方图", octet.contains("2:x1/5B"), octet)
+    let json = CaptureSample.describe(body: Data("{\"a\":1}".utf8), contentType: "application/json")
+    check("JSON样本", json.contains("样本:") && json.contains("\"a\""), json)
+
+    let deduper = FailureLogDeduper()
+    let t0 = Date()
+    check("去重首条打", deduper.line(key: "h|-9806", message: "失败", now: t0) != nil)
+    check("去重窗口内抑制", deduper.line(key: "h|-9806", message: "失败", now: t0.addingTimeInterval(10)) == nil
+          && deduper.line(key: "h|-9806", message: "失败", now: t0.addingTimeInterval(20)) == nil)
+    let summary = deduper.line(key: "h|-9806", message: "失败", now: t0.addingTimeInterval(61))
+    check("去重窗口汇总计数", summary?.contains("共 3 次") == true, summary ?? "nil")
+
+    let breaker = MITMCircuitBreaker()
+    var notice: String?
+    for _ in 0..<5 { notice = breaker.recordFailure(host: "youtubei.googleapis.com", now: t0) }
+    check("熔断阈值5次开启", notice?.contains("熔断开启") == true
+          && breaker.shouldBypass(host: "youtubei.googleapis.com", now: t0.addingTimeInterval(10))
+          && breaker.isOpen(host: "youtubei.googleapis.com", now: t0.addingTimeInterval(10)))
+    check("熔断冷却后半开重试",
+          !breaker.shouldBypass(host: "youtubei.googleapis.com", now: t0.addingTimeInterval(301)))
+    breaker.recordSuccess(host: "youtubei.googleapis.com")
+    check("熔断成功清零", breaker.openHosts(now: t0).isEmpty)
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
