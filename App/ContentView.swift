@@ -336,7 +336,7 @@ struct ContentView: View {
                                         .foregroundStyle(Color.accentColor)
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PressBounceStyle())
                         }
                     }
                 }

@@ -191,7 +191,7 @@ struct ChangeNoticeBanner: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressBounceStyle())
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

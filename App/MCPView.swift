@@ -57,16 +57,19 @@ struct MCPView: View {
                                     .foregroundStyle(Color.accentColor)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressBounceStyle())
                     }
                 }
             }
 
             Section {
                 HStack(spacing: 12) {
-                    Circle()
-                        .fill(hub.isServerRunning ? Color.green : Color.secondary.opacity(0.45))
-                        .frame(width: 10, height: 10)
+                    if hub.isServerRunning {
+                        PulseDot(color: .green)
+                    } else {
+                        Circle().fill(Color.secondary.opacity(0.45))
+                            .frame(width: 10, height: 10)
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         Text(hub.isServerRunning ? "MCP 服务运行中" : "MCP 服务未启动")
                             .font(.headline)

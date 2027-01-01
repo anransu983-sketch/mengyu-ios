@@ -270,9 +270,10 @@ struct ToolsView: View {
                                             pinnedStore.isPinned(tool) ? Color.accentColor : .secondary
                                         )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PressBounceStyle())
                             }
                             .padding(.vertical, 2)
+                            .mengyuEntrance()
                         }
                     }
                 }

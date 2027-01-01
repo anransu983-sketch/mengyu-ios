@@ -241,3 +241,87 @@ struct SuccessBounce: View {
             }
     }
 }
+
+// MARK: - 全 App 通用动效（自带偏好读取，任意页面直接挂）
+
+/// 内部读取动效开关/主题/减弱动态效果，页面无需传参。
+struct MotionAware<Content: View>: View {
+    @AppStorage(MotionPrefs.enabledKey) private var enabled = true
+    @AppStorage(MotionPrefs.themeKey) private var themeID = MengYuTheme.ocean.rawValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let content: (MotionEnv, MengYuTheme) -> Content
+    var body: some View {
+        content(MotionEnv(enabled: enabled, reduceMotion: reduceMotion),
+                MengYuTheme(rawValue: themeID) ?? .ocean)
+    }
+}
+
+private struct EntranceModifier: ViewModifier {
+    let delay: Double
+    @State private var shown = false
+    func body(content: Content) -> some View {
+        MotionAware { motion, _ in
+            content
+                .opacity(shown ? 1 : 0)
+                .scaleEffect(shown || !motion.active ? 1 : 0.97)
+                .offset(y: shown || !motion.active ? 0 : 8)
+                .onAppear {
+                    withAnimation(motion.anim(MotionToken.gentle).delay(delay)) {
+                        shown = true
+                    }
+                }
+        }
+    }
+}
+
+private struct ThemedTintModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        MotionAware { _, theme in content.tint(theme.primary) }
+    }
+}
+
+/// 按压回弹按钮样式（自带偏好读取版）。
+struct PressBounceStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        MotionAware { motion, _ in
+            configuration.label
+                .scaleEffect(configuration.isPressed && motion.active ? 0.95 : 1)
+                .opacity(configuration.isPressed ? 0.85 : 1)
+                .animation(motion.anim(MotionToken.snappy), value: configuration.isPressed)
+        }
+    }
+}
+
+/// 状态点呼吸脉冲（运行中/连接中）。
+struct PulseDot: View {
+    let color: Color
+    @State private var on = false
+    var body: some View {
+        MotionAware { motion, _ in
+            Circle().fill(color).frame(width: 9, height: 9)
+                .scaleEffect(on && motion.active ? 1.35 : 1)
+                .opacity(on && motion.active ? 0.55 : 1)
+                .onAppear {
+                    guard motion.active else { return }
+                    withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                        on = true
+                    }
+                }
+        }
+    }
+}
+
+extension View {
+    /// 通用弹性入场（卡片/行/气泡/空状态）。
+    func mengyuEntrance(delay: Double = 0) -> some View {
+        modifier(EntranceModifier(delay: delay))
+    }
+    /// 主题色 tint 联动（开关/选中态/链接色）。
+    func mengyuTint() -> some View { modifier(ThemedTintModifier()) }
+    /// 毛玻璃主题卡片背景（自带偏好读取版）。
+    func mengyuGlass(breathing: Bool = false) -> some View {
+        MotionAware { motion, theme in
+            self.glassCard(theme: theme, breathing: breathing, motion: motion)
+        }
+    }
+}

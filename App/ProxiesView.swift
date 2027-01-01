@@ -123,7 +123,7 @@ struct ProxiesView: View {
                 }
             } else {
                 ForEach(filteredGroups) { group in
-                    groupSection(group)
+                    groupSection(group).mengyuEntrance()
                 }
             }
         }
@@ -183,7 +183,7 @@ struct ProxiesView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressBounceStyle())
 
                 Spacer()
 
@@ -283,7 +283,7 @@ struct ProxiesView: View {
                     .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.18), lineWidth: isSelected ? 1.5 : 0.8)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressBounceStyle())
         .contextMenu {
             if group.isSelectable {
                 Button {

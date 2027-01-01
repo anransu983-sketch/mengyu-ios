@@ -148,6 +148,7 @@ struct ModulesView: View {
                             .labelsHidden()
                     }
                     .contentShape(Rectangle())
+                    .mengyuEntrance()
                     .onTapGesture { editingModule = module }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {

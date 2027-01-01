@@ -344,6 +344,7 @@ struct AIAssistantView: View {
                         }
                         ForEach(bubbles) { bubble in
                             bubbleRow(bubble)
+                                .mengyuEntrance()
                                 .id(bubble.id)
                         }
                         if busy {
@@ -521,7 +522,7 @@ struct AIAssistantView: View {
             .padding(.vertical, 10)
             .background(Color(.secondarySystemGroupedBackground))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressBounceStyle())
     }
 
     private var thresholdWarningBanner: some View {
@@ -593,7 +594,7 @@ struct AIAssistantView: View {
                         .padding(10)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressBounceStyle())
                 }
             }
         }
@@ -1580,7 +1581,7 @@ struct AIProviderListSheet: View {
                                     }
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PressBounceStyle())
 
                                 Spacer()
 

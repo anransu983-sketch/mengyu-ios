@@ -89,7 +89,7 @@ struct ProfilesView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PressBounceStyle())
                         }
                     }
                 }
@@ -127,7 +127,7 @@ struct ProfilesView: View {
                         .padding(.vertical, 6)
                     } else {
                         ForEach(store.profiles) { profile in
-                            profileRow(profile)
+                            profileRow(profile).mengyuEntrance()
                         }
                     }
                 }
@@ -220,7 +220,7 @@ struct ProfilesView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressBounceStyle())
 
             if isUpdating {
                 ProgressView()

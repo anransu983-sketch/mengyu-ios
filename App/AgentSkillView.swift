@@ -33,6 +33,7 @@ struct AgentSkillSheet: View {
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         .contentShape(Rectangle())
+                        .mengyuEntrance()
                         .onTapGesture { if !skill.isBuiltin { editing = skill } }
                         .swipeActions(edge: .trailing) {
                             if !skill.isBuiltin {
