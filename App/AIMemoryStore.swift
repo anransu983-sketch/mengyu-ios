@@ -16,6 +16,10 @@ struct AIMemoryEntry: Identifiable, Codable, Equatable, Sendable {
     var source: String
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    /// 被新证据推翻后作废（可选字段兼容旧存档）；作废条目不注入上下文。
+    var invalidatedReason: String?
+    var invalidatedAt: Date?
+    var isInvalidated: Bool { invalidatedReason != nil }
 }
 
 struct AIWorkLedgerEntry: Identifiable, Codable, Equatable, Sendable {
@@ -28,6 +32,10 @@ struct AIWorkLedgerEntry: Identifiable, Codable, Equatable, Sendable {
     var repeatCount: Int = 1
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    /// 被新证据推翻后作废（可选字段兼容旧存档）；作废条目不注入上下文。
+    var invalidatedReason: String?
+    var invalidatedAt: Date?
+    var isInvalidated: Bool { invalidatedReason != nil }
 }
 
 struct AIPersistedBubble: Identifiable, Codable, Equatable, Sendable {
@@ -70,6 +78,8 @@ struct AIMemoryState: Codable, Equatable, Sendable {
     var consolidatedThroughTurn: Int = 0
     var lastConsolidatedAt: Date?
     var summary: String = ""
+    /// 长任务状态（目标/已做/待验证），重启可续（可选字段兼容旧存档）。
+    var agentTask: AgentTaskState?
 
     var unconsolidatedTurnCount: Int {
         max(0, totalTurnsEver - consolidatedThroughTurn)
@@ -113,7 +123,7 @@ enum AIMemoryEngine {
             let text = cleaned(item.text.trimmingCharacters(in: .whitespacesAndNewlines), limit: 500)
             guard text.count >= 4 else { continue }
             let key = normalizedKey(text)
-            if let idx = state.memories.firstIndex(where: { normalizedKey($0.text) == key }) {
+            if let idx = state.memories.firstIndex(where: { !$0.isInvalidated && normalizedKey($0.text) == key }) {
                 state.memories[idx].updatedAt = Date()
                 continue
             }
@@ -212,15 +222,15 @@ enum AIMemoryEngine {
         if !state.summary.isEmpty {
             lines.append("【历史对话摘要】\n\(String(state.summary.prefix(3000)))")
         }
-        if !state.memories.isEmpty {
-            let recent = state.memories.sorted { $0.updatedAt > $1.updatedAt }.prefix(120)
+        if state.memories.contains(where: { !$0.isInvalidated }) {
+            let recent = state.memories.filter { !$0.isInvalidated }.sorted { $0.updatedAt > $1.updatedAt }.prefix(120)
             let body = recent.map { "- [\($0.category)] \($0.text)" }.joined(separator: "\n")
             lines.append("【长期记忆（用户偏好、已做决定、诊断结论；与当前请求冲突时以当前请求为准）】\n\(String(body.prefix(12_000)))")
         }
-        if !state.ledger.isEmpty {
+        if state.ledger.contains(where: { !$0.isInvalidated }) {
             let fmt = DateFormatter()
             fmt.dateFormat = "MM-dd HH:mm"
-            let recent = state.ledger.sorted { $0.updatedAt > $1.updatedAt }.prefix(30)
+            let recent = state.ledger.filter { !$0.isInvalidated }.sorted { $0.updatedAt > $1.updatedAt }.prefix(30)
             let body = recent.map { entry in
                 let repeatText = entry.repeatCount > 1 ? "（已重复 \(entry.repeatCount) 次）" : ""
                 return "- \(fmt.string(from: entry.updatedAt)) \(entry.toolName) \(entry.argsSummary) → \(entry.outcome)：\(entry.summary)\(repeatText)"
@@ -234,6 +244,7 @@ enum AIMemoryEngine {
         2. 用户已拒绝的变更不要重复提出；已生效的变更不要重复提议。
         3. 例外：用户明确要求刷新/再查，或问的是当前实时状态（连接、延迟、流量、活跃连接），必须重新调用工具拿实时数据，不得拿旧台账冒充当前值。
         4. 工具结果与记忆冲突时以工具实时结果为准，并在回答中指出变化。
+        5. 台账与记忆里的旧结论在修复/版本变化后必须重测，不得引旧结论拒绝执行；新证据推翻旧结论时用 propose_invalidate_ledger 作废。
         """)
         return "\n\n" + lines.joined(separator: "\n\n")
     }
@@ -280,6 +291,35 @@ enum AIMemoryEngine {
             memories.append((t, (item["category"] as? String) ?? "诊断"))
         }
         return (summary, memories)
+    }
+
+    /// 作废与 query 匹配的台账/长期记忆结论（被新证据推翻时调用，写明证据）。
+    /// 返回作废条数；作废条目保留在记忆页可见，但不再注入上下文。
+    @discardableResult
+    static func invalidateConclusions(
+        into state: inout AIMemoryState, query: String, evidence: String
+    ) -> Int {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard q.count >= 2 else { return 0 }
+        let reason = cleaned(evidence, limit: 300)
+        var count = 0
+        for idx in state.ledger.indices where !state.ledger[idx].isInvalidated {
+            let hay = (state.ledger[idx].toolName + " " + state.ledger[idx].argsSummary
+                + " " + state.ledger[idx].outcome + " " + state.ledger[idx].summary).lowercased()
+            if hay.contains(q) {
+                state.ledger[idx].invalidatedReason = reason
+                state.ledger[idx].invalidatedAt = Date()
+                count += 1
+            }
+        }
+        for idx in state.memories.indices where !state.memories[idx].isInvalidated {
+            if state.memories[idx].text.lowercased().contains(q) {
+                state.memories[idx].invalidatedReason = reason
+                state.memories[idx].invalidatedAt = Date()
+                count += 1
+            }
+        }
+        return count
     }
 
     static func prune(_ state: inout AIMemoryState) {

@@ -11,12 +11,19 @@ enum ToolPermissionScope: String, CaseIterable, Identifiable, Codable, Sendable 
     case logs
     case writeRuntime
     case writeConfig
+    // 0.5.8 受控写扩容：MCP 默认关，用户在 MCP 页逐项开；App 内 AI 助手默认可用但全部走预览确认。
+    case writeProfile
+    case writeModules
+    case writeSwitches
+    case writeConnection
+    case writeSkillMemory
 
     var id: String { rawValue }
 
     var isWriteScope: Bool {
         switch self {
-        case .writeRuntime, .writeConfig: return true
+        case .writeRuntime, .writeConfig, .writeProfile, .writeModules,
+             .writeSwitches, .writeConnection, .writeSkillMemory: return true
         default: return false
         }
     }
@@ -31,6 +38,11 @@ enum ToolPermissionScope: String, CaseIterable, Identifiable, Codable, Sendable 
         case .logs: return "运行日志（已脱敏）"
         case .writeRuntime: return "受控写：切换模式与策略组"
         case .writeConfig: return "受控写：加规则、改配置与回滚"
+        case .writeProfile: return "受控写：切换配置与订阅导入/更新"
+        case .writeModules: return "受控写：模块写/启停与远程更新"
+        case .writeSwitches: return "受控写：MITM 改包与本地回环开关"
+        case .writeConnection: return "受控写：断开/重连 VPN 与测速选最快"
+        case .writeSkillMemory: return "受控写：skill 与长期记忆管理"
         }
     }
 
@@ -44,16 +56,42 @@ enum ToolPermissionScope: String, CaseIterable, Identifiable, Codable, Sendable 
         case .logs: return "读取 App 日志与隧道内核日志尾部（默认脱敏）"
         case .writeRuntime: return "提交切换出站模式或策略组节点提案（必须人工确认后才生效）"
         case .writeConfig: return "提交新增分流规则、编辑配置或快照回滚提案（走全量校验+预览确认）"
+        case .writeProfile: return "提交切换配置档案、导入订阅（URL 须用户提供）或更新已保存订阅提案，确认后生效并留快照"
+        case .writeModules: return "提交写模块、模块启停、远程模块手动更新提案，确认后生效、重连验证"
+        case .writeSwitches: return "提交 MITM 改包开关、本地回环开关变更提案，确认后生效"
+        case .writeConnection: return "提交断开/重连 VPN、策略组测速选最快节点提案，测速结果预览后确认"
+        case .writeSkillMemory: return "提交新增/编辑/删除 skill、作废台账结论提案，确认后生效"
         }
     }
 }
 
 struct ToolAccessPolicy: Equatable, Codable, Sendable {
-    var enabledScopes: Set<ToolPermissionScope> = Set(ToolPermissionScope.allCases)
+    /// MCP 侧开放的权限域。0.5.8 新增受控写域默认关，用户在 MCP 页逐项开。
+    var enabledScopes: Set<ToolPermissionScope> = ToolAccessPolicy.defaultMCPScopes
     var maskSensitiveData: Bool = true
+    /// App 内 AI 助手侧权限域（可选字段兼容旧存档；nil = 镜像 MCP 已开域 + 0.5.8 新受控写域）。
+    /// AI 助手的新受控写默认可用，但全部走预览+手动确认，skill 不得绕过。
+    var aiEnabledScopes: Set<ToolPermissionScope>?
+
+    static let newWriteScopes: Set<ToolPermissionScope> = [
+        .writeProfile, .writeModules, .writeSwitches, .writeConnection, .writeSkillMemory,
+    ]
+    static var defaultMCPScopes: Set<ToolPermissionScope> {
+        Set(ToolPermissionScope.allCases).subtracting(newWriteScopes)
+    }
 
     func allows(_ scope: ToolPermissionScope) -> Bool {
         enabledScopes.contains(scope)
+    }
+
+    func allows(_ scope: ToolPermissionScope, caller: ToolCallerKind) -> Bool {
+        switch caller {
+        case .mcp:
+            return enabledScopes.contains(scope)
+        case .aiAssistant:
+            if let aiEnabledScopes { return aiEnabledScopes.contains(scope) }
+            return enabledScopes.contains(scope) || Self.newWriteScopes.contains(scope)
+        }
     }
 }
 
@@ -247,6 +285,7 @@ struct ToolRuntimeStatusSnapshot: Sendable {
     var activeProfileGroupCount: Int
     var loopbackEnabled: Bool
     var controllerPort: UInt16
+    var mitmEnabled: Bool = false
 }
 
 struct ToolProfileSummary: Sendable {
@@ -296,13 +335,25 @@ protocol AgentToolDataSource: Sendable {
         newYAML: String,
         reconnectIfConnected: Bool
     ) async throws
+    // 0.5.8 受控写扩容执行（仅确认提案后调用）
+    func applySwitchProfile(profileID: String) async throws
+    func applyImportSubscription(url: String, name: String) async throws -> String
+    func applyUpdateSubscription(profileID: String) async throws -> String
+    func applyUpdateRemoteModule(id: String) async throws -> String
+    func applySetMITMEnabled(_ enabled: Bool) async
+    func applySetLoopbackEnabled(_ enabled: Bool) async
+    func applySetVPNConnected(_ connected: Bool) async throws
+    func applyUpsertSkill(_ skill: AgentSkill) async
+    func applyDeleteSkill(id: String) async throws
+    func applyInvalidateLedger(query: String, evidence: String) async -> Int
+    func ledgerMatchCount(query: String) async -> Int
 }
 
-// MARK: - 共用工具注册表（16 个只读工具 + 5 个受控写提案工具 + 2 个模块写工具，供 MCP 与 App 内 AI 助手共用）
+// MARK: - 共用工具注册表（只读工具 + 受控写提案工具，供 MCP 与 App 内 AI 助手共用；写工具全部预览确认）
 
 final class AgentToolRegistry: @unchecked Sendable {
     static let allDefinitions: [AgentToolDefinition] = [
-        // --- 只读工具（16 个） ---
+        // --- 只读工具 ---
         AgentToolDefinition(
             name: "get_connection_status",
             title: "获取连接状态",
@@ -469,16 +520,16 @@ final class AgentToolRegistry: @unchecked Sendable {
         AgentToolDefinition(
             name: "write_module",
             title: "写改包模块",
-            description: "保存一个梦屿改包模块（Surge 风格子集：[URL Rewrite] reject/reject-dict/reject-array/redirect、[Body Rewrite] json-del/json-set/regex-replace、[Script]+[Script Code 名称] JS 用 $response/$done、[MITM] hostname 清单）。默认保存为未启用草稿；仅当用户在对话中明确要求自动化去广告时才传 enable=true 直接启用（仅 App 内 AI 助手可启用，MCP 调用强制草稿）。启用后需断开重连 VPN 生效，必须如实告诉用户。先用 get_mitm_capture 看真实流量再写，不要凭空编域名。",
-            scope: .writeConfig,
+            description: "提交保存梦屿改包模块的提案（Surge 风格子集：[URL Rewrite] reject/reject-dict/reject-array/redirect、[Body Rewrite] json-del/json-set/regex-replace、[Script]+[Script Code 名称] JS 用 $response/$done、[MITM] hostname 清单）。enable=true 表示确认后保存并启用。全部走预览+用户手动确认，确认后回读 list_modules 核对并提示断开重连验证。先用 get_mitm_capture 看真实流量再写，不要凭空编域名。",
+            scope: .writeModules,
             isWrite: true,
             inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"模块 ID，英文小写加连字符，如 bilibili-adblock"},"text":{"type":"string","description":"模块全文，含 #!name= 与各段"},"enable":{"type":"boolean","description":"是否直接启用，仅用户明确要求自动化时传 true"}},"required":["id","text"],"additionalProperties":false}"#
         ),
         AgentToolDefinition(
             name: "set_module_enabled",
             title: "启用/停用模块",
-            description: "启用或停用已保存的改包模块。仅 App 内 AI 助手可执行且需用户明确要求；变更后需断开重连 VPN 生效。",
-            scope: .writeConfig,
+            description: "提交启用或停用已保存改包模块的提案，预览+用户手动确认后生效；确认后回读 list_modules 核对，变更需断开重连 VPN 生效。",
+            scope: .writeModules,
             isWrite: true,
             inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"],"additionalProperties":false}"#
         ),
@@ -489,6 +540,106 @@ final class AgentToolRegistry: @unchecked Sendable {
             scope: .writeConfig,
             isWrite: true,
             inputSchemaJSON: #"{"type":"object","properties":{"snapshot_id":{"type":"string","description":"目标快照 ID"}},"required":["snapshot_id"],"additionalProperties":false}"#
+        ),
+
+        // --- Skill 只读（正文按需加载） ---
+        AgentToolDefinition(
+            name: "list_skills",
+            title: "列出可用 Skill",
+            description: "列出已启用 skill 的名称与触发说明（不含正文）。任务匹配时用 load_skill 加载手册。",
+            scope: .status,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "load_skill",
+            title: "加载 Skill 手册",
+            description: "按 id 或名称加载 skill 手册正文并按手册流程推进。skill 只指导流程，不得绕过受控写确认与密钥打码。",
+            scope: .status,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"skill id 或名称"}},"required":["id"],"additionalProperties":false}"#
+        ),
+
+        // --- 0.5.8 受控写扩容（预览 + 手动确认 + 快照/活动日志） ---
+        AgentToolDefinition(
+            name: "propose_switch_profile",
+            title: "提议切换配置档案",
+            description: "提交切换当前配置档案的提案（先 get_profiles_summary 拿 profile_id）。确认后切换并留回滚快照，提示重连生效。",
+            scope: .writeProfile,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"profile_id":{"type":"string"}},"required":["profile_id"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_import_subscription",
+            title: "提议导入订阅",
+            description: "提交导入订阅提案。URL 必须由用户在本轮提供，不得静默抓新源或编造链接；预览只显示域名（脱敏），确认后下载校验保存并留快照。",
+            scope: .writeProfile,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"url":{"type":"string","description":"用户提供的订阅 URL"},"name":{"type":"string","description":"可选配置名称"}},"required":["url"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_update_subscription",
+            title: "提议更新订阅",
+            description: "提交更新已保存订阅的提案（只用该配置已保存的订阅地址，不抓新源）。确认后下载校验，失败保留旧配置并显示原因。",
+            scope: .writeProfile,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"profile_id":{"type":"string"}},"required":["profile_id"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_update_remote_module",
+            title: "提议更新远程模块",
+            description: "提交手动更新远程模块的提案。确认后拉取更新，失败保留旧版并显示原因；更新后提示断开重连验证。",
+            scope: .writeModules,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"模块 ID"}},"required":["id"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_set_mitm_enabled",
+            title: "提议开关 MITM 改包",
+            description: "提交打开/关闭 MITM 改包开关的提案，确认后生效，提示断开重连验证。",
+            scope: .writeSwitches,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"enabled":{"type":"boolean"}},"required":["enabled"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_set_loopback_enabled",
+            title: "提议开关本地回环",
+            description: "提交打开/关闭本地回环（10.7.0.1）的提案，确认后生效，提示断开重连验证。",
+            scope: .writeSwitches,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"enabled":{"type":"boolean"}},"required":["enabled"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_set_vpn_connected",
+            title: "提议断开/重连 VPN",
+            description: "提交断开或重新连接 VPN 的提案，用户确认后执行。重连用于让模块/配置变更生效。",
+            scope: .writeConnection,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"connected":{"type":"boolean","description":"true=连接/重连，false=断开"}},"required":["connected"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_fastest_proxy",
+            title: "提议测速选最快节点",
+            description: "对指定 Selector 策略组成员逐个测速，把测速结果与最快节点做成预览提案，用户确认后才切换。",
+            scope: .writeConnection,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"group":{"type":"string","description":"策略组名称"}},"required":["group"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_manage_skill",
+            title: "提议管理 Skill",
+            description: "提交新增/编辑/删除用户 skill 的提案（action=upsert/delete）。手册不得含真实凭据；内置 skill 不可删。确认后生效。",
+            scope: .writeSkillMemory,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["upsert","delete"]},"id":{"type":"string"},"name":{"type":"string"},"trigger":{"type":"string","description":"触发说明"},"body":{"type":"string","description":"手册正文"},"enabled":{"type":"boolean"}},"required":["action","id"],"additionalProperties":false}"#
+        ),
+        AgentToolDefinition(
+            name: "propose_invalidate_ledger",
+            title: "提议作废台账结论",
+            description: "新证据推翻旧台账/长期记忆结论时，提交作废提案：query 为匹配关键词，evidence 写明被什么新证据推翻。确认后作废条目不再注入上下文。",
+            scope: .writeSkillMemory,
+            isWrite: true,
+            inputSchemaJSON: #"{"type":"object","properties":{"query":{"type":"string"},"evidence":{"type":"string"}},"required":["query","evidence"],"additionalProperties":false}"#
         ),
     ]
 
@@ -513,9 +664,9 @@ final class AgentToolRegistry: @unchecked Sendable {
         self.snapshotStore = snapshotStore
     }
 
-    func availableDefinitions() -> [AgentToolDefinition] {
+    func availableDefinitions(caller: ToolCallerKind = .mcp) -> [AgentToolDefinition] {
         let policy = policyProvider()
-        return Self.allDefinitions.filter { policy.allows($0.scope) }
+        return Self.allDefinitions.filter { policy.allows($0.scope, caller: caller) }
     }
 
     func callTool(
@@ -534,8 +685,10 @@ final class AgentToolRegistry: @unchecked Sendable {
         }
 
         let policy = policyProvider()
-        guard policy.allows(def.scope) else {
-            let msg = "权限被拒绝：当前未开放「\(def.scope.title)」权限，请在梦屿「工具 → MCP 服务」中开启。"
+        guard policy.allows(def.scope, caller: caller) else {
+            let msg = caller == .mcp
+                ? "权限被拒绝：MCP 当前未开放「\(def.scope.title)」权限（新受控写默认关），请在梦屿「工具 → MCP 服务」中逐项开启。"
+                : "权限被拒绝：当前未开放「\(def.scope.title)」权限，请在梦屿「工具 → MCP 服务」中开启。"
             activityLog.record(
                 caller: caller, toolName: name, arguments: arguments,
                 outcome: .denied, detail: msg, durationMs: elapsedMs(since: started)
@@ -544,18 +697,6 @@ final class AgentToolRegistry: @unchecked Sendable {
         }
 
         do {
-            if name == "write_module" || name == "set_module_enabled" {
-                let payload = try await executeModuleWrite(
-                    name: name, arguments: arguments, caller: caller)
-                let text = encodeJSON(payload)
-                activityLog.record(
-                    caller: caller, toolName: name, arguments: arguments,
-                    outcome: .ok, detail: String(text.prefix(200)),
-                    durationMs: elapsedMs(since: started)
-                )
-                return AgentToolCallResult(
-                    isError: false, text: text, permissionDenied: false)
-            }
             if def.isWrite {
                 let proposal = try await buildWriteProposal(
                     name: name,
@@ -571,7 +712,7 @@ final class AgentToolRegistry: @unchecked Sendable {
                     "summary": proposal.summary,
                     "validation": proposal.validationSummary,
                     "diffPreview": proposal.diffPreview,
-                    "message": "已通过校验并生成变更预览，等待用户在梦屿 App 内确认后才会生效；请勿假定已生效。",
+                    "message": "已生成变更预览，等待用户在梦屿 App 内确认后才会生效；请勿假定已生效。确认后须回读状态核对并提示断开重连验证；pending 时停下等确认，不要反复轮询。",
                 ]
                 let text = encodeJSON(responseObj)
                 activityLog.record(
@@ -663,6 +804,72 @@ final class AgentToolRegistry: @unchecked Sendable {
                     reconnectIfConnected: reconnectIfConnected
                 )
                 noticeDetail = "已回滚配置「\(profileName)」到选定快照"
+
+            case .switchProfile(let profileID, _, let toName):
+                if let current = await dataSource.activeProfileDetail() {
+                    let snap = try snapshotStore.saveSnapshot(
+                        profileID: current.id, profileName: current.name,
+                        yaml: current.yaml, reason: "切换配置前自动备份")
+                    backupSnapshotID = snap.id
+                }
+                try await dataSource.applySwitchProfile(profileID: profileID)
+                noticeDetail = "已切换到配置「\(toName)」，已留回滚快照；断开重连后生效"
+
+            case .importSubscription(let url, let name):
+                if let current = await dataSource.activeProfileDetail() {
+                    let snap = try snapshotStore.saveSnapshot(
+                        profileID: current.id, profileName: current.name,
+                        yaml: current.yaml, reason: "导入订阅前自动备份")
+                    backupSnapshotID = snap.id
+                }
+                noticeDetail = try await dataSource.applyImportSubscription(url: url, name: name)
+
+            case .updateSubscription(let profileID, _):
+                if let current = await dataSource.activeProfileDetail() {
+                    let snap = try snapshotStore.saveSnapshot(
+                        profileID: current.id, profileName: current.name,
+                        yaml: current.yaml, reason: "更新订阅前自动备份")
+                    backupSnapshotID = snap.id
+                }
+                noticeDetail = try await dataSource.applyUpdateSubscription(profileID: profileID)
+
+            case .writeModule(let id, let text, let enable):
+                let result = await dataSource.saveModule(id: id, text: text, enable: enable)
+                noticeDetail = "模块「\(result["name"] ?? id)」已保存\(enable ? "并启用，断开重连后改包生效" : "为未启用草稿")；请回读 list_modules 核对"
+
+            case .setModuleEnabled(let id, let name, let enabled):
+                let result = await dataSource.setModuleEnabled(id: id, enabled: enabled)
+                guard (result["exists"] as? Bool) == true else {
+                    throw ClashAPIError.invalidPayload("模块「\(name)」不存在，启停未执行")
+                }
+                noticeDetail = "模块「\(name)」已\(enabled ? "启用" : "停用")，断开重连后生效"
+
+            case .updateRemoteModule(let id, _):
+                noticeDetail = try await dataSource.applyUpdateRemoteModule(id: id)
+
+            case .setMITMEnabled(let enabled):
+                await dataSource.applySetMITMEnabled(enabled)
+                noticeDetail = "MITM 改包开关已\(enabled ? "打开" : "关闭")，断开重连后生效"
+
+            case .setLoopbackEnabled(let enabled):
+                await dataSource.applySetLoopbackEnabled(enabled)
+                noticeDetail = "本地回环已\(enabled ? "打开" : "关闭")，断开重连后生效"
+
+            case .setVPNConnected(let connected):
+                try await dataSource.applySetVPNConnected(connected)
+                noticeDetail = connected ? "已发起 VPN 连接/重连" : "已断开 VPN"
+
+            case .upsertSkill(let skill):
+                await dataSource.applyUpsertSkill(skill)
+                noticeDetail = "Skill「\(skill.name)」已保存\(skill.enabled ? "并启用" : "（未启用）")"
+
+            case .deleteSkill(let id, let name):
+                try await dataSource.applyDeleteSkill(id: id)
+                noticeDetail = "Skill「\(name)」已删除"
+
+            case .invalidateLedger(let query, let evidence):
+                let count = await dataSource.applyInvalidateLedger(query: query, evidence: evidence)
+                noticeDetail = "已作废 \(count) 条与「\(query)」匹配的旧结论，不再注入上下文"
             }
 
             let updated = proposalStore.markApplied(id: id, snapshotIDBeforeApply: backupSnapshotID) ?? proposal
@@ -709,50 +916,17 @@ final class AgentToolRegistry: @unchecked Sendable {
         )
     }
 
-    // MARK: - 模块写工具（草稿默认未启用；启用仅限 App 内 AI 助手且用户明确要求自动化）
+    // MARK: - 模块写提案校验（保存/启停全部走预览确认，不再直写）
 
-    private func executeModuleWrite(
-        name: String, arguments: [String: Any], caller: ToolCallerKind
-    ) async throws -> [String: Any] {
-        if name == "write_module" {
-            guard let id = (arguments["id"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
-                  let text = arguments["text"] as? String,
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw ClashAPIError.invalidPayload("缺少必需参数 id 或 text")
-            }
-            let parsed = ModuleEngine.parse(id: id, text: text)
-            if parsed.mitmHostnames.isEmpty
-                && (!parsed.urlRewrites.isEmpty || !parsed.bodyRewrites.isEmpty
-                    || !parsed.scripts.isEmpty) {
-                throw ClashAPIError.invalidPayload(
-                    "模块含改写/脚本但缺 [MITM] hostname 清单，改包不会生效；补上目标域名再保存。")
-            }
-            let requestedEnable = (arguments["enable"] as? Bool) ?? false
-            let enable = requestedEnable && caller == .aiAssistant
-            var result = await dataSource.saveModule(id: id, text: text, enable: enable)
-            result["parseErrors"] = parsed.parseErrors
-            result["mitmHostnames"] = parsed.mitmHostnames
-            if requestedEnable && !enable {
-                result["note"] = "MCP 调用不能直接启用模块，已保存为未启用草稿，请用户在模块页确认启用。"
-            } else if enable {
-                result["note"] = "模块已启用，需断开重连 VPN 后改包生效；重连后让用户打开目标 App，再用 get_mitm_capture 验证。"
-            } else {
-                result["note"] = "模块已保存为未启用草稿，请用户在「工具 → 模块与改包」确认启用后断开重连。"
-            }
-            return result
+    private func validateModuleText(id: String, text: String) throws -> MengYuModule {
+        let parsed = ModuleEngine.parse(id: id, text: text)
+        if parsed.mitmHostnames.isEmpty
+            && (!parsed.urlRewrites.isEmpty || !parsed.bodyRewrites.isEmpty
+                || !parsed.scripts.isEmpty) {
+            throw ClashAPIError.invalidPayload(
+                "模块含改写/脚本但缺 [MITM] hostname 清单，改包不会生效；补上目标域名再保存。")
         }
-        guard let id = (arguments["id"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
-              let enabled = arguments["enabled"] as? Bool else {
-            throw ClashAPIError.invalidPayload("缺少必需参数 id 或 enabled")
-        }
-        guard caller == .aiAssistant else {
-            throw ClashAPIError.invalidPayload("MCP 调用不能启用/停用模块，请用户在模块页操作。")
-        }
-        var result = await dataSource.setModuleEnabled(id: id, enabled: enabled)
-        result["note"] = "已\(enabled ? "启用" : "停用")，需断开重连 VPN 生效。"
-        return result
+        return parsed
     }
 
     // MARK: - 写提案构造与校验（不产生任何副作用）
@@ -921,6 +1095,262 @@ final class AgentToolRegistry: @unchecked Sendable {
                 status: .pending
             )
 
+        case "write_module":
+            guard let id = (arguments["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+                  let text = arguments["text"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 id 或 text")
+            }
+            let parsed = try validateModuleText(id: id, text: text)
+            let enable = (arguments["enable"] as? Bool) ?? false
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "保存模块「\(parsed.name)」\(enable ? "并启用" : "（草稿）")",
+                summary: "保存模块 \(id)（URL重写 \(parsed.urlRewrites.count) · Body改写 \(parsed.bodyRewrites.count) · 脚本 \(parsed.scripts.count) · MITM域名 \(parsed.mitmHostnames.joined(separator: ", "))）。确认后\(enable ? "启用并打开改包开关，断开重连生效" : "保存为未启用草稿")。",
+                validationSummary: parsed.parseErrors.isEmpty
+                    ? "模块解析通过" : "解析提示：\(parsed.parseErrors.joined(separator: "；"))",
+                diffPreview: String(SensitiveMasker.maskText(text).prefix(4000)),
+                action: .writeModule(id: id, text: text, enable: enable),
+                createdAt: Date(), status: .pending)
+
+        case "set_module_enabled":
+            guard let id = (arguments["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+                  let enabled = arguments["enabled"] as? Bool else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 id 或 enabled")
+            }
+            let modules = await dataSource.moduleSummaries()
+            guard let row = modules.first(where: { ($0["id"] as? String) == id }) else {
+                throw ClashAPIError.invalidPayload("未找到模块 \(id)，先 list_modules 核对")
+            }
+            let moduleName = (row["name"] as? String) ?? id
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "\(enabled ? "启用" : "停用")模块「\(moduleName)」",
+                summary: "确认后\(enabled ? "启用" : "停用")模块 \(id)，断开重连 VPN 后生效。",
+                validationSummary: "模块存在校验通过",
+                diffPreview: "- \(id) enabled=\((row["enabled"] as? Bool) ?? false)\n+ \(id) enabled=\(enabled)",
+                action: .setModuleEnabled(id: id, name: moduleName, enabled: enabled),
+                createdAt: Date(), status: .pending)
+
+        case "propose_switch_profile":
+            guard let profileID = (arguments["profile_id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !profileID.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 profile_id")
+            }
+            let profiles = await dataSource.profileSummaries()
+            guard let target = profiles.first(where: { $0.id == profileID }) else {
+                throw ClashAPIError.invalidPayload("未找到配置档案 \(profileID)，先 get_profiles_summary 核对")
+            }
+            let currentName = profiles.first(where: { $0.isActive })?.name ?? "（无）"
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "切换配置到「\(target.name)」",
+                summary: "从「\(currentName)」切换到「\(target.name)」（\(target.nodeCount) 节点 · \(target.groupCount) 策略组）。确认前自动留回滚快照，断开重连后生效。",
+                validationSummary: "配置档案存在校验通过",
+                diffPreview: "- 当前配置: \(currentName)\n+ 当前配置: \(target.name)",
+                action: .switchProfile(profileID: profileID, fromName: currentName, toName: target.name),
+                createdAt: Date(), status: .pending)
+
+        case "propose_import_subscription":
+            guard let urlText = (arguments["url"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  let url = URL(string: urlText),
+                  url.scheme == "http" || url.scheme == "https",
+                  let host = url.host else {
+                throw ClashAPIError.invalidPayload("url 必须是用户提供的合法 http(s) 订阅链接")
+            }
+            let name = ((arguments["name"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? host
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "导入订阅「\(name)」",
+                summary: "从 \(host) 导入订阅并保存为配置「\(name)」（链接脱敏预览，不回显 token）。确认前自动留快照，下载校验失败不落盘并显示原因。",
+                validationSummary: "URL 格式校验通过（内容在确认后下载校验）",
+                diffPreview: "+ 订阅来源: \(SensitiveMasker.maskURL(urlText))\n+ 配置名称: \(name)",
+                action: .importSubscription(url: urlText, name: name),
+                createdAt: Date(), status: .pending)
+
+        case "propose_update_subscription":
+            guard let profileID = (arguments["profile_id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !profileID.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 profile_id")
+            }
+            let profiles = await dataSource.profileSummaries()
+            guard let target = profiles.first(where: { $0.id == profileID }) else {
+                throw ClashAPIError.invalidPayload("未找到配置档案 \(profileID)")
+            }
+            guard let saved = target.sourceURL, !saved.isEmpty else {
+                throw ClashAPIError.invalidPayload("配置「\(target.name)」没有已保存的订阅地址，不能更新（不静默抓新源）")
+            }
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "更新订阅「\(target.name)」",
+                summary: "用已保存订阅地址（\(target.sourceHost ?? "未知域名")）更新「\(target.name)」。确认前自动留快照，失败保留旧配置并显示原因，断开重连后生效。",
+                validationSummary: "已保存订阅地址校验通过",
+                diffPreview: "  订阅来源: \(SensitiveMasker.maskURL(saved))\n  配置: \(target.name)（\(target.nodeCount) 节点）",
+                action: .updateSubscription(profileID: profileID, profileName: target.name),
+                createdAt: Date(), status: .pending)
+
+        case "propose_update_remote_module":
+            guard let id = (arguments["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 id")
+            }
+            let modules = await dataSource.moduleSummaries()
+            guard let row = modules.first(where: { ($0["id"] as? String) == id }) else {
+                throw ClashAPIError.invalidPayload("未找到模块 \(id)")
+            }
+            guard (row["isRemote"] as? Bool) == true else {
+                throw ClashAPIError.invalidPayload("模块「\((row["name"] as? String) ?? id)」不是远程模块，没有可更新的来源链接")
+            }
+            let moduleName = (row["name"] as? String) ?? id
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "更新远程模块「\(moduleName)」",
+                summary: "从已保存来源（\((row["remoteHost"] as? String) ?? "未知域名")）手动更新模块 \(id)。失败保留旧版并显示原因，更新后断开重连验证。",
+                validationSummary: "远程模块校验通过",
+                diffPreview: "  模块: \(moduleName)（\(id)）\n  来源: \((row["remoteHost"] as? String) ?? "?")",
+                action: .updateRemoteModule(id: id, name: moduleName),
+                createdAt: Date(), status: .pending)
+
+        case "propose_set_mitm_enabled", "propose_set_loopback_enabled":
+            guard let enabled = arguments["enabled"] as? Bool else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 enabled")
+            }
+            let status = await dataSource.runtimeStatus()
+            let isMITM = name == "propose_set_mitm_enabled"
+            let current = isMITM ? status.mitmEnabled : status.loopbackEnabled
+            let label = isMITM ? "MITM 改包开关" : "本地回环（10.7.0.1）"
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "\(enabled ? "打开" : "关闭")\(label)",
+                summary: "确认后\(label)将\(enabled ? "打开" : "关闭")，断开重连 VPN 后生效；确认后回读状态核对。",
+                validationSummary: "当前状态已回读：\(current ? "开" : "关")",
+                diffPreview: "- \(label): \(current ? "开" : "关")\n+ \(label): \(enabled ? "开" : "关")",
+                action: isMITM ? .setMITMEnabled(enabled) : .setLoopbackEnabled(enabled),
+                createdAt: Date(), status: .pending)
+
+        case "propose_set_vpn_connected":
+            guard let connected = arguments["connected"] as? Bool else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 connected")
+            }
+            let status = await dataSource.runtimeStatus()
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: connected ? "连接/重连 VPN" : "断开 VPN",
+                summary: connected
+                    ? "确认后用当前配置「\(status.activeProfileName)」发起连接（模块/配置变更随重连生效）。"
+                    : "确认后断开 VPN，代理与改包随之停止。",
+                validationSummary: "当前状态：\(status.vpnStatus)",
+                diffPreview: "- VPN: \(status.vpnStatus)\n+ VPN: \(connected ? "连接" : "断开")",
+                action: .setVPNConnected(connected),
+                createdAt: Date(), status: .pending)
+
+        case "propose_fastest_proxy":
+            guard let groupName = (arguments["group"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !groupName.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 group")
+            }
+            let snap = try await dataSource.fetchProxies()
+            guard let group = snap.groups.first(where: { $0.name == groupName }) else {
+                throw ClashAPIError.invalidPayload("未找到策略组「\(groupName)」")
+            }
+            guard group.isSelectable else {
+                throw ClashAPIError.invalidPayload("策略组「\(groupName)」不是手动选择（Selector）组，不能切换节点")
+            }
+            let candidates = Array(group.all.filter {
+                !["DIRECT", "REJECT", "REJECT-DROP", "PASS"].contains($0.uppercased())
+            }.prefix(30))
+            guard !candidates.isEmpty else {
+                throw ClashAPIError.invalidPayload("策略组「\(groupName)」没有可测速的节点成员")
+            }
+            var results: [(name: String, delay: Int)] = []
+            for node in candidates {
+                let delay = (try? await dataSource.testNodeDelay(name: node, timeoutMs: 5000)) ?? 0
+                results.append((node, delay))
+            }
+            let reachable = results.filter { $0.delay > 0 }.sorted { $0.delay < $1.delay }
+            guard let fastest = reachable.first else {
+                throw ClashAPIError.invalidPayload(
+                    "策略组「\(groupName)」\(candidates.count) 个节点测速全部失败，未生成切换提案；先查连接与节点状态")
+            }
+            let table = results.sorted { ($0.delay == 0 ? Int.max : $0.delay) < ($1.delay == 0 ? Int.max : $1.delay) }
+                .map { "  \($0.name): \($0.delay > 0 ? "\($0.delay) ms" : "超时")" }
+                .joined(separator: "\n")
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "切换「\(groupName)」到最快节点「\(fastest.name)」",
+                summary: "已测速 \(candidates.count) 个节点，最快「\(fastest.name)」\(fastest.delay) ms（当前「\(group.now)」）。确认后切换，立即生效不断开 VPN。",
+                validationSummary: "测速完成：\(reachable.count)/\(candidates.count) 个可达",
+                diffPreview: "- \(groupName): \(group.now)\n+ \(groupName): \(fastest.name)（\(fastest.delay) ms）\n测速结果:\n\(table)",
+                action: .selectProxy(group: groupName, from: group.now, to: fastest.name),
+                createdAt: Date(), status: .pending)
+
+        case "propose_manage_skill":
+            guard let actionRaw = (arguments["action"] as? String)?.lowercased(),
+                  let skillID = (arguments["id"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !skillID.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 action 或 id")
+            }
+            let existing = AgentSkillStore.allSkills()
+            if actionRaw == "delete" {
+                guard let found = existing.first(where: { $0.id == skillID }) else {
+                    throw ClashAPIError.invalidPayload("未找到 skill \(skillID)")
+                }
+                guard !found.isBuiltin else {
+                    throw ClashAPIError.invalidPayload("内置 skill「\(found.name)」不可删除，只能停用")
+                }
+                return WriteProposal(
+                    id: proposalID, caller: caller, toolName: name,
+                    title: "删除 Skill「\(found.name)」",
+                    summary: "确认后删除用户 skill \(skillID)，其手册不再注入索引。",
+                    validationSummary: "用户 skill 校验通过",
+                    diffPreview: "- skill: \(found.name)（\(skillID)）",
+                    action: .deleteSkill(id: skillID, name: found.name),
+                    createdAt: Date(), status: .pending)
+            }
+            guard actionRaw == "upsert",
+                  let skillName = (arguments["name"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !skillName.isEmpty,
+                  let trigger = (arguments["trigger"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !trigger.isEmpty,
+                  let body = arguments["body"] as? String,
+                  !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ClashAPIError.invalidPayload("upsert 需要 name / trigger / body")
+            }
+            let skill = AgentSkill(
+                id: skillID, name: skillName, trigger: trigger,
+                body: SensitiveMasker.maskText(body),
+                enabled: (arguments["enabled"] as? Bool) ?? true,
+                isBuiltin: existing.first(where: { $0.id == skillID })?.isBuiltin ?? false)
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "保存 Skill「\(skillName)」",
+                summary: "确认后保存 skill \(skillID)（\(skill.enabled ? "启用" : "未启用")），触发说明进上下文索引，正文按需加载。手册已脱敏，不得含真实凭据。",
+                validationSummary: "skill 字段校验通过",
+                diffPreview: "+ skill: \(skillName)（\(skillID)）\n+ 触发: \(trigger)\n+ 正文: \(body.count) 字（脱敏预览）\n\(String(SensitiveMasker.maskText(body).prefix(1500)))",
+                action: .upsertSkill(skill: skill),
+                createdAt: Date(), status: .pending)
+
+        case "propose_invalidate_ledger":
+            guard let query = (arguments["query"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), query.count >= 2,
+                  let evidence = (arguments["evidence"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !evidence.isEmpty else {
+                throw ClashAPIError.invalidPayload("需要 query（≥2字）与 evidence（新证据）")
+            }
+            let matchCount = await dataSource.ledgerMatchCount(query: query)
+            return WriteProposal(
+                id: proposalID, caller: caller, toolName: name,
+                title: "作废旧结论「\(query)」",
+                summary: "匹配到 \(matchCount) 条台账/长期记忆结论。确认后作废并记录证据，作废条目不再注入上下文（记忆页仍可见作废状态）。",
+                validationSummary: "匹配 \(matchCount) 条",
+                diffPreview: "- 作废匹配: \(query)\n+ 证据: \(SensitiveMasker.maskText(evidence))",
+                action: .invalidateLedger(query: query, evidence: evidence),
+                createdAt: Date(), status: .pending)
+
         default:
             throw ClashAPIError.invalidPayload("未实现的写提案工具 \(name)")
         }
@@ -960,7 +1390,37 @@ final class AgentToolRegistry: @unchecked Sendable {
                     dict["extensionMemoryReadable"] = ClashAPIClient.formatBytes(Int64(mem.displayBytes))
                 }
             }
+            dict["mitmEnabled"] = st.mitmEnabled
             return dict
+
+        case "list_skills":
+            let skills = AgentSkillStore.allSkills().filter { $0.enabled }
+            return [
+                "count": skills.count,
+                "skills": skills.map {
+                    ["id": $0.id, "name": $0.name, "trigger": $0.trigger,
+                     "builtin": $0.isBuiltin] as [String: Any]
+                },
+                "hint": "任务匹配时用 load_skill 加载手册正文再推进。",
+            ]
+
+        case "load_skill":
+            guard let key = (arguments["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+                throw ClashAPIError.invalidPayload("缺少必需参数 id")
+            }
+            guard let skill = AgentSkillEngine.find(
+                idOrName: key, skills: AgentSkillStore.allSkills()) else {
+                throw ClashAPIError.invalidPayload("未找到 skill「\(key)」，先 list_skills 核对")
+            }
+            guard skill.enabled else {
+                throw ClashAPIError.invalidPayload("skill「\(skill.name)」已停用")
+            }
+            return [
+                "id": skill.id, "name": skill.name, "trigger": skill.trigger,
+                "body": skill.body,
+                "note": "按手册推进；skill 只指导流程，不得绕过受控写确认与密钥打码。",
+            ]
 
         case "get_profiles_summary":
             let items = await dataSource.profileSummaries()

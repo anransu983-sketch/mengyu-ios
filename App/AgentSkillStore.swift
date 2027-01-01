@@ -1,0 +1,323 @@
+import Foundation
+
+// MARK: - Agent Skill 机制（内置手册 + 用户自定义，纯 Foundation 可自测）
+//
+// 设计：
+// - 上下文每轮只注入已启用 skill 的「名称 + 触发说明」索引，正文按需 load_skill 加载，不全量塞。
+// - skill 只指导流程，不得绕过受控写预览确认与密钥打码；手册不得含真实凭据。
+// - 用户 skill 存主 App 沙盒 JSON；内置 skill 随 App 出厂、不可删（可停用状态存用户侧覆盖表）。
+
+struct AgentSkill: Identifiable, Codable, Equatable, Sendable {
+    var id: String
+    var name: String
+    /// 触发说明：一句话写清什么任务该用它（进上下文索引）。
+    var trigger: String
+    /// 手册正文（按需加载）。
+    var body: String
+    var enabled: Bool = true
+    var isBuiltin: Bool = false
+    var updatedAt: Date = Date()
+}
+
+enum AgentSkillEngine {
+    static let builtinSkills: [AgentSkill] = [
+        AgentSkill(
+            id: "mitm-adblock",
+            name: "MITM 去广告自动化",
+            trigger: "用户要给某个 App 去广告、抓包改包、写/改 MITM 模块、YouTube 等流媒体去广告时使用",
+            body: """
+            【MITM 去广告自动化手册】
+            流程（多步自主推进，每步看工具结果再决定下一步，不要一步就下结论）：
+            1. list_modules 查改包开关、CA 是否生成、已启用模块与 MITM 域名；CA 未生成/未信任时引导用户去「工具 → 模块与改包」完成一次性安装信任，你无法代办，但其余步骤照常推进。
+            2. 抓包为 0 先查前置条件：改包开关、CA、已启用模块是否带目标域名、是否断开重连过。没有已启用模块带目标域名时抓包必然为 0——先 write_module 写只带 [MITM] 域名清单的抓包模块（enable=true 提交启用提案），等用户确认并重连后再抓。
+            3. get_mitm_capture 看真实接口、状态码与广告字段；只根据真实抓包写改写，不凭空编域名和字段。二进制 protobuf 接口用 binary_body 脚本（bodyBase64 + atob/btoa），先看抓包里的 proto 字段直方图再写字段级改写。
+            4. write_module 写模块并启用（提案经用户确认生效），提醒断开重连；重连后让用户打开目标 App，再 get_mitm_capture 验证改写命中。没命中就读日志定位（域名没覆盖/脚本报错/字段不对/QUIC 未拦截），改一轮再验，不要宣布不可能。
+            证据纪律（硬规则）：
+            - 无握手失败原文证据不得断言证书绑定/SSL Pinning。看到 -9806 先分方向：server=false 是 MITM→上游方向失败（上游 TLS/代理链问题），不是客户端拒绝我们的证书；server=true 才是客户端→MITM 方向。
+            - 抓包里有请求脚本运行记录或明文请求，即证明客户端解密已通，不要再说证书不被信任/绑定死结。
+            - 旧台账结论在修复或版本变化后必须重测，不得引台账旧结论拒绝执行；新证据推翻旧结论时用 propose_invalidate_ledger 作废并写明证据。
+            - YouTube 等主流 App 在 Surge/Loon/Egern 上靠 MITM + QUIC(UDP) 拦截回落 TCP + youtubei 二进制脚本去广告是成熟做法，不要说做不了。
+            """,
+            isBuiltin: true),
+        AgentSkill(
+            id: "module-import-update",
+            name: "模块导入与远程更新",
+            trigger: "用户要导入 Surge/Loon/Egern 模块链接、更新远程模块、或模块导入后不生效时使用",
+            body: """
+            【模块导入与远程更新手册】
+            1. 先 list_modules 看已有模块与远程来源，避免重复导入同一模块。
+            2. 远程模块手动更新用 propose_update_remote_module 提交提案（预览显示模块名与来源域名），用户确认后拉取；失败保留旧版，把失败原因如实告诉用户，不要假装已更新。
+            3. 导入新模块：用户给链接时走模块页导入或 write_module 保存正文；Surge/Loon/Egern YAML 格式梦屿会自动转换，转换后核对 parseErrors 与 MITM 域名清单，缺 [MITM] 域名时改包不会生效。
+            4. 启用/停用用 set_module_enabled 提案；任何模块变更后都要断开重连 VPN 才生效，确认后回读 list_modules 核对启用状态，并提示用户重连验证。
+            5. 更新后验证：重连后 get_mitm_capture 看改写是否命中；没命中先查域名覆盖与脚本错误，再决定改模块还是回退旧版。
+            """,
+            isBuiltin: true),
+        AgentSkill(
+            id: "connection-troubleshoot",
+            name: "连接故障排查",
+            trigger: "VPN 连不上、首连失败、连接后没网、断开重连异常、载荷超限、规则解析失败时使用",
+            body: """
+            【连接故障排查手册】
+            1. 先 get_connection_status + get_logs(source=both) 拿真实状态与日志原文，按日志定案，不要猜。
+            2. 已知坑对照：
+               - 首连 NEVPNConnectionErrorDomain 12：多为扩展首拉起失败，梦屿已内置自动重试；日志里第二次连接成功即已恢复，不要当死结。
+               - MITM 载荷超限：日志会写「模块载荷过大，改包未启用，连接不受影响」——这是丢改包保连接的兜底，连接本身没坏；处理是精简模块脚本体积，不是查证书。
+               - 规则解析失败（parse config rules 错误）：多为注入规则缩进与配置不一致或规则语法错，定位到具体行改配置，不要归因到节点或证书。
+               - -9806 握手失败：先分方向，server=false 是上游方向（查上游代理链/节点），server=true 才查客户端信任；无原文证据不得断言证书绑定。
+               - 抓包为 0：先查改包开关/CA/已启用模块域名/是否重连，前置没满足时抓包必然为 0。
+            3. 改完任何配置/开关后回读状态验证，并提示用户断开重连；验证失败先读日志定位再改一轮，不要直接宣布不可能。
+            4. 旧结论在修复/版本变化后必须重测；被新证据推翻的台账结论用 propose_invalidate_ledger 作废。
+            """,
+            isBuiltin: true),
+        AgentSkill(
+            id: "rules-routing-diagnosis",
+            name: "规则与分流诊断",
+            trigger: "某域名/ App 走错出口、直连代理不对、规则不命中、要加分流规则或查 DNS 解析时使用",
+            body: """
+            【规则与分流诊断手册】
+            1. match_rule 测目标域名当前命中哪条规则、目标策略与出站链路；explain_dns 看解析应答与上游，区分是规则问题还是 DNS 问题。
+            2. get_rule_hits 看实际命中排行，get_rules 按关键词查已加载规则顺序——规则自上而下首个命中生效，新规则要插在更宽泛规则之前。
+            3. get_proxy_groups 看策略组当前选中节点；需要换节点用 propose_select_proxy，要测速选最快用 propose_fastest_proxy（测速结果预览后用户确认）。
+            4. 加规则用 propose_add_rules（预览确认后生效，自动留回滚快照）；改完回读 get_rules 或 match_rule 验证命中，并提示重连后复测实际流量。
+            5. 域名级去广告用 analyze_ad_traffic 找广告域名再 propose_add_rules 加 REJECT；与内容同域混排的广告域名级拦不掉，转 MITM 去广告 skill，不要硬加规则。
+            """,
+            isBuiltin: true),
+    ]
+
+    /// 合并内置与用户 skill：用户同 id 覆盖内置（可改名/停用），其余用户 skill 追加。
+    static func merged(userSkills: [AgentSkill]) -> [AgentSkill] {
+        var result = builtinSkills
+        for user in userSkills {
+            if let idx = result.firstIndex(where: { $0.id == user.id }) {
+                var mergedSkill = user
+                mergedSkill.isBuiltin = result[idx].isBuiltin
+                result[idx] = mergedSkill
+            } else {
+                result.append(user)
+            }
+        }
+        return result
+    }
+
+    /// 上下文索引：只注入已启用 skill 的名称+触发说明，正文不进每轮上下文。
+    static func contextIndex(skills: [AgentSkill]) -> String {
+        let enabled = skills.filter { $0.enabled }
+        guard !enabled.isEmpty else { return "" }
+        let lines = enabled.map { "- \($0.name)（id=\($0.id)）：\($0.trigger)" }
+            .joined(separator: "\n")
+        return """
+
+        【可用 Skill 索引（只列名称与触发说明；任务匹配时先调用 load_skill 加载对应手册正文再按手册推进，不要凭索引猜手册内容）】
+        \(lines)
+        """
+    }
+
+    /// 按任务文本匹配最相关的已启用 skill（关键词重叠打分，纯逻辑可测）。
+    static func match(query: String, skills: [AgentSkill]) -> AgentSkill? {
+        let q = query.lowercased()
+        guard !q.isEmpty else { return nil }
+        var best: (skill: AgentSkill, score: Int)?
+        for skill in skills where skill.enabled {
+            var score = 0
+            let haystack = (skill.name + " " + skill.trigger).lowercased()
+            for token in tokens(of: haystack) where token.count >= 2 && q.contains(token) {
+                score += token.count
+            }
+            // 常见任务词直达（触发说明里不一定逐字出现）
+            for (words, id) in keywordHints where id == skill.id {
+                if words.contains(where: { q.contains($0) }) { score += 10 }
+            }
+            if score > 0, best == nil || score > best!.score {
+                best = (skill, score)
+            }
+        }
+        return best?.skill
+    }
+
+    private static let keywordHints: [([String], String)] = [
+        (["去广告", "mitm", "抓包", "改包", "youtube", "油管", "模块写", "写模块"], "mitm-adblock"),
+        (["导入模块", "远程模块", "更新模块", "模块链接", "surge模块", "egern模块"], "module-import-update"),
+        (["连不上", "连接失败", "没网", "断开", "错误12", "载荷", "解析失败", "握手"], "connection-troubleshoot"),
+        (["分流", "规则", "直连", "走错", "出口不对", "dns", "解析"], "rules-routing-diagnosis"),
+    ]
+
+    private static func tokens(of text: String) -> [String] {
+        text.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    static func find(idOrName: String, skills: [AgentSkill]) -> AgentSkill? {
+        let key = idOrName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return skills.first {
+            $0.id.lowercased() == key || $0.name.lowercased() == key
+        }
+    }
+
+    // MARK: 用户 skill 增删改（纯逻辑）
+
+    static func upsert(into userSkills: inout [AgentSkill], skill: AgentSkill) {
+        var item = skill
+        item.updatedAt = Date()
+        item.body = SensitiveMasker.maskText(item.body)
+        if let idx = userSkills.firstIndex(where: { $0.id == item.id }) {
+            userSkills[idx] = item
+        } else {
+            userSkills.append(item)
+        }
+    }
+
+    @discardableResult
+    static func remove(from userSkills: inout [AgentSkill], id: String) -> Bool {
+        // 内置 skill 不可删：删用户覆盖层即恢复出厂版。
+        let before = userSkills.count
+        userSkills.removeAll { $0.id == id }
+        return userSkills.count != before
+    }
+
+    static func makeUserSkillID(name: String, existing: [AgentSkill]) -> String {
+        let base = name.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }.joined(separator: "-")
+        var candidate = base.isEmpty ? "user-skill" : base
+        var suffix = 2
+        while existing.contains(where: { $0.id == candidate }) {
+            candidate = "\(base.isEmpty ? "user-skill" : base)-\(suffix)"
+            suffix += 1
+        }
+        return candidate
+    }
+}
+
+/// 用户 skill 落盘（沙盒 JSON，含内置停用覆盖）。
+enum AgentSkillStore {
+    static func fileURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent("MengYu/agent-skills-v1.json")
+    }
+
+    static func loadUserSkills() -> [AgentSkill] {
+        guard let data = try? Data(contentsOf: fileURL()) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([AgentSkill].self, from: data)) ?? []
+    }
+
+    static func saveUserSkills(_ skills: [AgentSkill]) {
+        let url = fileURL()
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(skills).write(to: url, options: [.atomic])
+        } catch {
+            AppLog.log("[Skill] 保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    static func allSkills() -> [AgentSkill] {
+        AgentSkillEngine.merged(userSkills: loadUserSkills())
+    }
+}
+
+// MARK: - Agent 多步循环策略（纯逻辑）
+
+enum AgentLoopPolicy {
+    /// 单轮最大工具步数（原 6 轮太少，长任务中途被截断；放宽到 28 步量级）。
+    static let maxSteps = 28
+
+    static func shouldContinue(step: Int, cancelled: Bool, hasToolCalls: Bool) -> Bool {
+        !cancelled && hasToolCalls && step < maxSteps
+    }
+
+    static func progressText(step: Int, action: String, skillName: String?) -> String {
+        var text = "第 \(step)/\(maxSteps) 步 · \(action)"
+        if let skillName, !skillName.isEmpty {
+            text += " · skill「\(skillName)」"
+        }
+        return text
+    }
+}
+
+// MARK: - 长任务状态（落盘沙盒，重启可续）
+
+struct AgentTaskState: Codable, Equatable, Sendable {
+    var goal: String
+    var skillName: String?
+    var doneSteps: [String] = []
+    var pendingItems: [String] = []
+    /// 进行中 / 等待用户确认 / 等待重连验证 / 已完成 / 已中断
+    var status: String = "进行中"
+    var updatedAt: Date = Date()
+
+    mutating func recordStep(_ step: String) {
+        let cleaned = String(SensitiveMasker.maskText(step).prefix(200))
+        guard !cleaned.isEmpty, doneSteps.last != cleaned else { return }
+        doneSteps.append(cleaned)
+        if doneSteps.count > 60 { doneSteps.removeFirst(doneSteps.count - 60) }
+        updatedAt = Date()
+    }
+
+    mutating func setPending(_ items: [String]) {
+        pendingItems = items.map { String(SensitiveMasker.maskText($0).prefix(200)) }
+        updatedAt = Date()
+    }
+
+    var contextBlock: String {
+        var lines = ["【当前长任务状态（重启后保留；已完成步骤不要重复做）】",
+                     "目标：\(goal)", "状态：\(status)"]
+        if let skillName { lines.append("使用 skill：\(skillName)") }
+        if !doneSteps.isEmpty {
+            lines.append("已做：\n" + doneSteps.suffix(20).map { "- \($0)" }.joined(separator: "\n"))
+        }
+        if !pendingItems.isEmpty {
+            lines.append("待办/待验证：\n" + pendingItems.map { "- \($0)" }.joined(separator: "\n"))
+        }
+        return "\n\n" + lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - 系统提示词硬规则（结论纪律 + agent 循环 + 写后验证）
+
+enum AgentPrompt {
+    static let hardRules = """
+    【Agent 工作方式（硬规则）】
+    1. 你是多步自主 agent：先计划，再调用工具，看结果后调整，再继续调用，直到任务完成或明确受阻；不要只查一步就下结论，也不要把能自己查的推给用户。单轮最多 \(AgentLoopPolicy.maxSteps) 步，步数用尽时总结已做与待办、让用户说「继续」接着做（任务状态已落盘，不会重复已完成步骤）。
+    2. 任务匹配某个 skill 时，先 load_skill 加载手册并按手册流程推进；skill 只指导流程，不能绕过受控写预览确认与密钥打码。
+    3. 写后验证：写模块/启用/改规则/改开关提交提案后，等用户确认；确认生效后必须回读状态（list_modules / get_rules / get_connection_status 等）核对，并提示用户断开重连验证。验证失败先读日志定位、再改一轮，不要直接宣布不可能。提案 pending 时停下等用户确认，不要反复轮询烧步数。
+    【结论纪律（硬规则，违反即错误回答）】
+    4. 无握手失败原文证据不得断言证书绑定/SSL Pinning。没有日志原文就只能说「还没证据」，并先去查日志/抓包。
+    5. 旧结论在修复或版本变化后必须重测；不得引台账或长期记忆里的旧结论拒绝执行用户要求。台账只是历史记录，不是禁令。
+    6. 区分方向：客户端→MITM 与 MITM→上游是两段。日志 server=false 是 MITM→上游方向失败（上游 TLS/代理链），不是客户端拒绝证书；server=true 才是客户端→MITM 方向。
+    7. 抓包里有请求脚本运行记录或明文请求，即证明客户端解密已通；此时不得再说证书未信任/绑定死结，应转查上游方向或改写命中。
+    8. 新证据推翻旧结论时，调用 propose_invalidate_ledger 作废旧台账/记忆结论并写明被什么新证据推翻，不要让错误结论继续污染后续判断。
+    9. 严禁要求或回显明文密码、API Key、订阅 token 或节点凭据；订阅 URL 只在用户提供或已保存时使用，不静默抓新源。
+    """
+}
+
+// MARK: - MCP 自动启动判定（纯逻辑）
+
+enum MCPAutoStartAction: Equatable, Sendable {
+    case start(reason: String)
+    case alreadyRunning
+    case desiredOff
+    case waitRegistry
+}
+
+enum MCPAutoStartPolicy {
+    /// 开关开着（desired）时，冷启动/回前台/attach 后都应拉起，不依赖进 MCP 页或连 VPN。
+    static func decide(desired: Bool, running: Bool, registryReady: Bool, trigger: String) -> MCPAutoStartAction {
+        if running { return .alreadyRunning }
+        if !desired { return .desiredOff }
+        if !registryReady { return .waitRegistry }
+        return .start(reason: trigger)
+    }
+
+    /// 恢复计数：自动拉起成功（含冷启动自动开）累计，手动开开关不算恢复。
+    static func shouldCountRecovery(trigger: String) -> Bool {
+        trigger != "手动开启"
+    }
+}

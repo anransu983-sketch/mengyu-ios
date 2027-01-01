@@ -280,6 +280,9 @@ struct AIAssistantView: View {
     @State private var showingPhotoPicker = false
     @State private var showingFileImporter = false
     @State private var preparingAttachment = false
+    @State private var agentProgress = ""
+    @State private var activeSkillName: String?
+    @State private var showingSkillSheet = false
 
     private let quickPrompts: [String] = [
         "检查当前连接状态、出站模式和扩展内存占用",
@@ -301,7 +304,8 @@ struct AIAssistantView: View {
     3. 严禁要求或回显明文密码、API Key、订阅 token 或节点凭据。
     4. 使用简洁、清晰的中文和结构化 Markdown 回答。
     5. 你有长期记忆与工作台账（见下方注入内容）：先查记忆再动手，不要重复刚做过的检查，不要重复提出用户已拒绝的变更；实时状态类问题必须重新调用工具。
-    6. 去广告两条路：域名级用 analyze_ad_traffic + propose_add_rules 提交 REJECT 规则；改包级用 MITM 模块。自动化改包流程：先 list_modules 确认 CA 与改包开关（CA 未生成/未信任时引导用户去「工具 → 模块与改包」完成一次性证书安装信任，你无法代办），让用户打开目标 App 产生流量，get_mitm_capture 看真实接口与广告字段，write_module 写模块（用户明确要求自动化时 enable=true），提醒断开重连生效，重连后再 get_mitm_capture 验证改写命中，没命中就改模块迭代。不要凭空编域名和字段。抓包为 0 时先查 list_modules 的改包开关/CA/已启用模块与 MITM 域名、是否已断开重连——没有已启用模块带目标域名时抓包必然为 0，要先 write_module 写一个只带 [MITM] 域名清单的抓包模块并启用、让用户重连后再抓。没有日志里的 TLS 握手失败证据，绝不许断言证书绑定/SSL Pinning；YouTube 等主流 App 在 Surge/Loon 上靠 MITM+QUIC 拦截+二进制脚本去广告是成熟做法，不要说做不了。
+    6. 去广告两条路：域名级用 analyze_ad_traffic + propose_add_rules 提交 REJECT 规则；改包级用 MITM 模块。不要凭空编域名和字段。
+    7. 所有写操作（含写模块/启停/开关/VPN/订阅/skill/台账作废）全部走提案预览+用户手动确认，确认后回读状态核对并提示重连验证；不得宣称未确认的变更已生效。
     """
 
     private var activeProvider: AIProviderProfile? {
@@ -344,7 +348,7 @@ struct AIAssistantView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("正在思考并调用工具…")
+                                Text(agentProgress.isEmpty ? "正在思考并调用工具…" : agentProgress)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -365,6 +369,10 @@ struct AIAssistantView: View {
                 }
             }
 
+            if let task = memoryState.agentTask {
+                agentTaskCard(task)
+            }
+
             Divider()
 
             // 底部输入栏
@@ -382,6 +390,15 @@ struct AIAssistantView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    showingSkillSheet = true
+                } label: {
+                    Label("Skill", systemImage: "wand.and.stars")
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    // 打开前重读落盘状态（台账作废/任务状态可能刚被确认提案改过）
+                    memoryState = AIMemoryStore.load()
                     showingMemorySheet = true
                 } label: {
                     Label("记忆", systemImage: "brain.head.profile")
@@ -398,6 +415,9 @@ struct AIAssistantView: View {
         }
         .sheet(isPresented: $showingProviderSheet) {
             AIProviderListSheet(store: providerStore)
+        }
+        .sheet(isPresented: $showingSkillSheet) {
+            AgentSkillSheet()
         }
         .sheet(isPresented: $showingMemorySheet) {
             AIMemorySheet(
@@ -461,7 +481,7 @@ struct AIAssistantView: View {
                         if providerStore.hasAPIKey(for: p.id) {
                             let sessionText = sessionUsage.totalTokens > 0
                                 ? "本轮 \(sessionUsage.totalTokens.formatted()) · 今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens"
-                                : "今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens · 工具 \(hub.enabledToolCount) 个 · 记忆 \(memoryState.memories.count) 条"
+                                : "今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens · 工具 \(hub.aiEnabledToolCount) 个 · 记忆 \(memoryState.memories.count) 条"
                             Text(sessionText)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(Color.secondary)
@@ -565,6 +585,41 @@ struct AIAssistantView: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private func agentTaskCard(_ task: AgentTaskState) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "list.bullet.clipboard")
+                    .foregroundStyle(Color.accentColor)
+                Text("当前任务 · \(task.status)")
+                    .font(.caption.weight(.semibold))
+                if let skill = task.skillName {
+                    Text("skill「\(skill)」")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("清除") {
+                    memoryState.agentTask = nil
+                    persistMemory()
+                }
+                .font(.caption)
+            }
+            Text(task.goal).font(.caption).lineLimit(2)
+            if !task.doneSteps.isEmpty {
+                Text("已做 \(task.doneSteps.count) 步：\(task.doneSteps.last ?? "")")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if !task.pendingItems.isEmpty {
+                Text("待办/待验证：\(task.pendingItems.joined(separator: "；"))")
+                    .font(.caption2).foregroundStyle(Color.orange).lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground))
     }
 
     @ViewBuilder
@@ -781,6 +836,14 @@ struct AIAssistantView: View {
                     runningTask?.cancel()
                     runningTask = nil
                     busy = false
+                    agentProgress = ""
+                    if var task = memoryState.agentTask {
+                        task.status = "已中断"
+                        task.setPending(["用户已停止；说「继续」可按任务状态续做"])
+                        memoryState.agentTask = task
+                        persistMemory()
+                    }
+                    appendBubble(AIChatBubble(kind: .error("已停止 agent 循环，后续请求与工具已取消。任务状态已保留，说「继续」可续做。")))
                 } label: {
                     Image(systemName: "stop.circle.fill")
                         .font(.title2)
@@ -880,6 +943,7 @@ struct AIAssistantView: View {
         clearChat()
         memoryState.memories = []
         memoryState.ledger = []
+        memoryState.agentTask = nil
         memoryState.summary = ""
         memoryState.lastConsolidatedAt = nil
         persistMemory()
@@ -1046,6 +1110,12 @@ struct AIAssistantView: View {
         inputText = ""
         pendingAttachment = nil
         loadMemoryIfNeeded()
+        if memoryState.retainEnabled {
+            let disk = AIMemoryStore.load()
+            if disk.totalTurnsEver >= memoryState.totalTurnsEver {
+                memoryState = disk
+            }
+        }
         appendBubble(AIChatBubble(kind: .user(prompt), attachment: attachment?.meta))
         // 轮次只存附件说明与文件文本，图片不进历史重复发送；本轮请求单独带图。
         let turnContent = attachment.map { "\(prompt)\n\($0.promptText)" } ?? prompt
@@ -1059,11 +1129,33 @@ struct AIAssistantView: View {
                 persistMemory()
             }
         }
+        let allSkills = AgentSkillStore.allSkills()
+        let matchedSkill = AgentSkillEngine.match(query: prompt, skills: allSkills)
+        activeSkillName = matchedSkill?.name
+        // 长任务状态落盘：新目标覆盖旧任务；说「继续」则保留已做步骤续做
+        if prompt.contains("继续"), var existing = memoryState.agentTask {
+            existing.status = "进行中"
+            if let matchedSkill { existing.skillName = matchedSkill.name }
+            memoryState.agentTask = existing
+        } else {
+            memoryState.agentTask = AgentTaskState(
+                goal: prompt, skillName: matchedSkill?.name)
+        }
+        persistMemory()
+        var systemContent = Self.systemPrompt + "\n" + AgentPrompt.hardRules
+            + AgentSkillEngine.contextIndex(skills: allSkills)
+            + AIMemoryEngine.contextBlock(state: memoryState)
+        if let task = memoryState.agentTask {
+            systemContent += task.contextBlock
+        }
         var initialHistory: [OpenAIChatMessage] = [
-            OpenAIChatMessage(
-                role: .system,
-                content: Self.systemPrompt + AIMemoryEngine.contextBlock(state: memoryState))
+            OpenAIChatMessage(role: .system, content: systemContent)
         ]
+        if let matchedSkill {
+            initialHistory.append(OpenAIChatMessage(
+                role: .system,
+                content: "已按任务自动选用 skill「\(matchedSkill.name)」，手册正文如下，按手册多步推进：\n\(matchedSkill.body)"))
+        }
         if memoryState.retainEnabled {
             for turn in AIMemoryEngine.recentTurnsForContext(memoryState.turns) {
                 initialHistory.append(OpenAIChatMessage(
@@ -1089,16 +1181,22 @@ struct AIAssistantView: View {
             defer {
                 busy = false
                 runningTask = nil
+                agentProgress = ""
             }
             var history = initialHistory
-            let maxRounds = 6
+            let maxRounds = AgentLoopPolicy.maxSteps
+            var stepCount = 0
             var turnUsage = OpenAITokenUsage.zero
             var turnHasUsage = false
             var collectedReasoning: [String] = []
 
             for _ in 0..<maxRounds {
                 if Task.isCancelled { return }
-                let toolDefs = registry.availableDefinitions().map { $0.openAIDescriptor() }
+                agentProgress = AgentLoopPolicy.progressText(
+                    step: stepCount + 1, action: "思考并规划下一步",
+                    skillName: activeSkillName)
+                let toolDefs = registry.availableDefinitions(caller: .aiAssistant)
+                    .map { $0.openAIDescriptor() }
                 do {
                     let reply = try await OpenAIClient.chatCompletion(
                         baseURL: baseURL,
@@ -1127,6 +1225,12 @@ struct AIAssistantView: View {
                     ))
 
                     if reply.toolCalls.isEmpty {
+                        if var task = memoryState.agentTask {
+                            let waiting = task.pendingItems.contains { $0.contains("确认") }
+                            task.status = waiting ? "等待用户确认" : "已完成"
+                            memoryState.agentTask = task
+                            persistMemory()
+                        }
                         let mergedReasoning = collectedReasoning.joined(separator: "\n\n")
                         appendBubble(AIChatBubble(kind: .assistant(
                             text: reply.content,
@@ -1150,6 +1254,17 @@ struct AIAssistantView: View {
 
                     for call in reply.toolCalls {
                         if Task.isCancelled { return }
+                        stepCount += 1
+                        if call.name == "load_skill" {
+                            let key = (call.parsedArguments()["id"] as? String) ?? ""
+                            if let loaded = AgentSkillEngine.find(
+                                idOrName: key, skills: AgentSkillStore.allSkills()) {
+                                activeSkillName = loaded.name
+                            }
+                        }
+                        agentProgress = AgentLoopPolicy.progressText(
+                            step: stepCount, action: "调用 \(call.name)",
+                            skillName: activeSkillName)
                         let parsedArgs = call.parsedArguments()
                         let result = await registry.callTool(
                             name: call.name,
@@ -1176,6 +1291,15 @@ struct AIAssistantView: View {
                                 summary: String(result.text.prefix(300)))
                             persistMemory()
                         }
+                        if var task = memoryState.agentTask {
+                            task.recordStep("\(call.name) → \(outcome)")
+                            if result.proposalID != nil {
+                                task.status = "等待用户确认"
+                                task.setPending(["确认提案 \(result.proposalID!) 后回读状态并断开重连验证"])
+                            }
+                            memoryState.agentTask = task
+                            persistMemory()
+                        }
                         appendBubble(AIChatBubble(kind: .toolCall(
                             name: call.name,
                             argsSummary: SensitiveMasker.maskText(call.argumentsJSON),
@@ -1199,7 +1323,13 @@ struct AIAssistantView: View {
                     return
                 }
             }
-            appendBubble(AIChatBubble(kind: .error("已达到单轮最大工具调用次数（6 轮），请继续提问。")))
+            if var task = memoryState.agentTask {
+                task.status = "进行中"
+                task.setPending(["已达单轮 \(AgentLoopPolicy.maxSteps) 步上限；说「继续」按任务状态续做，不重复已完成步骤"])
+                memoryState.agentTask = task
+                persistMemory()
+            }
+            appendBubble(AIChatBubble(kind: .error("已达到单轮最大步数（\(AgentLoopPolicy.maxSteps) 步）。任务状态已落盘，说「继续」接着做，不会重复已完成步骤。")))
         }
     }
 }
@@ -1232,7 +1362,7 @@ struct AIMemorySheet: View {
                         .onChange(of: state.autoLearnEnabled) { _, _ in onPersist() }
                     LabeledContent("已保留对话", value: "\(state.bubbles.count) 条")
                     LabeledContent("长期记忆", value: "\(state.memories.count) 条")
-                    LabeledContent("工作台账", value: "\(state.ledger.count) 项")
+                    LabeledContent("工作台账", value: "\(state.ledger.count) 项（已作废 \(state.ledger.filter { $0.isInvalidated }.count)）")
                     LabeledContent(
                         "上次整理",
                         value: state.lastConsolidatedAt.map {
@@ -1259,6 +1389,12 @@ struct AIMemorySheet: View {
                         ForEach(state.memories.sorted { $0.updatedAt > $1.updatedAt }) { entry in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(entry.text).font(.subheadline)
+                                    .strikethrough(entry.isInvalidated)
+                                    .foregroundStyle(entry.isInvalidated ? Color.secondary : Color.primary)
+                                if let reason = entry.invalidatedReason {
+                                    Text("已作废：\(reason)")
+                                        .font(.caption2).foregroundStyle(Color.orange)
+                                }
                                 Text("\(entry.category) · \(entry.source) · \(entry.updatedAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -1279,8 +1415,13 @@ struct AIMemorySheet: View {
                     Section("最近工作台账（防重复）") {
                         ForEach(state.ledger.sorted { $0.updatedAt > $1.updatedAt }.prefix(20)) { entry in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("\(entry.toolName) → \(entry.outcome)\(entry.repeatCount > 1 ? "（重复 \(entry.repeatCount) 次）" : "")")
+                                Text("\(entry.toolName) → \(entry.outcome)\(entry.repeatCount > 1 ? "（重复 \(entry.repeatCount) 次）" : "")\(entry.isInvalidated ? "（已作废）" : "")")
                                     .font(.caption.monospaced())
+                                    .strikethrough(entry.isInvalidated)
+                                if let reason = entry.invalidatedReason {
+                                    Text("作废证据：\(reason)")
+                                        .font(.caption2).foregroundStyle(Color.orange)
+                                }
                                 Text(entry.summary)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)

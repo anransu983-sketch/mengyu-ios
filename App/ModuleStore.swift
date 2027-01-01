@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import NetworkExtension
 
 // MARK: - 模块与 MITM CA 存储（主 App）
 //
@@ -19,13 +21,24 @@ final class ModuleStore: ObservableObject {
 
     @Published private(set) var modules: [MengYuModule] = []
     @Published var mitmEnabled: Bool {
-        didSet { UserDefaults.standard.set(mitmEnabled, forKey: Self.mitmEnabledKey) }
+        didSet {
+            UserDefaults.standard.set(mitmEnabled, forKey: Self.mitmEnabledKey)
+            if mitmEnabled != oldValue { markPendingReconnect() }
+        }
     }
     @Published private(set) var enabledIDs: Set<String> = []
     @Published private(set) var caExists = false
     @Published private(set) var remoteMeta: [String: ModuleRemoteMeta] = [:]
     @Published private(set) var remoteNotice: String?
     @Published private(set) var updatingIDs: Set<String> = []
+    /// CA 生成时间与指纹短码（确认换没换证书）。
+    @Published private(set) var caGeneratedAt: Date?
+    @Published private(set) var caFingerprint: String?
+    /// 变更已保存但当前连接还没吃到（待重连生效）。
+    @Published private(set) var pendingReconnect = false
+    /// 当前连接是否已实际带 MITM 载荷生效（连接时由 TunnelManager 回报）。
+    @Published private(set) var activeInCurrentConnection = false
+    @Published private(set) var lastReloadAt: Date?
 
     private static let mitmEnabledKey = "mengyu.mitm.enabled"
     private static let enabledIDsKey = "mengyu.modules.enabledIDs"
@@ -54,7 +67,12 @@ final class ModuleStore: ObservableObject {
         modulesDirectory.deletingLastPathComponent().appendingPathComponent("mengyu-mitm-ca.cer")
     }
 
+    /// 重新读取真实状态：模块文件、启用表、改包开关、CA 文件与指纹、远程元数据。
+    /// 模块页出现/App 回前台/VPN 状态变化/启停更新/CA 重生成后都调用。
     func reload() {
+        mitmEnabled = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
+        enabledIDs = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
+        lastReloadAt = Date()
         let files = (try? FileManager.default.contentsOfDirectory(
             at: Self.modulesDirectory, includingPropertiesForKeys: nil)) ?? []
         modules = files
@@ -67,6 +85,15 @@ final class ModuleStore: ObservableObject {
             .sorted { $0.name < $1.name }
         caExists = FileManager.default.fileExists(atPath: Self.caCertificateURL.path)
             && KeychainStore.readData(account: Self.caKeyAccount) != nil
+        if caExists, let der = try? Data(contentsOf: Self.caCertificateURL) {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: Self.caCertificateURL.path)
+            caGeneratedAt = attrs?[.modificationDate] as? Date
+            let digest = SHA256.hash(data: der)
+            caFingerprint = digest.prefix(4).map { String(format: "%02X", $0) }.joined(separator: ":")
+        } else {
+            caGeneratedAt = nil
+            caFingerprint = nil
+        }
         if let data = try? Data(contentsOf: Self.remoteMetaURL),
            let decoded = try? JSONDecoder().decode(
                [String: ModuleRemoteMeta].self, from: data) {
@@ -91,7 +118,46 @@ final class ModuleStore: ObservableObject {
     func setEnabled(_ id: String, enabled: Bool) {
         if enabled { enabledIDs.insert(id) } else { enabledIDs.remove(id) }
         UserDefaults.standard.set(Array(enabledIDs), forKey: Self.enabledIDsKey)
+        markPendingReconnect()
+        reload()
+    }
+
+    /// 标记有变更待重连生效（当前连接仍是旧状态）。
+    func markPendingReconnect() {
+        pendingReconnect = true
         objectWillChange.send()
+    }
+
+    /// TunnelManager 连接时回报载荷是否实际下发；生效后清待重连与远程更新提示。
+    func notePayloadActiveInConnection(_ active: Bool) {
+        // 只记录载荷是否已下发；真正连上后才清待重连（连接失败不误清）。
+        activeInCurrentConnection = active
+        reload()
+    }
+
+    /// VPN 状态变化时刷新：断开则当前连接未生效；连上且无待重连则视为已生效。
+    func noteVPNStatusChanged(connected: Bool) {
+        if !connected {
+            activeInCurrentConnection = false
+        } else if activeInCurrentConnection {
+            pendingReconnect = false
+            remoteNotice = nil
+        } else if !pendingReconnect, payloadMissingReason == nil {
+            activeInCurrentConnection = true
+            remoteNotice = nil
+        }
+        reload()
+    }
+
+    func clearRemoteNotice() { remoteNotice = nil }
+
+    /// 改包状态文案：区分待重连生效与当前连接已生效。
+    var mitmStatusText: String {
+        if let reason = payloadMissingReason { return "未生效：\(reason)" }
+        if activeInCurrentConnection && !pendingReconnect {
+            return "当前连接已生效"
+        }
+        return "就绪，待重连生效"
     }
 
     @discardableResult
@@ -102,6 +168,7 @@ final class ModuleStore: ObservableObject {
         let finalID = safeID.isEmpty ? "module-\(Int(Date().timeIntervalSince1970))" : safeID
         let url = Self.modulesDirectory.appendingPathComponent("\(finalID).sgmodule")
         try? text.write(to: url, atomically: true, encoding: .utf8)
+        markPendingReconnect()
         reload()
         return modules.first { $0.id == finalID }
             ?? ModuleEngine.parse(id: finalID, text: text)
@@ -113,6 +180,7 @@ final class ModuleStore: ObservableObject {
         remoteMeta.removeValue(forKey: id)
         saveRemoteMeta()
         setEnabled(id, enabled: false)
+        markPendingReconnect()
         reload()
     }
 
@@ -127,6 +195,7 @@ final class ModuleStore: ObservableObject {
             return false
         }
         KeychainStore.saveData(material.privateKeyData, account: Self.caKeyAccount)
+        markPendingReconnect()
         reload()
         return caExists
     }
@@ -250,6 +319,8 @@ final class ModuleStore: ObservableObject {
                 return "已是最新，无变化"
             }
             let module = saveModule(id: id, text: result.text)
+            markPendingReconnect()
+            reload()
             var message = "远程模块已更新：\(module.name)，内嵌脚本 \(result.fetched) 个"
             if !result.failed.isEmpty {
                 message += "，脚本下载失败：\(result.failed.joined(separator: ","))"

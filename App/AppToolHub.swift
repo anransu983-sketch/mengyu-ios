@@ -39,7 +39,8 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
                 activeProfileNodeCount: active?.nodeCount ?? 0,
                 activeProfileGroupCount: active?.groupCount ?? 0,
                 loopbackEnabled: SharedState.loopbackEnabled,
-                controllerPort: SharedState.controllerPort
+                controllerPort: SharedState.controllerPort,
+                mitmEnabled: ModuleStore.shared.mitmEnabled
             )
         }
     }
@@ -143,7 +144,7 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
             let store = ModuleStore.shared
             store.reload()
             var rows: [[String: Any]] = store.modules.map { module in
-                [
+                var row: [String: Any] = [
                     "id": module.id,
                     "name": module.name,
                     "desc": module.desc,
@@ -153,7 +154,14 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
                     "scripts": module.scripts.count,
                     "mitmHostnames": module.mitmHostnames,
                     "parseErrors": module.parseErrors,
+                    "isRemote": store.remoteMeta[module.id] != nil,
                 ]
+                if let meta = store.remoteMeta[module.id] {
+                    row["remoteHost"] = URL(string: meta.sourceURL)?.host ?? ""
+                    row["remoteUpdatedAt"] = ISO8601DateFormatter().string(from: meta.updatedAt)
+                    if let err = meta.lastError { row["remoteLastError"] = err }
+                }
+                return row
             }
             rows.append([
                 "mitmEnabled": store.mitmEnabled,
@@ -246,6 +254,128 @@ final class LiveAppToolDataSource: AgentToolDataSource, @unchecked Sendable {
         }
     }
 
+    // MARK: - 0.5.8 受控写扩容执行（仅确认提案后）
+
+    func applySwitchProfile(profileID: String) async throws {
+        try await MainActor.run {
+            guard let store, let profile = store.profiles.first(where: { $0.id == profileID }) else {
+                throw ClashAPIError.invalidPayload("配置档案不存在，切换未执行")
+            }
+            store.selectProfile(profile)
+            if store.messageIsError {
+                throw ClashAPIError.invalidPayload(store.message ?? "切换配置失败")
+            }
+            AppLog.log("[变更] 用户确认切换配置「\(profile.name)」")
+        }
+    }
+
+    func applyImportSubscription(url: String, name: String) async throws -> String {
+        guard let store else { throw ClashAPIError.invalidPayload("配置仓库不可用") }
+        await store.importSubscription(urlString: url, customName: name)
+        return try await MainActor.run {
+            if store.messageIsError {
+                throw ClashAPIError.invalidPayload(store.message ?? "导入订阅失败")
+            }
+            AppLog.log("[变更] 用户确认导入订阅「\(name)」")
+            return (store.message ?? "订阅已导入") + "；已留回滚快照，断开重连后生效"
+        }
+    }
+
+    func applyUpdateSubscription(profileID: String) async throws -> String {
+        guard let store else { throw ClashAPIError.invalidPayload("配置仓库不可用") }
+        let profile = await MainActor.run { store.profiles.first(where: { $0.id == profileID }) }
+        guard let profile else { throw ClashAPIError.invalidPayload("配置档案不存在") }
+        await store.refreshSubscription(profile: profile)
+        return try await MainActor.run {
+            if store.messageIsError {
+                throw ClashAPIError.invalidPayload(
+                    (store.message ?? "更新订阅失败") + "（旧配置已保留）")
+            }
+            AppLog.log("[变更] 用户确认更新订阅「\(profile.name)」")
+            return (store.message ?? "订阅已更新") + "；已留回滚快照，断开重连后生效"
+        }
+    }
+
+    func applyUpdateRemoteModule(id: String) async throws -> String {
+        let message = await ModuleStore.shared.updateRemoteModule(id)
+        if message.hasPrefix("更新失败") || message == "不是远程模块" {
+            throw ClashAPIError.invalidPayload(message)
+        }
+        AppLog.log("[变更] 用户确认更新远程模块 \(id)：\(message)")
+        return message
+    }
+
+    func applySetMITMEnabled(_ enabled: Bool) async {
+        await MainActor.run {
+            ModuleStore.shared.mitmEnabled = enabled
+            AppLog.log("[变更] 用户确认 MITM 改包开关=\(enabled)")
+        }
+    }
+
+    func applySetLoopbackEnabled(_ enabled: Bool) async {
+        SharedState.loopbackEnabled = enabled
+        AppLog.log("[变更] 用户确认本地回环=\(enabled)")
+    }
+
+    func applySetVPNConnected(_ connected: Bool) async throws {
+        guard let tunnel, let store else {
+            throw ClashAPIError.invalidPayload("隧道或配置仓库不可用")
+        }
+        if !connected {
+            await tunnel.setEnabled(false, configYAML: nil, configName: "", loopback: SharedState.loopbackEnabled)
+            AppLog.log("[变更] 用户确认断开 VPN")
+            return
+        }
+        let (yaml, name) = await MainActor.run { () -> (String, String) in
+            guard let active = store.activeProfile else { return ("", "") }
+            return (store.yamlText(for: active), active.name)
+        }
+        guard !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ClashAPIError.invalidPayload("没有可用配置，先导入订阅或节点")
+        }
+        let wasConnected = await MainActor.run { tunnel.status == .connected }
+        if wasConnected {
+            await tunnel.setEnabled(false, configYAML: nil, configName: name, loopback: SharedState.loopbackEnabled)
+            try? await Task.sleep(nanoseconds: 850_000_000)
+        }
+        await tunnel.setEnabled(true, configYAML: yaml, configName: name, loopback: SharedState.loopbackEnabled)
+        if let err = await MainActor.run(body: { tunnel.lastError }) {
+            throw ClashAPIError.invalidPayload(err)
+        }
+        AppLog.log("[变更] 用户确认连接/重连 VPN「\(name)」")
+    }
+
+    func applyUpsertSkill(_ skill: AgentSkill) async {
+        var user = AgentSkillStore.loadUserSkills()
+        AgentSkillEngine.upsert(into: &user, skill: skill)
+        AgentSkillStore.saveUserSkills(user)
+        AppLog.log("[变更] 用户确认保存 Skill「\(skill.name)」")
+    }
+
+    func applyDeleteSkill(id: String) async throws {
+        var user = AgentSkillStore.loadUserSkills()
+        guard AgentSkillEngine.remove(from: &user, id: id) else {
+            throw ClashAPIError.invalidPayload("未找到用户 skill \(id)（内置 skill 不可删）")
+        }
+        AgentSkillStore.saveUserSkills(user)
+        AppLog.log("[变更] 用户确认删除 Skill \(id)")
+    }
+
+    func applyInvalidateLedger(query: String, evidence: String) async -> Int {
+        var state = AIMemoryStore.load()
+        let count = AIMemoryEngine.invalidateConclusions(
+            into: &state, query: query, evidence: evidence)
+        AIMemoryStore.save(state)
+        AppLog.log("[变更] 用户确认作废旧结论「\(query)」\(count) 条")
+        return count
+    }
+
+    func ledgerMatchCount(query: String) async -> Int {
+        var state = AIMemoryStore.load()
+        return AIMemoryEngine.invalidateConclusions(
+            into: &state, query: query, evidence: "预览计数")
+    }
+
     private static func tailLines(_ text: String, maxLines: Int) -> String {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         if lines.count <= maxLines { return text }
@@ -264,6 +394,9 @@ final class AppToolHub: ObservableObject {
     private static let bindScopeKey = "mengyu.mcp.bindScope.v1"
     private static let portKey = "mengyu.mcp.port.v1"
     private static let enabledKey = "mengyu.mcp.enabled.v1"
+    private static let recoveriesKey = "mengyu.mcp.autoRecoveries.v1"
+    private static let lastStartedKey = "mengyu.mcp.lastStartedAt.v1"
+    private static let lastErrorKey = "mengyu.mcp.lastError.v1"
     private static let tokenAccount = "mcp.bearer.token"
 
     @Published var policy: ToolAccessPolicy {
@@ -335,6 +468,12 @@ final class AppToolHub: ObservableObject {
         self.port = initialPort
         self.serverEnabledDesired = UserDefaults.standard.bool(
             forKey: Self.enabledKey)
+        self.autoRecoveries = UserDefaults.standard.integer(forKey: Self.recoveriesKey)
+        let lastStartedTS = UserDefaults.standard.double(forKey: Self.lastStartedKey)
+        self.lastStartedAt = lastStartedTS > 0
+            ? Date(timeIntervalSince1970: lastStartedTS) : nil
+        self.lastServerError = UserDefaults.standard.string(forKey: Self.lastErrorKey)
+        AppLog.log("[MCP] 冷启动期望状态=\(UserDefaults.standard.bool(forKey: Self.enabledKey) ? "开" : "关")，累计自动恢复 \(UserDefaults.standard.integer(forKey: Self.recoveriesKey)) 次")
         self.policyBox = LockedValue(initialPolicy)
         self.tokenBox = LockedValue(token)
         self.tokenMaskDisplay = SensitiveMasker.maskSecretForDisplay(token)
@@ -374,7 +513,10 @@ final class AppToolHub: ObservableObject {
     }
 
     func attach(tunnel: TunnelManager, store: ConfigStore) {
-        guard registryStorage == nil else { return }
+        guard registryStorage == nil else {
+            ensureServerRunning(reason: "App 启动")
+            return
+        }
         attachedTunnel = tunnel
         let dataSource = LiveAppToolDataSource(tunnel: tunnel, store: store)
         let box = policyBox
@@ -410,12 +552,23 @@ final class AppToolHub: ObservableObject {
         ensureServerRunning(reason: "App 启动")
     }
 
-    /// 开关开着但服务不在跑时拉起（启动/隧道变化/监听意外退出共用）。
+    /// 开关开着但服务不在跑时拉起（冷启动/回前台/隧道变化/监听意外退出共用，
+    /// 不依赖进 MCP 页或连 VPN）。判定走纯逻辑 MCPAutoStartPolicy，失败原因落日志+MCP 页。
     func ensureServerRunning(reason: String) {
-        guard serverEnabledDesired, !isServerRunning,
-              registryStorage != nil else { return }
-        AppLog.log("[MCP] 自动恢复服务（\(reason)）")
-        startServer()
+        switch MCPAutoStartPolicy.decide(
+            desired: serverEnabledDesired, running: isServerRunning,
+            registryReady: registryStorage != nil, trigger: reason) {
+        case .alreadyRunning, .desiredOff:
+            return
+        case .waitRegistry:
+            AppLog.log("[MCP] 自动启动等待工具注册表就绪（\(reason)），attach 后重试")
+            lastServerError = "等待工具注册表就绪后自动启动"
+            return
+        case .start(let trigger):
+            AppLog.log("[MCP] 自动拉起服务（\(trigger)）")
+            startServer(reason: trigger,
+                        countRecovery: MCPAutoStartPolicy.shouldCountRecovery(trigger: trigger))
+        }
     }
 
     private func scheduleRecovery(reason: String) {
@@ -426,7 +579,6 @@ final class AppToolHub: ObservableObject {
         recoveryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
-            self.autoRecoveries += 1
             self.ensureServerRunning(reason: reason)
             if !self.isServerRunning {
                 self.scheduleRecovery(reason: reason)
@@ -450,6 +602,10 @@ final class AppToolHub: ObservableObject {
 
     var enabledReadToolCount: Int {
         AgentToolRegistry.allDefinitions.filter { !$0.isWrite && policy.allows($0.scope) }.count
+    }
+
+    var aiEnabledToolCount: Int {
+        AgentToolRegistry.allDefinitions.filter { policy.allows($0.scope, caller: .aiAssistant) }.count
     }
 
     var enabledWriteToolCount: Int {
@@ -507,9 +663,11 @@ final class AppToolHub: ObservableObject {
     func setServerEnabled(_ enabled: Bool) {
         serverEnabledDesired = enabled
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+        UserDefaults.standard.synchronize()
+        AppLog.log("[MCP] 期望状态已持久化=\(enabled ? "开" : "关")")
         if enabled {
             recoveryAttempts = 0
-            startServer()
+            startServer(reason: "手动开启", countRecovery: false)
         } else {
             recoveryTask?.cancel()
             recoveryTask = nil
@@ -517,10 +675,11 @@ final class AppToolHub: ObservableObject {
         }
     }
 
-    func startServer() {
-        lastServerError = nil
+    func startServer(reason: String = "手动开启", countRecovery: Bool = false) {
         guard let registry = registryStorage else {
-            lastServerError = "工具注册表尚未就绪"
+            lastServerError = "工具注册表尚未就绪，attach 后将自动启动"
+            UserDefaults.standard.set(lastServerError, forKey: Self.lastErrorKey)
+            AppLog.log("[MCP] 启动失败：工具注册表尚未就绪（\(reason)）")
             return
         }
         stopServer()
@@ -547,14 +706,22 @@ final class AppToolHub: ObservableObject {
             activePort = srv.boundPort
             isServerRunning = true
             lastStartedAt = Date()
+            lastServerError = nil
             recoveryAttempts = 0
+            if countRecovery { autoRecoveries += 1 }
+            UserDefaults.standard.set(autoRecoveries, forKey: Self.recoveriesKey)
+            UserDefaults.standard.set(lastStartedAt!.timeIntervalSince1970, forKey: Self.lastStartedKey)
+            UserDefaults.standard.removeObject(forKey: Self.lastErrorKey)
+            UserDefaults.standard.synchronize()
             refreshDetectedAddresses()
-            AppLog.log("[MCP] 服务已启动 \(bindScope.bindAddress):\(srv.boundPort)（只读 \(enabledReadToolCount) / 受控写 \(enabledWriteToolCount)）")
+            AppLog.log("[MCP] 服务已启动 \(bindScope.bindAddress):\(srv.boundPort)（\(reason)，只读 \(enabledReadToolCount) / 受控写 \(enabledWriteToolCount)，累计自动恢复 \(autoRecoveries) 次）")
         } catch {
             isServerRunning = false
             activePort = 0
-            lastServerError = error.localizedDescription
-            AppLog.log("[MCP] 启动失败：\(error.localizedDescription)")
+            lastServerError = "启动失败：\(error.localizedDescription)（将自动重试）"
+            UserDefaults.standard.set(lastServerError, forKey: Self.lastErrorKey)
+            UserDefaults.standard.synchronize()
+            AppLog.log("[MCP] 启动失败（\(reason)）：\(error.localizedDescription)，自动重试中")
             scheduleRecovery(reason: "启动失败重试")
         }
     }

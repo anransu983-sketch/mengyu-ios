@@ -234,6 +234,7 @@ final class TunnelManager: ObservableObject {
                 configBytes: configYAML.utf8.count, payloadBytes: info.encodedBytes) {
                 providerConfig["mitmPayload"] = info.payload
                 ModuleStore.shared.notePayloadTooLarge(nil)
+                ModuleStore.shared.notePayloadActiveInConnection(true)
                 AppLog.log(
                     "[连接] MITM 改包已启用，模块载荷原始 \(info.rawBytes) 字节"
                     + "，去重省 \(info.dedupSavedBytes) 字节"
@@ -243,9 +244,11 @@ final class TunnelManager: ObservableObject {
                 let notice = "模块载荷过大（压缩后 \(info.encodedBytes) 字节，"
                     + "原始 \(info.rawBytes) 字节），改包未启用，连接不受影响"
                 ModuleStore.shared.notePayloadTooLarge(notice)
+                ModuleStore.shared.notePayloadActiveInConnection(false)
                 AppLog.log("[连接] \(notice)")
             }
         } else if let reason = ModuleStore.shared.payloadMissingReason {
+            ModuleStore.shared.notePayloadActiveInConnection(false)
             AppLog.log("[连接] MITM 改包未启用：\(reason)")
         }
         proto.providerConfiguration = providerConfig
@@ -305,6 +308,7 @@ final class TunnelManager: ObservableObject {
             return
         }
         status = connection.status
+        ModuleStore.shared.noteVPNStatusChanged(connected: connection.status == .connected)
         connectedDate = connection.status == .connected ? (connection.connectedDate ?? Date()) : nil
         AppLog.log("[连接] 状态变化：\(Self.statusName(connection.status))")
         WidgetCenter.shared.reloadAllTimelines()

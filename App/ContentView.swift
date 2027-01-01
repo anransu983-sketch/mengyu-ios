@@ -15,6 +15,7 @@ struct ContentView: View {
     @State private var showingNoConfigAlert = false
     @State private var editingActiveProfile: ConfigProfile?
     @State private var activeShortcutTool: MengYuTool?
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var homeMode: ProxyMode = .rule
     @State private var homeTraffic: TrafficSnapshot?
@@ -94,6 +95,17 @@ struct ContentView: View {
         .onAppear {
             store.refresh()
             toolHub.attach(tunnel: tunnel, store: store)
+        }
+        .task {
+            // 冷启动自动拉起 MCP（开关开着时），不依赖进 MCP 页或连 VPN
+            toolHub.attach(tunnel: tunnel, store: store)
+            toolHub.ensureServerRunning(reason: "App 冷启动")
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                toolHub.ensureServerRunning(reason: "App 回前台")
+                ModuleStore.shared.reload()
+            }
         }
         .onOpenURL { url in
             // 从「文件」App / 其他 App 分享打开的配置文件

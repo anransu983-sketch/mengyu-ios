@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import NetworkExtension
 
 // MARK: - 模块与 MITM 改包页
 //
@@ -15,12 +16,23 @@ struct ModulesView: View {
     @State private var confirmRegenerateCA = false
     @State private var importURLText = ""
     @State private var importing = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         List {
             Section {
                 Toggle("MITM 改包", isOn: $store.mitmEnabled)
                 LabeledContent("CA 证书", value: store.caExists ? "已生成" : "未生成")
+                if store.caExists {
+                    if let at = store.caGeneratedAt {
+                        LabeledContent("CA 生成时间", value: at.formatted(date: .abbreviated, time: .standard))
+                            .font(.footnote)
+                    }
+                    if let fp = store.caFingerprint {
+                        LabeledContent("CA 指纹", value: fp)
+                            .font(.footnote.monospaced())
+                    }
+                }
                 LabeledContent("已启用模块", value: "\(store.enabledModules.count) 个")
                 if let info = store.extensionPayloadInfo() {
                     LabeledContent(
@@ -32,22 +44,27 @@ struct ModulesView: View {
                         .font(.caption)
                         .foregroundStyle(Color.orange)
                 }
-                if let reason = store.payloadMissingReason {
-                    LabeledContent("改包未生效原因", value: reason)
-                        .foregroundStyle(Color.orange)
-                } else {
-                    LabeledContent("改包状态", value: "就绪，断开重连后生效")
-                        .foregroundStyle(Color.green)
-                }
+                LabeledContent("改包状态", value: store.mitmStatusText)
+                    .foregroundStyle(store.mitmStatusText == "当前连接已生效"
+                        ? Color.green
+                        : (store.payloadMissingReason == nil ? Color.orange : Color.red))
                 if let notice {
                     Text(notice)
                         .font(.caption)
                         .foregroundStyle(Color.orange)
                 }
                 if let remoteNotice = store.remoteNotice {
-                    Text(remoteNotice)
-                        .font(.caption)
-                        .foregroundStyle(Color.orange)
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(remoteNotice)
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                        Spacer()
+                        Button("清除") { store.clearRemoteNotice() }
+                            .font(.caption)
+                    }
+                    Text("远程模块更新后断开重连生效，重连成功后此提示自动清除。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 Text("改包开关")
@@ -180,6 +197,13 @@ struct ModulesView: View {
         .navigationTitle("模块与改包")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { store.reload() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.reload() }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .NEVPNStatusDidChange)) { _ in
+            store.reload()
+        }
         .sheet(item: $editingModule) { module in
             ModuleEditorView(store: store, existing: module)
         }

@@ -539,6 +539,17 @@ do {
         func applyUpdatedConfig(profileID: String, newName: String, newYAML: String, reconnectIfConnected: Bool) async throws {
             lock.lock(); currentYAML = newYAML; lock.unlock()
         }
+        func applySwitchProfile(profileID: String) async throws {}
+        func applyImportSubscription(url: String, name: String) async throws -> String { "已导入" }
+        func applyUpdateSubscription(profileID: String) async throws -> String { "已更新" }
+        func applyUpdateRemoteModule(id: String) async throws -> String { "已更新" }
+        func applySetMITMEnabled(_ enabled: Bool) async {}
+        func applySetLoopbackEnabled(_ enabled: Bool) async {}
+        func applySetVPNConnected(_ connected: Bool) async throws {}
+        func applyUpsertSkill(_ skill: AgentSkill) async {}
+        func applyDeleteSkill(id: String) async throws {}
+        func applyInvalidateLedger(query: String, evidence: String) async -> Int { 0 }
+        func ledgerMatchCount(query: String) async -> Int { 0 }
     }
 
     final class PolicyBox: @unchecked Sendable {
@@ -612,7 +623,18 @@ do {
 
     let (listCode, listBody) = mcpPost(["jsonrpc": "2.0", "id": 2, "method": "tools/list"], auth: "Bearer \(mcpToken)")
     let tools = ((listBody?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
-    check("MCP工具全量暴露", listCode == 200 && tools.count == AgentToolRegistry.allDefinitions.count, "count=\(tools.count)")
+    let mcpVisible = AgentToolRegistry.allDefinitions.filter {
+        ToolAccessPolicy().allows($0.scope, caller: .mcp) }.count
+    check("MCP工具暴露=默认开放域", listCode == 200 && tools.count == mcpVisible,
+          "count=\(tools.count) visible=\(mcpVisible) all=\(AgentToolRegistry.allDefinitions.count)")
+    check("MCP新受控写默认关",
+          !ToolAccessPolicy().allows(.writeProfile, caller: .mcp)
+          && !ToolAccessPolicy().allows(.writeModules, caller: .mcp)
+          && !ToolAccessPolicy().allows(.writeSwitches, caller: .mcp)
+          && !ToolAccessPolicy().allows(.writeConnection, caller: .mcp)
+          && !ToolAccessPolicy().allows(.writeSkillMemory, caller: .mcp)
+          && ToolAccessPolicy().allows(.writeModules, caller: .aiAssistant)
+          && ToolAccessPolicy().allows(.writeConfig, caller: .mcp))
 
     let (callCode, callBody) = mcpPost([
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -680,7 +702,7 @@ do {
 
     let (_, listAfterDisable) = mcpPost(["jsonrpc": "2.0", "id": 4, "method": "tools/list"], auth: "Bearer \(mcpToken)")
     let toolsAfter = ((listAfterDisable?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
-    check("关闭logs权限后工具列表缩减", toolsAfter.count == AgentToolRegistry.allDefinitions.count - 2, "count=\(toolsAfter.count)")
+    check("关闭logs权限后工具列表缩减", toolsAfter.count == mcpVisible - 2, "count=\(toolsAfter.count)")
 
     let (_, deniedBody) = mcpPost([
         "jsonrpc": "2.0", "id": 5, "method": "tools/call",
@@ -1019,6 +1041,81 @@ do {
     let zeroQuota = try? OpenAIClient.decodeDeepSeekBalance(Data(zeroSample.utf8))
     check("DeepSeek全零取CNY", zeroQuota?.currency == "CNY"
           && zeroQuota?.remainingBalance == 0)
+}
+
+// 0.5.8 agent 循环 + skill + 台账作废 + MCP 自启纯逻辑
+do {
+    check("循环上限28步", AgentLoopPolicy.maxSteps == 28
+          && AgentLoopPolicy.shouldContinue(step: 27, cancelled: false, hasToolCalls: true)
+          && !AgentLoopPolicy.shouldContinue(step: 28, cancelled: false, hasToolCalls: true)
+          && !AgentLoopPolicy.shouldContinue(step: 1, cancelled: true, hasToolCalls: true)
+          && !AgentLoopPolicy.shouldContinue(step: 1, cancelled: false, hasToolCalls: false))
+    check("进度含步数与skill",
+          AgentLoopPolicy.progressText(step: 3, action: "调用 get_logs", skillName: "连接故障排查")
+              .contains("第 3/28 步"))
+    let rules = AgentPrompt.hardRules
+    check("提示词结论纪律",
+          rules.contains("无握手失败原文证据不得断言证书绑定")
+          && rules.contains("旧结论在修复或版本变化后必须重测")
+          && rules.contains("不得引台账")
+          && rules.contains("server=false 是 MITM→上游")
+          && rules.contains("请求脚本运行记录或明文请求，即证明客户端解密已通")
+          && rules.contains("写后验证")
+          && rules.contains("propose_invalidate_ledger"))
+
+    let builtins = AgentSkillEngine.builtinSkills
+    check("内置skill四件", builtins.count == 4
+          && builtins.contains { $0.name == "MITM 去广告自动化" }
+          && builtins.contains { $0.name == "模块导入与远程更新" }
+          && builtins.contains { $0.name == "连接故障排查" }
+          && builtins.contains { $0.name == "规则与分流诊断" })
+    let index = AgentSkillEngine.contextIndex(skills: builtins)
+    check("skill索引只含名称触发不含正文",
+          index.contains("MITM 去广告自动化") && !index.contains("proto 字段直方图"))
+    check("skill匹配去广告",
+          AgentSkillEngine.match(query: "帮我给 YouTube 去广告抓包", skills: builtins)?.id == "mitm-adblock")
+    check("skill匹配连接故障",
+          AgentSkillEngine.match(query: "VPN 连不上没网", skills: builtins)?.id == "connection-troubleshoot")
+    var user: [AgentSkill] = []
+    AgentSkillEngine.upsert(into: &user, skill: AgentSkill(
+        id: "my-skill", name: "我的流程", trigger: "测试触发", body: "正文"))
+    check("用户skill新增", AgentSkillEngine.merged(userSkills: user).count == 5)
+    AgentSkillEngine.upsert(into: &user, skill: AgentSkill(
+        id: "my-skill", name: "我的流程2", trigger: "测试触发", body: "正文2", enabled: false))
+    let merged = AgentSkillEngine.merged(userSkills: user)
+    check("用户skill编辑停用", merged.first { $0.id == "my-skill" }?.enabled == false
+          && !AgentSkillEngine.contextIndex(skills: merged).contains("我的流程2"))
+    check("用户skill删除", AgentSkillEngine.remove(from: &user, id: "my-skill")
+          && AgentSkillEngine.merged(userSkills: user).count == 4)
+
+    var mem = AIMemoryState()
+    AIMemoryEngine.recordToolWork(into: &mem, toolName: "get_mitm_capture",
+        argsSummary: "{}", outcome: "失败", summary: "YouTube 证书绑定死结")
+    _ = AIMemoryEngine.mergeMemories(into: &mem, newTexts: [
+        (text: "YouTube 证书绑定做不了", category: "诊断", source: "整理")])
+    let invalidated = AIMemoryEngine.invalidateConclusions(
+        into: &mem, query: "证书绑定",
+        evidence: "抓包有请求脚本运行，解密已通；-9806 为 server=false 上游方向")
+    let block = AIMemoryEngine.contextBlock(state: mem)
+    check("台账作废计数与不注入", invalidated == 2
+          && !block.contains("证书绑定死结") && !block.contains("证书绑定做不了"),
+          "n=\(invalidated)")
+
+    var task = AgentTaskState(goal: "去广告", skillName: "MITM 去广告自动化")
+    task.recordStep("list_modules → 已返回")
+    task.recordStep("list_modules → 已返回")
+    task.setPending(["重连验证"])
+    check("任务状态去重与上下文", task.doneSteps.count == 1
+          && task.contextBlock.contains("不要重复做")
+          && task.contextBlock.contains("重连验证"))
+
+    check("MCP自启判定",
+          MCPAutoStartPolicy.decide(desired: true, running: false, registryReady: true, trigger: "App 冷启动") == .start(reason: "App 冷启动")
+          && MCPAutoStartPolicy.decide(desired: false, running: false, registryReady: true, trigger: "x") == .desiredOff
+          && MCPAutoStartPolicy.decide(desired: true, running: true, registryReady: true, trigger: "x") == .alreadyRunning
+          && MCPAutoStartPolicy.decide(desired: true, running: false, registryReady: false, trigger: "x") == .waitRegistry
+          && MCPAutoStartPolicy.shouldCountRecovery(trigger: "App 冷启动")
+          && !MCPAutoStartPolicy.shouldCountRecovery(trigger: "手动开启"))
 }
 
 if failures > 0 {

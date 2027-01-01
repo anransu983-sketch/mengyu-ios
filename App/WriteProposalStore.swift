@@ -17,11 +17,27 @@ enum WriteActionKind: Equatable, Sendable {
         profileName: String,
         restoredYAML: String
     )
+    // 0.5.8 受控写扩容（全部预览 + 手动确认；涉配置的先留回滚快照）
+    case switchProfile(profileID: String, fromName: String, toName: String)
+    case importSubscription(url: String, name: String)
+    case updateSubscription(profileID: String, profileName: String)
+    case writeModule(id: String, text: String, enable: Bool)
+    case setModuleEnabled(id: String, name: String, enabled: Bool)
+    case updateRemoteModule(id: String, name: String)
+    case setMITMEnabled(Bool)
+    case setLoopbackEnabled(Bool)
+    case setVPNConnected(Bool)
+    case upsertSkill(skill: AgentSkill)
+    case deleteSkill(id: String, name: String)
+    case invalidateLedger(query: String, evidence: String)
 
     var affectsConfigFile: Bool {
         switch self {
-        case .updateConfig, .rollbackConfig: return true
-        case .setMode, .selectProxy: return false
+        case .updateConfig, .rollbackConfig, .switchProfile,
+             .importSubscription, .updateSubscription:
+            return true
+        default:
+            return false
         }
     }
 }
