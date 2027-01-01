@@ -18,6 +18,7 @@ struct ProxiesView: View {
     @State private var liveDelays: [String: Int] = [:]
     @State private var failedDelayNodes: Set<String> = []
     @State private var errorMessage: String?
+    @ObservedObject private var latencyHistory = LatencyHistoryStore.shared
 
     private var filteredGroups: [ProxyGroupInfo] {
         let base = snapshot.groups.filter { group in
@@ -176,6 +177,10 @@ struct ProxiesView: View {
                                     Text("\(currentDelay) ms")
                                         .font(.caption2.monospacedDigit().weight(.medium))
                                         .foregroundStyle(Self.delayColor(currentDelay))
+                                    LatencyTrendArrow(trend: latencyHistory.trend(for: group.now))
+                                    LatencySparkline(points: latencyHistory.points(for: group.now),
+                                                     height: 14, showPlaceholder: false)
+                                        .frame(width: 52)
                                 }
                             }
                         }
@@ -224,7 +229,7 @@ struct ProxiesView: View {
         let node = snapshot.nodesByName[nodeName]
         let delay = delayForNode(nodeName)
         let isTimedOut = failedDelayNodes.contains(nodeName) && delay == nil
-        let isTestingNode = testingNodes.contains(nodeName)
+        let isTestingNode = testingNodes.contains(nodeName) || testingGroups.contains(group.name)
 
         Button {
             if group.isSelectable {
@@ -270,9 +275,18 @@ struct ProxiesView: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
+                if isTestingNode {
+                    HStack(spacing: 6) {
+                        PulseDot(color: .accentColor)
+                        Text("测速中…").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .frame(height: 26, alignment: .leading)
+                } else {
+                    LatencySparkline(points: latencyHistory.points(for: nodeName))
+                }
             }
             .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 10)
                     .fill(isSelected ? Color.accentColor.opacity(0.12) : Color(.secondarySystemGroupedBackground))
@@ -312,9 +326,7 @@ struct ProxiesView: View {
     }
 
     private static func delayColor(_ delay: Int) -> Color {
-        if delay < 180 { return .green }
-        if delay < 450 { return .orange }
-        return .red
+        DelayTier.color(delay)
     }
 
     // MARK: - 内核交互
@@ -381,6 +393,7 @@ struct ProxiesView: View {
             for (name, delay) in result {
                 liveDelays[name] = delay
                 failedDelayNodes.remove(name)
+                latencyHistory.record(node: name, delay: delay)
             }
             if let group = snapshot.groups.first(where: { $0.name == groupName }) {
                 for member in group.all where result[member] == nil {
@@ -403,6 +416,7 @@ struct ProxiesView: View {
             if delay > 0 {
                 liveDelays[nodeName] = delay
                 failedDelayNodes.remove(nodeName)
+                latencyHistory.record(node: nodeName, delay: delay)
             } else {
                 liveDelays.removeValue(forKey: nodeName)
                 failedDelayNodes.insert(nodeName)
