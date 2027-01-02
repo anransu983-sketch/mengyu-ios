@@ -136,7 +136,7 @@ enum ProxyGroupEdit {
         var idx = 0
         while idx < lines.count {
             var line = lines[idx]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            var trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { idx += 1; continue }
             if idx == 0 {
                 // 去掉条目横线，余下按 key: value 解析
@@ -145,6 +145,7 @@ enum ProxyGroupEdit {
                 if rest.hasPrefix("- ") { rest = String(rest.dropFirst(2)) }
                 else if rest == "-" { rest = "" }
                 line = ind + "  " + rest
+                trimmed = line.trimmingCharacters(in: .whitespaces)
                 if rest.trimmingCharacters(in: .whitespaces).isEmpty { idx += 1; continue }
             }
             let ind = indent(of: line)

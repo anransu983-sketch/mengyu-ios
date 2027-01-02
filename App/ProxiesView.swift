@@ -28,10 +28,15 @@ struct ProxiesView: View {
     @State private var editingGroup: String?
     @State private var customizingGroup: String?
     @ObservedObject private var cardStyle = GroupCardStyle.shared
+    @State private var hiddenGroups: Set<String> = []
+    @State private var recursiveTesting = false
     @State private var savedMessage: String?
 
     private var filteredGroups: [ProxyGroupInfo] {
         let base = snapshot.groups.filter { group in
+            if !cardStyle.showHidden && hiddenGroups.contains(group.name) {
+                return false
+            }
             if mode == .global {
                 return true
             }
@@ -72,16 +77,56 @@ struct ProxiesView: View {
                     }
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
-                            Picker("视图", selection: $cardStyle.viewMode) {
-                                ForEach(GroupCardStyle.ViewMode.allCases, id: \.self) { mode in
-                                    Label(mode.title, systemImage: mode == .card
-                                          ? "square.grid.2x2" : "list.bullet").tag(mode)
+                            Menu {
+                                Picker("布局", selection: $cardStyle.viewMode) {
+                                    Label("网格", systemImage: "square.grid.2x2")
+                                        .tag(GroupCardStyle.ViewMode.card)
+                                    Label("列表", systemImage: "list.bullet")
+                                        .tag(GroupCardStyle.ViewMode.list)
                                 }
+                                Picker("卡片布局", selection: $cardStyle.layout) {
+                                    ForEach(GroupCardStyle.Layout.allCases, id: \.self) { layout in
+                                        Text(layout.title).tag(layout)
+                                    }
+                                }
+                            } label: {
+                                Label("布局", systemImage: "square.grid.2x2")
                             }
-                            Picker("卡片布局", selection: $cardStyle.layout) {
-                                ForEach(GroupCardStyle.Layout.allCases, id: \.self) { layout in
-                                    Text("布局：\(layout.title)").tag(layout)
+                            Menu {
+                                Picker("图标大小", selection: $cardStyle.iconSize) {
+                                    ForEach(GroupCardStyle.IconSize.allCases, id: \.self) { size in
+                                        Text(size.title).tag(size)
+                                    }
                                 }
+                            } label: {
+                                Label("图标大小", systemImage: "textformat.size")
+                            }
+                            Divider()
+                            Button {
+                                withAnimation {
+                                    expandedGroups = Set(filteredGroups.map(\.name))
+                                }
+                            } label: {
+                                Label("展开全部策略组", systemImage: "chevron.down.circle")
+                            }
+                            Button {
+                                withAnimation { expandedGroups = [] }
+                            } label: {
+                                Label("折叠全部策略组", systemImage: "chevron.up.circle")
+                            }
+                            Divider()
+                            Toggle(isOn: $cardStyle.sortByDelay) {
+                                Label("按延迟排序", systemImage: "arrow.up.arrow.down")
+                            }
+                            Button {
+                                Task { await runRecursiveDelayTest() }
+                            } label: {
+                                Label(recursiveTesting ? "递归测速中…" : "递归延迟测试",
+                                      systemImage: "arrow.triangle.branch")
+                            }
+                            .disabled(recursiveTesting)
+                            Toggle(isOn: $cardStyle.showHidden) {
+                                Label("显示隐藏项", systemImage: "eye")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -253,8 +298,8 @@ struct ProxiesView: View {
             let group = snapshot.groups.first { $0.name == ref.name }
             GroupCustomizeSheet(
                 groupName: ref.name,
-                subtitle: group?.now ?? "",
-                typeTitle: group?.typeDisplayName ?? "",
+                subtitle: group.map { groupSubtitle($0) } ?? "",
+                typeTitle: "",
                 delay: group.flatMap { delayForNode($0.now) })
             .presentationDetents([.large])
         }
@@ -286,8 +331,8 @@ struct ProxiesView: View {
         } label: {
             GroupCardFace(
                 name: group.name,
-                subtitle: group.now,
-                typeTitle: group.typeDisplayName,
+                subtitle: groupSubtitle(group),
+                typeTitle: "",
                 delay: delayForNode(group.now),
                 iconValue: nodeIcons.icon(for: "group:" + group.name),
                 expanded: isExpanded)
@@ -512,9 +557,72 @@ struct ProxiesView: View {
 
     private func visibleMembers(for group: ProxyGroupInfo) -> [String] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return group.all }
-        if group.name.lowercased().contains(q) { return group.all }
-        return group.all.filter { $0.lowercased().contains(q) }
+        var members: [String]
+        if q.isEmpty || group.name.lowercased().contains(q) {
+            members = group.all
+        } else {
+            members = group.all.filter { $0.lowercased().contains(q) }
+        }
+        if cardStyle.sortByDelay {
+            members = members.sorted {
+                (delayForNode($0) ?? Int.max) < (delayForNode($1) ?? Int.max)
+            }
+        }
+        return members
+    }
+
+    /// 副标题「类型 · 当前链路」：嵌套组逐级展开到底层节点。
+    private func groupSubtitle(_ group: ProxyGroupInfo) -> String {
+        let typeTitle: String
+        switch group.type.lowercased() {
+        case "selector": typeTitle = "手动选择"
+        case "urltest": typeTitle = "延迟测试"
+        case "fallback": typeTitle = "故障转移"
+        case "loadbalance": typeTitle = "负载均衡"
+        case "smart": return "智能选优 · \(group.all.count) 个策略"
+        default: typeTitle = group.typeDisplayName
+        }
+        var chain: [String] = []
+        var current = group.now
+        var seen: Set<String> = [group.name]
+        while !current.isEmpty {
+            chain.append(current)
+            guard let next = snapshot.groups.first(where: { $0.name == current }),
+                  !seen.contains(current) else { break }
+            seen.insert(current)
+            current = next.now
+        }
+        if chain.isEmpty { return typeTitle }
+        return "\(typeTitle) · \(chain.joined(separator: " › "))"
+    }
+
+    /// 递归延迟测试：嵌套组递归到底层节点逐个测速并落历史。
+    private func runRecursiveDelayTest() async {
+        guard !recursiveTesting else { return }
+        recursiveTesting = true
+        defer { recursiveTesting = false }
+        var leaves: [String] = []
+        var seenGroups: Set<String> = []
+        func collect(_ group: ProxyGroupInfo) {
+            guard seenGroups.insert(group.name).inserted else { return }
+            for member in group.all {
+                if let nested = snapshot.groups.first(where: { $0.name == member }) {
+                    collect(nested)
+                } else if !leaves.contains(member) {
+                    leaves.append(member)
+                }
+            }
+        }
+        for group in filteredGroups { collect(group) }
+        AppLog.log("[代理] 递归延迟测试：\(leaves.count) 个底层节点")
+        testAllMessage = "递归测速中：0/\(leaves.count)"
+        for (idx, leaf) in leaves.enumerated() {
+            await runSingleNodeDelayTest(leaf)
+            testAllMessage = "递归测速中：\(idx + 1)/\(leaves.count)"
+        }
+        testAllMessage = "递归测速完成：\(leaves.count) 个节点"
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        if !recursiveTesting { testAllMessage = nil }
     }
 
     private func delayForNode(_ name: String) -> Int? {
@@ -542,6 +650,11 @@ struct ProxiesView: View {
             mode = m
             snapshot = p
             errorMessage = nil
+            if let yaml = ConfigStore.currentYAML() {
+                hiddenGroups = Set(ProxyGroupEdit.allGroupNames(yaml: yaml).filter {
+                    ProxyGroupEdit.parse(yaml: yaml, groupName: $0)?.hidden == true
+                })
+            }
             if !hasInitializedExpansion {
                 hasInitializedExpansion = true
                 if p.groups.count <= 3 {

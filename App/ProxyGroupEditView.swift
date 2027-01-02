@@ -310,11 +310,21 @@ final class GroupCardStyle: ObservableObject {
         var title: String { self == .card ? "卡片视图" : "列表视图" } }
     enum Layout: String, CaseIterable { case full, compact
         var title: String { self == .full ? "完整" : "紧凑" } }
+    enum IconSize: String, CaseIterable { case xs, s, m, l, xl
+        var title: String { switch self {
+            case .xs: return "超小"; case .s: return "小"; case .m: return "中"
+            case .l: return "大"; case .xl: return "超大" } }
+        var scale: CGFloat { switch self {
+            case .xs: return 0.6; case .s: return 0.8; case .m: return 1
+            case .l: return 1.3; case .xl: return 1.7 } } }
 
     @Published var background: Background { didSet { save() } }
     @Published var delayDisplay: DelayDisplay { didSet { save() } }
     @Published var viewMode: ViewMode { didSet { save() } }
     @Published var layout: Layout { didSet { save() } }
+    @Published var iconSize: IconSize { didSet { save() } }
+    @Published var sortByDelay: Bool { didSet { save() } }
+    @Published var showHidden: Bool { didSet { save() } }
 
     private init() {
         let d = UserDefaults.standard
@@ -322,6 +332,9 @@ final class GroupCardStyle: ObservableObject {
         delayDisplay = DelayDisplay(rawValue: d.string(forKey: "mengyu.groupCard.delay") ?? "") ?? .dotAndDelay
         viewMode = ViewMode(rawValue: d.string(forKey: "mengyu.groupCard.view") ?? "") ?? .card
         layout = Layout(rawValue: d.string(forKey: "mengyu.groupCard.layout") ?? "") ?? .full
+        iconSize = IconSize(rawValue: d.string(forKey: "mengyu.groupCard.iconSize") ?? "") ?? .m
+        sortByDelay = d.bool(forKey: "mengyu.groupCard.sortByDelay")
+        showHidden = d.bool(forKey: "mengyu.groupCard.showHidden")
     }
     private func save() {
         let d = UserDefaults.standard
@@ -329,6 +342,9 @@ final class GroupCardStyle: ObservableObject {
         d.set(delayDisplay.rawValue, forKey: "mengyu.groupCard.delay")
         d.set(viewMode.rawValue, forKey: "mengyu.groupCard.view")
         d.set(layout.rawValue, forKey: "mengyu.groupCard.layout")
+        d.set(iconSize.rawValue, forKey: "mengyu.groupCard.iconSize")
+        d.set(sortByDelay, forKey: "mengyu.groupCard.sortByDelay")
+        d.set(showHidden, forKey: "mengyu.groupCard.showHidden")
     }
 }
 
@@ -349,14 +365,14 @@ struct GroupCardFace: View {
                 // 大图标在上：水果 emoji / 符号，无自定义用文件夹
                 if let iconValue, iconValue.hasPrefix("emoji:") {
                     Text(String(iconValue.dropFirst(6)))
-                        .font(.system(size: compact ? 20 : 30))
+                        .font(.system(size: (compact ? 20 : 30) * style.iconSize.scale))
                 } else if let iconValue, iconValue.hasPrefix("sf:") {
                     Image(systemName: String(iconValue.dropFirst(3)))
-                        .font(.system(size: compact ? 18 : 26))
+                        .font(.system(size: (compact ? 18 : 26) * style.iconSize.scale))
                         .foregroundStyle(Color.accentColor)
                 } else {
                     Image(systemName: "folder.fill")
-                        .font(.system(size: compact ? 18 : 26))
+                        .font(.system(size: (compact ? 18 : 26) * style.iconSize.scale))
                         .foregroundStyle(Color.accentColor)
                 }
                 Spacer(minLength: 2)
@@ -372,11 +388,13 @@ struct GroupCardFace: View {
             Text(subtitle.isEmpty ? typeTitle : subtitle)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             HStack(spacing: 6) {
-                Text(typeTitle)
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                if !typeTitle.isEmpty {
+                    Text(typeTitle)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
                 if style.delayDisplay == .dotAndDelay || style.delayDisplay == .delayOnly,
                    let delay {
                     Text("\(delay) ms")
@@ -469,6 +487,14 @@ struct GroupCustomizeSheet: View {
                         Label("恢复默认图标", systemImage: "arrow.uturn.backward")
                     }
                     .disabled(nodeIcons.icon(for: iconKey) == nil)
+                }
+                Section("图标大小") {
+                    Picker("图标大小", selection: $style.iconSize) {
+                        ForEach(GroupCardStyle.IconSize.allCases, id: \.self) { size in
+                            Text(size.title).tag(size)
+                        }
+                    }
+                    .pickerStyle(.segmented)
                 }
                 Section {
                     Picker("卡片延迟", selection: $style.delayDisplay) {
