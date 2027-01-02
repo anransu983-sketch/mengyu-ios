@@ -7,55 +7,234 @@ import UIKit
 
 struct RecentRequestsView: View {
     @ObservedObject var stats: LiveStatsStore = .shared
-    @State private var filter = 0  // 0 全部 1 活跃 2 已关闭
     @State private var search = ""
-    var body: some View {
-        let shown = stats.recentRequests.filter { req in
-            (filter == 0 || (filter == 1 && req.isActive) || (filter == 2 && !req.isActive))
-                && (search.isEmpty || req.host.lowercased().contains(search.lowercased())
-                    || req.policy.lowercased().contains(search.lowercased()))
+    @State private var protoFilter: String?
+    @State private var policyFilter: String?
+    @State private var hostFilter: String?
+    @State private var statusFilter: String?
+    @State private var inverted: Set<String> = []
+    @State private var selected: RecentRequest?
+
+    private func passes(_ value: String, _ filter: String?, _ key: String) -> Bool {
+        guard let filter else { return true }
+        let hit = value == filter
+        return inverted.contains(key) ? !hit : hit
+    }
+    private var shown: [RecentRequest] {
+        stats.recentRequests.filter { req in
+            passes(req.network.uppercased(), protoFilter, "proto")
+            && passes(req.policy, policyFilter, "policy")
+            && passes(req.host, hostFilter, "host")
+            && passes(req.isActive ? "活跃" : "已关闭", statusFilter, "status")
+            && (search.isEmpty || req.host.lowercased().contains(search.lowercased())
+                || req.policy.lowercased().contains(search.lowercased())
+                || req.rule.lowercased().contains(search.lowercased()))
         }
+    }
+    private func chip(_ title: String, _ value: String?, _ key: String,
+                      _ options: [String], _ set: @escaping (String?) -> Void) -> some View {
+        Menu {
+            Button("全部") { set(nil); inverted.remove(key) }
+            ForEach(options, id: \.self) { opt in
+                Button { set(opt) } label: {
+                    if value == opt { Label(opt, systemImage: "checkmark") } else { Text(opt) }
+                }
+            }
+            if value != nil {
+                Divider()
+                Button(inverted.contains(key) ? "取消反转" : "反转（排除）") {
+                    if inverted.contains(key) { inverted.remove(key) } else { inverted.insert(key) }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(value.map { "\(inverted.contains(key) ? "≠" : "")\($0)" } ?? title)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(value == nil ? Color(.tertiarySystemFill) : Color.accentColor.opacity(0.18),
+                        in: Capsule())
+        }
+    }
+    var body: some View {
         List {
             Section {
-                Picker("过滤", selection: $filter) {
-                    Text("全部").tag(0); Text("活跃").tag(1); Text("已关闭").tag(2)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        chip("协议", protoFilter, "proto",
+                             Array(Set(stats.recentRequests.map { $0.network.uppercased() })).sorted()) { protoFilter = $0 }
+                        chip("策略", policyFilter, "policy",
+                             Array(Set(stats.recentRequests.map { $0.policy })).sorted()) { policyFilter = $0 }
+                        chip("主机名", hostFilter, "host",
+                             Array(Set(stats.recentRequests.map { $0.host })).sorted()) { hostFilter = $0 }
+                        chip("状态", statusFilter, "status", ["活跃", "已关闭"]) { statusFilter = $0 }
+                        if protoFilter != nil || policyFilter != nil || hostFilter != nil || statusFilter != nil {
+                            Button("清除") {
+                                protoFilter = nil; policyFilter = nil
+                                hostFilter = nil; statusFilter = nil; inverted = []
+                            }.font(.caption)
+                        }
+                    }
                 }
-                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
             }
             if shown.isEmpty {
                 MengyuEmptyState(title: "暂无请求记录", systemImage: "list.bullet.rectangle",
                                  description: "连接后内核连接会自动记录到这里")
             }
             ForEach(shown) { req in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Circle().fill(req.isActive ? .green : .secondary.opacity(0.4))
-                            .frame(width: 7, height: 7)
-                        Text(req.host).font(.subheadline.weight(.medium)).lineLimit(1)
-                        Spacer()
-                        Text(req.network.uppercased()).font(.caption2)
-                            .padding(.horizontal, 6).padding(.vertical, 1)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
+                Button { selected = req } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Circle().fill(req.isActive ? .green : .secondary.opacity(0.4))
+                                .frame(width: 7, height: 7)
+                            Text(req.host).font(.subheadline.weight(.medium)).lineLimit(1)
+                            Spacer()
+                            Text(req.network.uppercased()).font(.caption2)
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        HStack(spacing: 8) {
+                            Text(req.isActive ? "活跃" : "已关闭")
+                            Text("↓ \(ClashAPIClient.formatBytes(req.download))")
+                            Text("↑ \(ClashAPIClient.formatBytes(req.upload))")
+                            Text(req.policy).lineLimit(1)
+                        }
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 8) {
-                        Text("策略 \(req.policy)").lineLimit(1)
-                        Text("规则 \(req.rule)").lineLimit(1)
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 10) {
-                        Text("↓ \(ClashAPIClient.formatBytes(req.download))")
-                        Text("↑ \(ClashAPIClient.formatBytes(req.upload))")
-                        Spacer()
-                        Text(req.isActive ? "活跃中" : "已关闭")
-                    }
-                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
+                .buttonStyle(.plain)
             }
         }
-        .searchable(text: $search, prompt: "过滤域名或策略")
+        .searchable(text: $search, prompt: "过滤主机、策略或规则")
         .navigationTitle("最近请求")
+        .sheet(item: $selected) { req in RequestDetailSheet(req: req) }
         .mengyuEntrance().mengyuTint()
+    }
+}
+
+/// Surge 式请求详情：概览 + 增加规则（写临时规则，重连生效）。无请求/响应头数据源，不做假页签。
+struct RequestDetailSheet: View {
+    let req: RecentRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingAddRule = false
+    @State private var copied = false
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(spacing: 6) {
+                        Image(systemName: "globe").font(.title)
+                            .frame(width: 56, height: 56)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 14))
+                        Text(req.host).font(.headline).multilineTextAlignment(.center)
+                        HStack(spacing: 6) {
+                            Text(req.network.uppercased())
+                            Text(req.isActive ? "活跃" : "已关闭")
+                                .foregroundStyle(req.isActive ? .green : .secondary)
+                        }.font(.caption.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                Section {
+                    HStack(spacing: 12) {
+                        Button { showingAddRule = true } label: {
+                            Label("增加规则", systemImage: "plus.circle")
+                        }
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = req.host
+                            copied = true
+                        } label: {
+                            Label(copied ? "已复制" : "复制主机", systemImage: "link")
+                        }
+                    }
+                }
+                Section("流量") {
+                    LabeledContent("下载", value: ClashAPIClient.formatBytes(req.download))
+                    LabeledContent("上传", value: ClashAPIClient.formatBytes(req.upload))
+                    if !req.start.isEmpty { LabeledContent("开始时间", value: req.start) }
+                }
+                Section("路由") {
+                    LabeledContent("策略", value: req.policy)
+                    LabeledContent("规则", value: req.rule)
+                }
+            }
+            .navigationTitle("请求详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showingAddRule) { AddRuleFromRequestSheet(req: req) }
+        }
+    }
+}
+
+struct AddRuleFromRequestSheet: View {
+    let req: RecentRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var policy = "REJECT"
+    @State private var customPolicy = ""
+    private var hostOnly: String {
+        req.host.split(separator: ":").first.map(String.init) ?? req.host
+    }
+    private var isIP: Bool {
+        hostOnly.allSatisfy { $0.isNumber || $0 == "." } && hostOnly.contains(".")
+    }
+    private var ruleType: String { isIP ? "IP-CIDR" : "DOMAIN-SUFFIX" }
+    private var ruleContent: String { isIP ? "\(hostOnly)/32" : hostOnly }
+    private var finalPolicy: String {
+        policy == "自定义" ? customPolicy.trimmingCharacters(in: .whitespaces) : policy
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("规则预览") {
+                    Text("\(ruleType),\(ruleContent),\(finalPolicy.isEmpty ? "策略" : finalPolicy)\(isIP ? ",no-resolve" : "")")
+                        .font(.subheadline.monospacedDigit())
+                    Text(isIP ? "仅此 IP 地址" : "此域名及其子域名")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("策略") {
+                    Picker("策略", selection: $policy) {
+                        Text("REJECT 阻止请求").tag("REJECT")
+                        Text("DIRECT 不使用代理").tag("DIRECT")
+                        Text("自定义策略组").tag("自定义")
+                    }
+                    if policy == "自定义" {
+                        TextField("策略组名", text: $customPolicy)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                }
+                Section {
+                    Text("写入临时规则，断开重连后注入配置头部优先匹配。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("新建规则")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("添加") {
+                        TempRuleStore.shared.add(StatsLogic.TempRule(
+                            id: UUID().uuidString, type: ruleType, content: ruleContent,
+                            policy: finalPolicy, comment: "Added for: \(req.host)", enabled: true))
+                        AppLog.log("[临时规则] 由请求新增 \(ruleType) 规则")
+                        dismiss()
+                    }
+                    .disabled(finalPolicy.isEmpty)
+                }
+            }
+        }
     }
 }
 
