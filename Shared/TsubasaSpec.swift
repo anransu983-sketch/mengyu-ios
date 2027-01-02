@@ -849,14 +849,15 @@ enum TsubasaCrypto {
             var m = [UInt64](repeating: 0, count: 16)
             for i in 0..<16 {
                 let b = i * 8
-                m[i] = UInt64(block[b])
-                    | (UInt64(block[b + 1]) << 8)
-                    | (UInt64(block[b + 2]) << 16)
-                    | (UInt64(block[b + 3]) << 24)
-                    | (UInt64(block[b + 4]) << 32)
-                    | (UInt64(block[b + 5]) << 40)
-                    | (UInt64(block[b + 6]) << 48)
-                    | (UInt64(block[b + 7]) << 56)
+                var w: UInt64 = UInt64(block[b])
+                w |= UInt64(block[b + 1]) << 8
+                w |= UInt64(block[b + 2]) << 16
+                w |= UInt64(block[b + 3]) << 24
+                w |= UInt64(block[b + 4]) << 32
+                w |= UInt64(block[b + 5]) << 40
+                w |= UInt64(block[b + 6]) << 48
+                w |= UInt64(block[b + 7]) << 56
+                m[i] = w
             }
             var v = [UInt64](repeating: 0, count: 16)
             for i in 0..<8 {
@@ -983,14 +984,15 @@ enum TsubasaCrypto {
                 let ptr = raw.bindMemory(to: UInt8.self)
                 for k in 0..<128 {
                     let o = k * 8
-                    mem[base + k] = UInt64(ptr[o])
-                        | (UInt64(ptr[o + 1]) << 8)
-                        | (UInt64(ptr[o + 2]) << 16)
-                        | (UInt64(ptr[o + 3]) << 24)
-                        | (UInt64(ptr[o + 4]) << 32)
-                        | (UInt64(ptr[o + 5]) << 40)
-                        | (UInt64(ptr[o + 6]) << 48)
-                        | (UInt64(ptr[o + 7]) << 56)
+                    var w: UInt64 = UInt64(ptr[o])
+                    w |= UInt64(ptr[o + 1]) << 8
+                    w |= UInt64(ptr[o + 2]) << 16
+                    w |= UInt64(ptr[o + 3]) << 24
+                    w |= UInt64(ptr[o + 4]) << 32
+                    w |= UInt64(ptr[o + 5]) << 40
+                    w |= UInt64(ptr[o + 6]) << 48
+                    w |= UInt64(ptr[o + 7]) << 56
+                    mem[base + k] = w
                 }
             }
         }
