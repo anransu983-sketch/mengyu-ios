@@ -328,11 +328,6 @@ struct AIAssistantView: View {
             // 顶部档案与额度条
             providerHeaderBar
 
-            // 阈值提醒横幅
-            if !activeAlerts.isEmpty {
-                thresholdWarningBanner
-            }
-
             Divider()
 
             // 对话列表
@@ -342,10 +337,10 @@ struct AIAssistantView: View {
                         if bubbles.isEmpty {
                             emptyWelcomeCard
                         }
-                        ForEach(bubbles) { bubble in
-                            bubbleRow(bubble)
+                        ForEach(displayGroups) { group in
+                            groupRow(group)
                                 .mengyuEntrance()
-                                .id(bubble.id)
+                                .id(group.id)
                         }
                         if busy {
                             HStack(spacing: 8) {
@@ -364,7 +359,7 @@ struct AIAssistantView: View {
                     .padding()
                 }
                 .onChange(of: bubbles.count) { _, _ in
-                    if let last = bubbles.last {
+                    if let last = displayGroups.last {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(last.id, anchor: .bottom)
                         }
@@ -386,42 +381,33 @@ struct AIAssistantView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    showingProviderSheet = true
-                } label: {
-                    Label("接口档案", systemImage: "cpu")
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showingPersonaSheet = true
-                } label: {
-                    Label(personaID == AgentPersonaEngine.plainID ? "人格·关" : "人格·夭夭",
-                          systemImage: "person.crop.circle")
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showingSkillSheet = true
-                } label: {
-                    Label("Skill", systemImage: "wand.and.stars")
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    // 打开前重读落盘状态（台账作废/任务状态可能刚被确认提案改过）
-                    memoryState = AIMemoryStore.load()
-                    showingMemorySheet = true
-                } label: {
-                    Label("记忆", systemImage: "brain.head.profile")
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
                     confirmClearChat = true
                 } label: {
-                    Image(systemName: "trash")
+                    Label("新对话", systemImage: "square.and.pencil")
                 }
                 .disabled(bubbles.isEmpty && !busy)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button { showingProviderSheet = true } label: {
+                        Label("接口档案与额度", systemImage: "cpu")
+                    }
+                    Button { showingPersonaSheet = true } label: {
+                        Label(personaID == AgentPersonaEngine.plainID ? "人格·关" : "人格·夭夭",
+                              systemImage: "person.crop.circle")
+                    }
+                    Button { showingSkillSheet = true } label: {
+                        Label("Skill 手册", systemImage: "wand.and.stars")
+                    }
+                    Button {
+                        memoryState = AIMemoryStore.load()
+                        showingMemorySheet = true
+                    } label: {
+                        Label("记忆与台账", systemImage: "brain.head.profile")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
             }
         }
         .sheet(isPresented: $showingProviderSheet) {
@@ -442,11 +428,11 @@ struct AIAssistantView: View {
                 onClearAll: { clearAllMemory() }
             )
         }
-        .confirmationDialog("清空当前对话？", isPresented: $confirmClearChat, titleVisibility: .visible) {
-            Button("清空对话（保留长期记忆）", role: .destructive) { clearChat() }
+        .confirmationDialog("开始新对话？", isPresented: $confirmClearChat, titleVisibility: .visible) {
+            Button("新对话（保留长期记忆）") { clearChat() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("只清聊天记录，长期记忆与工作台账保留，助手仍记得你的偏好和已做决定。")
+            Text("当前聊天记录会清空，长期记忆、工作台账与未完成任务保留。")
         }
         .onAppear { loadMemoryIfNeeded() }
         .onChange(of: hub.proposals) { _, proposals in
@@ -514,9 +500,9 @@ struct AIAssistantView: View {
                     }
                 }
                 Spacer()
-                Text("档案/额度")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -602,45 +588,111 @@ struct AIAssistantView: View {
     }
 
     private func agentTaskCard(_ task: AgentTaskState) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: "list.bullet.clipboard")
-                    .foregroundStyle(Color.accentColor)
-                Text("当前任务 · \(task.status)")
-                    .font(.caption.weight(.semibold))
-                if let skill = task.skillName {
-                    Text("skill「\(skill)」")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if !busy && task.status != "已完成" {
-                    Button("继续") {
-                        inputText = "继续任务"
-                        sendCurrentMessage()
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-                Button("清除") {
-                    memoryState.agentTask = nil
-                    persistMemory()
-                }
+        HStack(spacing: 8) {
+            Image(systemName: "list.bullet.clipboard")
                 .font(.caption)
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("任务 · \(task.status)\(task.skillName.map { " · \($0)" } ?? "")")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(task.goal)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Text(task.goal).font(.caption).lineLimit(2)
-            if !task.doneSteps.isEmpty {
-                Text("已做 \(task.doneSteps.count) 步：\(task.doneSteps.last ?? "")")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Spacer()
+            if !busy && task.status != "已完成" {
+                Button("继续") {
+                    inputText = "继续任务"
+                    sendCurrentMessage()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
             }
-            if !task.pendingItems.isEmpty {
-                Text("待办/待验证：\(task.pendingItems.joined(separator: "；"))")
-                    .font(.caption2).foregroundStyle(Color.orange).lineLimit(2)
+            Button {
+                memoryState.agentTask = nil
+                persistMemory()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.tertiary)
             }
+            .accessibilityLabel("清除任务")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 7)
         .background(Color(.secondarySystemGroupedBackground))
+    }
+
+    // MARK: - 工具调用折叠分组（连续工具气泡合成一行，点开看明细）
+
+    private struct BubbleGroup: Identifiable {
+        let id: UUID
+        var bubbles: [AIChatBubble]
+        var isToolGroup: Bool
+    }
+
+    private var displayGroups: [BubbleGroup] {
+        var groups: [BubbleGroup] = []
+        for bubble in bubbles {
+            let isTool: Bool
+            if case .toolCall = bubble.kind { isTool = true } else { isTool = false }
+            if isTool, var last = groups.last, last.isToolGroup {
+                last.bubbles.append(bubble)
+                groups[groups.count - 1] = last
+            } else {
+                groups.append(BubbleGroup(id: bubble.id, bubbles: [bubble], isToolGroup: isTool))
+            }
+        }
+        return groups
+    }
+
+    @ViewBuilder
+    private func groupRow(_ group: BubbleGroup) -> some View {
+        if group.isToolGroup && group.bubbles.count > 1 {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(group.bubbles) { bubbleRow($0) }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "wrench.and.screwdriver.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.teal)
+                    Text(toolGroupSummary(group.bubbles))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+        } else if let bubble = group.bubbles.first {
+            bubbleRow(bubble)
+        }
+    }
+
+    private func toolGroupSummary(_ toolBubbles: [AIChatBubble]) -> String {
+        var counts: [(name: String, count: Int)] = []
+        var errors = 0
+        for bubble in toolBubbles {
+            if case .toolCall(let name, _, _, let isError, _, _) = bubble.kind {
+                if isError { errors += 1 }
+                if let idx = counts.firstIndex(where: { $0.name == name }) {
+                    counts[idx].count += 1
+                } else {
+                    counts.append((name, 1))
+                }
+            }
+        }
+        let names = counts.map { $0.count > 1 ? "\($0.name) ×\($0.count)" : $0.name }
+            .joined(separator: "、")
+        return errors > 0
+            ? "工具调用 \(toolBubbles.count) 次（\(errors) 次失败）：\(names)"
+            : "工具调用 \(toolBubbles.count) 次：\(names)"
     }
 
     @ViewBuilder
