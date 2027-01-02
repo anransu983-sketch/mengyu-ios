@@ -52,11 +52,7 @@ final class ModuleStore: ObservableObject {
     private init() {
         mitmEnabled = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
         enabledIDs = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
-        reload()
-        // App 启动自动检查远程模块更新（失败保留旧版，页面提示）
-        if !remoteMeta.isEmpty {
-            Task { await self.checkRemoteUpdates() }
-        }
+        reload() // 后台解析，完成后自动检查远程更新（见 applyReload）
     }
 
     static var modulesDirectory: URL {
@@ -72,42 +68,80 @@ final class ModuleStore: ObservableObject {
         modulesDirectory.deletingLastPathComponent().appendingPathComponent("mengyu-mitm-ca.cer")
     }
 
+    private var reloadGeneration = 0
+    private var didInitialRemoteCheck = false
+
     /// 重新读取真实状态：模块文件、启用表、改包开关、CA 文件与指纹、远程元数据。
     /// 模块页出现/App 回前台/VPN 状态变化/启停更新/CA 重生成后都调用。
+    /// 重活（读隧道日志、逐个读模块文件并 parse、CA 指纹）在后台做，
+    /// 只把结果回主线程整批赋值；generation 丢弃过期结果。
     func reload() {
         invalidatePayloadCache()
-        mitmEnabled = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
-        enabledIDs = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
-        lastReloadAt = Date()
-        let tail = SharedState.readLog().split(separator: "\n").suffix(200)
-        circuitBreakerNotice = tail.last {
-            $0.contains("熔断开启") || $0.contains("熔断透传")
-        }.map(String.init)
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: Self.modulesDirectory, includingPropertiesForKeys: nil)) ?? []
-        modules = files
-            .filter { $0.pathExtension == "sgmodule" }
-            .compactMap { url -> MengYuModule? in
-                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-                return ModuleEngine.parse(
-                    id: url.deletingPathExtension().lastPathComponent, text: text)
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let modulesDir = Self.modulesDirectory
+        let caURL = Self.caCertificateURL
+        let metaURL = Self.remoteMetaURL
+        Task.detached(priority: .utility) { [weak self] in
+            let tail = SharedState.readLog().split(separator: "\n").suffix(200)
+            let notice = tail.last {
+                $0.contains("熔断开启") || $0.contains("熔断透传")
+            }.map(String.init)
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: modulesDir, includingPropertiesForKeys: nil)) ?? []
+            let parsed = files
+                .filter { $0.pathExtension == "sgmodule" }
+                .compactMap { url -> MengYuModule? in
+                    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+                    return ModuleEngine.parse(
+                        id: url.deletingPathExtension().lastPathComponent, text: text)
+                }
+                .sorted { $0.name < $1.name }
+            let caFileExists = FileManager.default.fileExists(atPath: caURL.path)
+            var caDate: Date?
+            var caPrint: String?
+            if caFileExists, let der = try? Data(contentsOf: caURL) {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: caURL.path)
+                caDate = attrs?[.modificationDate] as? Date
+                caPrint = SHA256.hash(data: der).prefix(4)
+                    .map { String(format: "%02X", $0) }.joined(separator: ":")
             }
-            .sorted { $0.name < $1.name }
-        caExists = FileManager.default.fileExists(atPath: Self.caCertificateURL.path)
-            && KeychainStore.readData(account: Self.caKeyAccount) != nil
-        if caExists, let der = try? Data(contentsOf: Self.caCertificateURL) {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: Self.caCertificateURL.path)
-            caGeneratedAt = attrs?[.modificationDate] as? Date
-            let digest = SHA256.hash(data: der)
-            caFingerprint = digest.prefix(4).map { String(format: "%02X", $0) }.joined(separator: ":")
-        } else {
-            caGeneratedAt = nil
-            caFingerprint = nil
+            var meta: [String: ModuleRemoteMeta]?
+            if let data = try? Data(contentsOf: metaURL),
+               let decoded = try? JSONDecoder().decode(
+                   [String: ModuleRemoteMeta].self, from: data) {
+                meta = decoded
+            }
+            await self?.applyReload(
+                generation: generation, notice: notice, modules: parsed,
+                caFileExists: caFileExists, caDate: caDate, caPrint: caPrint, meta: meta)
         }
-        if let data = try? Data(contentsOf: Self.remoteMetaURL),
-           let decoded = try? JSONDecoder().decode(
-               [String: ModuleRemoteMeta].self, from: data) {
-            remoteMeta = decoded
+    }
+
+    @MainActor
+    private func applyReload(generation: Int, notice: String?,
+                             modules parsed: [MengYuModule],
+                             caFileExists: Bool, caDate: Date?,
+                             caPrint: String?, meta: [String: ModuleRemoteMeta]?) {
+        guard generation == reloadGeneration else { return }
+        let newMitm = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
+        if newMitm != mitmEnabled { mitmEnabled = newMitm }
+        let newEnabled = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
+        if newEnabled != enabledIDs { enabledIDs = newEnabled }
+        lastReloadAt = Date()
+        if notice != circuitBreakerNotice { circuitBreakerNotice = notice }
+        if parsed != modules { modules = parsed }
+        let hasCA = caFileExists && KeychainStore.readData(account: Self.caKeyAccount) != nil
+        if hasCA != caExists { caExists = hasCA }
+        caGeneratedAt = hasCA ? caDate : nil
+        caFingerprint = hasCA ? caPrint : nil
+        if let meta, meta != remoteMeta { remoteMeta = meta }
+        if !didInitialRemoteCheck {
+            didInitialRemoteCheck = true
+            // App 启动自动检查远程模块更新（失败保留旧版，页面提示）
+            if !remoteMeta.isEmpty {
+                Task { await self.checkRemoteUpdates() }
+            }
         }
     }
 
