@@ -239,14 +239,11 @@ enum ProxyMatchDomainBuilder {
         urlRewritePatterns: [String] = []
     ) -> [String] {
         if loopbackEnabled { return [""] }
-        // 若存在可能命中明文 HTTP 的 URL Rewrite（非 ^https: / ^https\: 开头），回退全域名接管避免漏改写。
-        for pattern in urlRewritePatterns {
-            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if trimmed.isEmpty { continue }
-            if !(trimmed.hasPrefix("^https:") || trimmed.hasPrefix("^https\\:")) {
-                return [""]
-            }
-        }
+        // 不再因明文 HTTP URL Rewrite 回退全域名接管：全接管会让所有 App 的
+        // CONNECT 涌入改包代理占满 slots、抬高扩展内存，表现为假断开。
+        // 非 MITM 域名的明文 rewrite 不再命中（取舍：保连接稳定优先于漏改写），
+        // MITM 域名内的 rewrite 照常经 3099 处理。
+        _ = urlRewritePatterns
         var result: [String] = []
         var seen: Set<String> = []
         for raw in mitmHostnames {
@@ -267,16 +264,16 @@ enum ProxyMatchDomainBuilder {
             } else if domain.hasPrefix(".") {
                 domain = String(domain.dropFirst(1))
             }
-            // 含通配符、空串、纯 IP 或非法字符时保守回退全域名
+            // 含通配符、空串、纯 IP 或非法字符的条目直接跳过，不回退全域名
             if domain.isEmpty || domain.contains("*") || domain.contains("?")
                 || !domain.contains(".") || isIPv4Literal(domain) {
-                return [""]
+                continue
             }
             if seen.insert(domain).inserted {
                 result.append(domain)
             }
         }
-        return result.isEmpty ? [""] : result
+        return result // 空数组=不接管任何域名，绝不回退 [""] 全接管
     }
 
     private static func isIPv4Literal(_ text: String) -> Bool {
