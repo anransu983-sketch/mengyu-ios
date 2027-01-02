@@ -759,16 +759,35 @@ enum OpenAIClient {
     }
 
     static func decodeBillingSubscription(_ data: Data) throws -> OpenAIQuotaInfo {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let hard = doubleValue(root["hard_limit_usd"]) ?? doubleValue(root["system_hard_limit_usd"]) else {
-            throw OpenAIClientError.invalidResponse("subscription 缺少 hard_limit_usd")
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw OpenAIClientError.invalidResponse("subscription 非 JSON 对象")
+        }
+        // hard_limit 是额度上限、不是剩余额度，绝不能当余额显示；
+        // 只认真正的 balance/remaining 字段，没有就 remainingBalance=nil 显示未知。
+        let hard = doubleValue(root["hard_limit_usd"]) ?? doubleValue(root["system_hard_limit_usd"])
+        let remaining = doubleValue(root["remaining_balance"])
+            ?? doubleValue(root["remaining"])
+            ?? doubleValue(root["available_balance"])
+            ?? doubleValue(root["balance"])
+        guard hard != nil || remaining != nil else {
+            throw OpenAIClientError.invalidResponse("subscription 缺少额度字段")
+        }
+        let summary: String
+        if let remaining, let hard {
+            summary = String(format: "剩余 %.2f USD（配额上限 %.2f USD）", remaining, hard)
+        } else if let remaining {
+            summary = String(format: "剩余 %.2f USD", remaining)
+        } else if let hard {
+            summary = String(format: "余额未知（配额上限 %.2f USD，非剩余额度）", hard)
+        } else {
+            summary = "余额未知"
         }
         return OpenAIQuotaInfo(
             providerLabel: "兼容计费接口",
             currency: "USD",
-            remainingBalance: hard,
+            remainingBalance: remaining,
             totalUsed: nil,
-            summaryText: String(format: "配额上限 %.2f USD", hard),
+            summaryText: summary,
             checkedAt: Date()
         )
     }
