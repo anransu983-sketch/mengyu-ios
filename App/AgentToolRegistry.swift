@@ -657,6 +657,8 @@ final class AgentToolRegistry: @unchecked Sendable {
     let proposalStore: WriteProposalStore
     let snapshotStore: ConfigSnapshotStore
     var onChangeNotice: ((ChangeNotice) -> Void)?
+    private let confirmLock = NSLock()
+    private var confirmingProposalIDs: Set<String> = []
 
     init(
         dataSource: any AgentToolDataSource,
@@ -712,6 +714,7 @@ final class AgentToolRegistry: @unchecked Sendable {
                     caller: caller,
                     mask: policy.maskSensitiveData
                 )
+                try Task.checkCancellation()
                 proposalStore.enqueue(proposal)
                 let responseObj: [String: Any] = [
                     "status": "pending_confirmation",
@@ -754,6 +757,13 @@ final class AgentToolRegistry: @unchecked Sendable {
 
     func confirmProposal(id: String, reconnectIfConnected: Bool = true) async throws -> WriteProposal {
         let started = Date()
+        let acquired = confirmLock.withLock { confirmingProposalIDs.insert(id).inserted }
+        guard acquired else {
+            throw ClashAPIError.invalidPayload("提案 \(id) 正在执行确认，请勿重复操作")
+        }
+        defer {
+            confirmLock.withLock { _ = confirmingProposalIDs.remove(id) }
+        }
         guard let proposal = proposalStore.proposal(id: id) else {
             throw ClashAPIError.invalidPayload("未找到提案 \(id)")
         }
@@ -1169,15 +1179,15 @@ final class AgentToolRegistry: @unchecked Sendable {
                   let host = url.host else {
                 throw ClashAPIError.invalidPayload("url 必须是用户提供的合法 http(s) 订阅链接")
             }
-            let name = ((arguments["name"] as? String)?
+            let profileName = ((arguments["name"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? host
             return WriteProposal(
                 id: proposalID, caller: caller, toolName: name,
-                title: "导入订阅「\(name)」",
-                summary: "从 \(host) 导入订阅并保存为配置「\(name)」（链接脱敏预览，不回显 token）。确认前自动留快照，下载校验失败不落盘并显示原因。",
+                title: "导入订阅「\(profileName)」",
+                summary: "从 \(host) 导入订阅并保存为配置「\(profileName)」（链接脱敏预览，不回显 token）。确认前自动留快照，下载校验失败不落盘并显示原因。",
                 validationSummary: "URL 格式校验通过（内容在确认后下载校验）",
-                diffPreview: "+ 订阅来源: \(SensitiveMasker.maskURL(urlText))\n+ 配置名称: \(name)",
-                action: .importSubscription(url: urlText, name: name),
+                diffPreview: "+ 订阅来源: \(SensitiveMasker.maskURL(urlText))\n+ 配置名称: \(profileName)",
+                action: .importSubscription(url: urlText, name: profileName),
                 createdAt: Date(), status: .pending)
 
         case "propose_update_subscription":
@@ -1274,15 +1284,41 @@ final class AgentToolRegistry: @unchecked Sendable {
             guard !candidates.isEmpty else {
                 throw ClashAPIError.invalidPayload("策略组「\(groupName)」没有可测速的节点成员")
             }
+            let ds = dataSource
+            let deadline = Date().addingTimeInterval(18)
             var results: [(name: String, delay: Int)] = []
-            for node in candidates {
-                let delay = (try? await dataSource.testNodeDelay(name: node, timeoutMs: 5000)) ?? 0
-                results.append((node, delay))
+            await withTaskGroup(of: (String, Int).self) { groupTask in
+                var nextIdx = 0
+                let concurrency = min(6, candidates.count)
+                for _ in 0..<concurrency {
+                    let node = candidates[nextIdx]
+                    nextIdx += 1
+                    groupTask.addTask {
+                        let delay = (try? await ds.testNodeDelay(name: node, timeoutMs: 3500)) ?? 0
+                        return (node, delay)
+                    }
+                }
+                while let pair = await groupTask.next() {
+                    results.append((pair.0, pair.1))
+                    if Task.isCancelled || Date() >= deadline {
+                        groupTask.cancelAll()
+                        break
+                    }
+                    if nextIdx < candidates.count {
+                        let node = candidates[nextIdx]
+                        nextIdx += 1
+                        groupTask.addTask {
+                            let delay = (try? await ds.testNodeDelay(name: node, timeoutMs: 3500)) ?? 0
+                            return (node, delay)
+                        }
+                    }
+                }
             }
+            try Task.checkCancellation()
             let reachable = results.filter { $0.delay > 0 }.sorted { $0.delay < $1.delay }
             guard let fastest = reachable.first else {
                 throw ClashAPIError.invalidPayload(
-                    "策略组「\(groupName)」\(candidates.count) 个节点测速全部失败，未生成切换提案；先查连接与节点状态")
+                    "策略组「\(groupName)」\(results.count) 个节点测速全部失败，未生成切换提案；先查连接与节点状态")
             }
             let table = results.sorted { ($0.delay == 0 ? Int.max : $0.delay) < ($1.delay == 0 ? Int.max : $1.delay) }
                 .map { "  \($0.name): \($0.delay > 0 ? "\($0.delay) ms" : "超时")" }
@@ -1290,8 +1326,8 @@ final class AgentToolRegistry: @unchecked Sendable {
             return WriteProposal(
                 id: proposalID, caller: caller, toolName: name,
                 title: "切换「\(groupName)」到最快节点「\(fastest.name)」",
-                summary: "已测速 \(candidates.count) 个节点，最快「\(fastest.name)」\(fastest.delay) ms（当前「\(group.now)」）。确认后切换，立即生效不断开 VPN。",
-                validationSummary: "测速完成：\(reachable.count)/\(candidates.count) 个可达",
+                summary: "已并发测速 \(results.count)/\(candidates.count) 个节点，最快「\(fastest.name)」\(fastest.delay) ms（当前「\(group.now)」）。确认后切换，立即生效不断开 VPN。",
+                validationSummary: "测速完成：\(reachable.count)/\(results.count) 个可达",
                 diffPreview: "- \(groupName): \(group.now)\n+ \(groupName): \(fastest.name)（\(fastest.delay) ms）\n测速结果:\n\(table)",
                 action: .selectProxy(group: groupName, from: group.now, to: fastest.name),
                 createdAt: Date(), status: .pending)

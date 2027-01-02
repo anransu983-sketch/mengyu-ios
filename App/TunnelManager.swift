@@ -30,6 +30,8 @@ final class TunnelManager: ObservableObject {
     private var connectAttemptAt: Date?
     private var sawConnecting = false
     private var userStopped = false
+    /// 连接操作代数：防止 Argon2id 异步派生期间用户取消或连点连接引发重入竞态。
+    private var connectGeneration: UInt64 = 0
     /// 覆盖装后首连瞬断自动重试门闩：每次用户主动点击连接最多自动重试 1 次。
     private var staleSessionRetryUsed = false
     /// 本地回环 IPC 与内核控制器鉴权令牌与端口（仅存内存与系统受保护的 providerConfiguration，绝不打日志）。
@@ -118,6 +120,11 @@ final class TunnelManager: ObservableObject {
                     .providerBundleIdentifier == SharedState.tunnelBundleID
             }
             status = manager?.connection.status ?? .invalid
+            let isActuallyConnected = (status == .connected)
+            if SharedState.tunnelRunning != isActuallyConnected {
+                SharedState.tunnelRunning = isActuallyConnected
+                WidgetCenter.shared.reloadAllTimelines()
+            }
             ModuleStore.shared.noteVPNStatusChanged(status: status)
             connectedDate = status == .connected ? manager?.connection.connectedDate : nil
             syncIPCConfigFromManager()
@@ -161,6 +168,7 @@ final class TunnelManager: ObservableObject {
     func setEnabled(_ enabled: Bool, configYAML: String?, configName: String, loopback: Bool) async {
         lastError = nil
         if !enabled {
+            connectGeneration &+= 1
             userStopped = true
             isRetryingStaleSession = false
             connectAttemptAt = nil
@@ -189,6 +197,8 @@ final class TunnelManager: ObservableObject {
             AppLog.log("[连接] 预检拦截：\(blocker)")
             return
         }
+        connectGeneration &+= 1
+        let expectedGen = connectGeneration
         userStopped = false
         sawConnecting = false
         staleSessionRetryUsed = false
@@ -199,13 +209,22 @@ final class TunnelManager: ObservableObject {
             + "回环=\(loopback)，扩展=\(extensionBundleID)")
         do {
             let manager = try await ensureManager(
-                configYAML: injectedYAML, configName: configName, loopback: loopback)
+                configYAML: injectedYAML,
+                configName: configName,
+                loopback: loopback,
+                expectedGeneration: expectedGen)
+            guard !userStopped, connectGeneration == expectedGen else {
+                AppLog.log("[连接] 连接流程已被取消或取代，跳过 startVPNTunnel")
+                return
+            }
             AppLog.log(
                 "[连接] 偏好就绪 isEnabled=\(manager.isEnabled) "
                 + "状态=\(Self.statusName(manager.connection.status))，调用 startVPNTunnel")
             try manager.connection.startVPNTunnel()
             AppLog.log("[连接] startVPNTunnel 已调用")
             scheduleExtensionLogFetch(after: 4, reason: "连接后")
+        } catch is CancellationError {
+            AppLog.log("[连接] 连接准备阶段已取消")
         } catch {
             lastError = "VPN 操作失败：\(Self.friendlyVPNError(error))"
             AppLog.log("[连接] VPN 操作失败：\(Self.describe(error))")
@@ -215,9 +234,13 @@ final class TunnelManager: ObservableObject {
     }
 
     private func ensureManager(
-        configYAML: String, configName: String, loopback: Bool
+        configYAML: String,
+        configName: String,
+        loopback: Bool,
+        expectedGeneration: UInt64
     ) async throws -> NETunnelProviderManager {
         if manager == nil { await load() }
+        guard !userStopped, connectGeneration == expectedGeneration else { throw CancellationError() }
         let manager = self.manager ?? NETunnelProviderManager()
         let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol)
             ?? NETunnelProviderProtocol()
@@ -262,7 +285,10 @@ final class TunnelManager: ObservableObject {
         let tsubasaNodes = await Task.detached(priority: .userInitiated) {
             TsubasaPayloadCodec.buildPayload(from: configYAML, basePort: SharedState.tsubasaBasePort)
         }.value
+        guard !userStopped, connectGeneration == expectedGeneration else { throw CancellationError() }
+        var encodedTsubasaPayload: String?
         if !tsubasaNodes.isEmpty, let encodedTsubasa = TsubasaPayloadCodec.encode(tsubasaNodes) {
+            encodedTsubasaPayload = encodedTsubasa
             providerConfig["tsubasaPayload"] = encodedTsubasa
             AppLog.log("[连接] Tsubasa 旁路已准备 \(tsubasaNodes.count) 个节点（PSK 已在主 App 预派生，端口 \(SharedState.tsubasaBasePort)+）")
         }
@@ -282,6 +308,7 @@ final class TunnelManager: ObservableObject {
             if providerConfig.removeValue(forKey: "mitmPayload") != nil {
                 let notice = "模块载荷过大，改包未启用，连接不受影响"
                 ModuleStore.shared.notePayloadTooLarge(notice)
+                ModuleStore.shared.notePayloadActiveInConnection(false)
                 AppLog.log("[连接] \(notice)")
             }
             proto.providerConfiguration = providerConfig
@@ -292,13 +319,17 @@ final class TunnelManager: ObservableObject {
             } catch {
                 AppLog.log(
                     "[连接] 无载荷保存仍失败（\(Self.describe(error))），退回镜像通道")
-                proto.providerConfiguration = [
+                var mirrorConfig: [String: Any] = [
                     "configName": configName,
                     "loopbackEnabled": NSNumber(value: loopback),
                     "ipcSecret": secret,
                     "ipcPort": NSNumber(value: SharedState.ipcPort),
                     "controllerPort": NSNumber(value: SharedState.controllerPort),
                 ]
+                if let encodedTsubasaPayload {
+                    mirrorConfig["tsubasaPayload"] = encodedTsubasaPayload
+                }
+                proto.providerConfiguration = mirrorConfig
                 manager.protocolConfiguration = proto
                 try await manager.saveToPreferences()
                 AppLog.log("[连接] saveToPreferences 成功（镜像通道，无全文）")
@@ -318,11 +349,16 @@ final class TunnelManager: ObservableObject {
     // MARK: - 状态与失败原因
 
     private func handleStatusChange(_ connection: NEVPNConnection) {
-        if let manager, connection !== manager.connection {
-            AppLog.log("[连接] 其他 VPN 状态变化：\(Self.statusName(connection.status))")
+        guard let manager, connection === manager.connection else {
+            AppLog.log("[连接] 忽略非当前 manager 的 VPN 状态变化：\(Self.statusName(connection.status))")
             return
         }
         status = connection.status
+        if connection.status == .connected {
+            SharedState.tunnelRunning = true
+        } else if connection.status == .disconnected || connection.status == .invalid {
+            SharedState.tunnelRunning = false
+        }
         ModuleStore.shared.noteVPNStatusChanged(status: connection.status)
         connectedDate = connection.status == .connected ? (connection.connectedDate ?? Date()) : nil
         AppLog.log("[连接] 状态变化：\(Self.statusName(connection.status))")

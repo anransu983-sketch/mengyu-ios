@@ -138,8 +138,22 @@ enum TsubasaWire {
             appendUvarint(f.offset, to: &out)
         case frameTally:
             if let t = f.tally {
-                let behindSettled = t.largest + 1 >= t.settled ? (t.largest + 1 - t.settled) : 0
-                let behindNext = t.largest + 1 >= t.next ? (t.largest + 1 - t.next) : 0
+                let behindSettled: UInt64
+                if t.settled == 0 {
+                    behindSettled = t.largest < UInt64.max ? t.largest + 1 : UInt64.max
+                } else if t.largest >= t.settled - 1 {
+                    behindSettled = t.largest - (t.settled - 1)
+                } else {
+                    behindSettled = 0
+                }
+                let behindNext: UInt64
+                if t.next == 0 {
+                    behindNext = t.largest < UInt64.max ? t.largest + 1 : UInt64.max
+                } else if t.largest >= t.next - 1 {
+                    behindNext = t.largest - (t.next - 1)
+                } else {
+                    behindNext = 0
+                }
                 appendUvarint(t.largest, to: &out)
                 appendUvarint(behindSettled, to: &out)
                 appendUvarint(behindNext, to: &out)
@@ -178,11 +192,12 @@ enum TsubasaWire {
             cursor = 1
             guard let repLen = readUvarint(packet, cursor: &cursor),
                   repLen > 0,
-                  cursor + Int(repLen) <= packet.count else {
+                  repLen <= UInt64(packet.count - cursor) else {
                 return nil
             }
-            let reportSlice = Data(packet[(packet.startIndex + cursor)..<(packet.startIndex + cursor + Int(repLen))])
-            cursor += Int(repLen)
+            let repCount = Int(repLen)
+            let reportSlice = Data(packet[(packet.startIndex + cursor)..<(packet.startIndex + cursor + repCount)])
+            cursor += repCount
             guard let repFrames = parseFrames(reportSlice, reportOnly: true) else { return nil }
             frames.append(contentsOf: repFrames)
             if cursor >= packet.count {
@@ -220,9 +235,10 @@ enum TsubasaWire {
                       let id = readUvarint(data, cursor: &cursor),
                       let offset = readUvarint(data, cursor: &cursor),
                       let len = readUvarint(data, cursor: &cursor),
-                      cursor + Int(len) <= data.count else { return nil }
-                let payload = Data(data[(data.startIndex + cursor)..<(data.startIndex + cursor + Int(len))])
-                cursor += Int(len)
+                      len <= UInt64(data.count - cursor) else { return nil }
+                let payloadLen = Int(len)
+                let payload = Data(data[(data.startIndex + cursor)..<(data.startIndex + cursor + payloadLen)])
+                cursor += payloadLen
                 out.append(StreamFrame(kind: kind, id: id, offset: offset, data: payload, fin: flags == 1))
 
             case frameLimit, frameWindows:
@@ -242,7 +258,7 @@ enum TsubasaWire {
                       cursor < data.count else { return nil }
                 let len = Int(data[data.startIndex + cursor])
                 cursor += 1
-                guard cursor + len <= data.count else { return nil }
+                guard len <= data.count - cursor else { return nil }
                 let addr = Data(data[(data.startIndex + cursor)..<(data.startIndex + cursor + len)])
                 cursor += len
                 out.append(StreamFrame(kind: kind, id: id, data: addr))
@@ -253,9 +269,10 @@ enum TsubasaWire {
             case frameDatagram:
                 guard let id = readUvarint(data, cursor: &cursor),
                       let len = readUvarint(data, cursor: &cursor),
-                      cursor + Int(len) <= data.count else { return nil }
-                let payload = Data(data[(data.startIndex + cursor)..<(data.startIndex + cursor + Int(len))])
-                cursor += Int(len)
+                      len <= UInt64(data.count - cursor) else { return nil }
+                let payloadLen = Int(len)
+                let payload = Data(data[(data.startIndex + cursor)..<(data.startIndex + cursor + payloadLen)])
+                cursor += payloadLen
                 out.append(StreamFrame(kind: kind, id: id, data: payload))
 
             case frameAckFrequency:
@@ -273,10 +290,10 @@ enum TsubasaWire {
                 guard let stripe = readUvarint(data, cursor: &cursor),
                       let k = readUvarint(data, cursor: &cursor),
                       let e = readUvarint(data, cursor: &cursor),
-                      cursor + 4 <= data.count else { return nil }
+                      4 <= data.count - cursor else { return nil }
                 cursor += 4 // seed
                 guard let len = readUvarint(data, cursor: &cursor),
-                      cursor + Int(len) <= data.count else { return nil }
+                      len <= UInt64(data.count - cursor) else { return nil }
                 cursor += Int(len)
                 out.append(StreamFrame(kind: kind, id: stripe, offset: k, value: e))
 
@@ -285,8 +302,9 @@ enum TsubasaWire {
                       let behindFloor = readUvarint(data, cursor: &cursor),
                       let behindNext = readUvarint(data, cursor: &cursor),
                       let stripeBits = readUvarint(data, cursor: &cursor) else { return nil }
-                let stripesCount = Int(stripeBits >> 1)
-                if stripesCount > 256 { return nil }
+                let stripesCountU64 = stripeBits >> 1
+                if stripesCountU64 > 256 { return nil }
+                let stripesCount = Int(stripesCountU64)
                 for _ in 0..<stripesCount {
                     guard readUvarint(data, cursor: &cursor) != nil,
                           let st = readUvarint(data, cursor: &cursor) else { return nil }
@@ -294,8 +312,22 @@ enum TsubasaWire {
                         guard readUvarint(data, cursor: &cursor) != nil else { return nil }
                     }
                 }
-                let settled = (top + 1 >= behindFloor) ? (top + 1 - behindFloor) : 0
-                let next = (top + 1 >= behindNext) ? (top + 1 - behindNext) : 0
+                let settled: UInt64
+                if behindFloor == 0 {
+                    settled = top < UInt64.max ? top + 1 : UInt64.max
+                } else if top >= behindFloor - 1 {
+                    settled = top - (behindFloor - 1)
+                } else {
+                    settled = 0
+                }
+                let next: UInt64
+                if behindNext == 0 {
+                    next = top < UInt64.max ? top + 1 : UInt64.max
+                } else if top >= behindNext - 1 {
+                    next = top - (behindNext - 1)
+                } else {
+                    next = 0
+                }
                 out.append(StreamFrame(
                     kind: kind,
                     tally: AckReport(largest: top, settled: settled, next: next, more: (stripeBits & 1) != 0)
@@ -652,12 +684,16 @@ final class TsubasaSessionKeys: @unchecked Sendable {
 // MARK: - Tsubasa 流与会话客户端
 
 final class TsubasaStream: @unchecked Sendable {
+    private static let maxReadBufferBytes = 1024 * 1024
+    private static let maxPendingSegments = 256
+    private static let maxPendingBytes = 512 * 1024
+
     let id: UInt64
     private weak var client: TsubasaClient?
-    private let lock = NSLock()
     private let readableCond = NSCondition()
     private var readBuffer = Data()
     private var pendingSegments: [(offset: UInt64, data: Data)] = []
+    private var pendingBytes = 0
     private var nextReadOffset: UInt64 = 0
     private var highestOffset: UInt64 = 0
     private var consumedBytes: UInt64 = 0
@@ -665,15 +701,23 @@ final class TsubasaStream: @unchecked Sendable {
     private var remoteFIN = false
     private var writeClosed = false
     private var sendOffset: UInt64 = 0
-    private var sendLimit: UInt64 = TsubasaClient.defaultStreamWindow
+    private var sendLimit: UInt64
     private var streamError: Error?
     private var datagramQueue: [Data] = []
     let isUDP: Bool
 
-    init(id: UInt64, client: TsubasaClient, isUDP: Bool = false) {
+    var isAlive: Bool {
+        let localAlive = readableCond.withLock {
+            streamError == nil && !(remoteFIN && nextReadOffset >= highestOffset)
+        }
+        return localAlive && (client?.isConnected ?? false)
+    }
+
+    init(id: UInt64, client: TsubasaClient, isUDP: Bool = false, initialSendLimit: UInt64 = TsubasaClient.defaultStreamWindow) {
         self.id = id
         self.client = client
         self.isUDP = isUDP
+        self.sendLimit = max(64 * 1024, initialSendLimit)
     }
 
     func updateSendLimit(_ newLimit: UInt64) {
@@ -684,42 +728,77 @@ final class TsubasaStream: @unchecked Sendable {
     }
 
     func deliverData(offset: UInt64, data: Data, fin: Bool) {
+        var overflowed = false
         readableCond.lock()
-        defer { readableCond.unlock() }
-        guard streamError == nil else { return }
-        let end = offset + UInt64(data.count)
-        if end > highestOffset { highestOffset = end }
-        if fin { remoteFIN = true }
+        if streamError == nil {
+            let (end, endOverflow) = offset.addingReportingOverflow(UInt64(data.count))
+            if !endOverflow {
+                if end > highestOffset { highestOffset = end }
+                if fin { remoteFIN = true }
 
-        if end > nextReadOffset && !data.isEmpty {
-            if offset > nextReadOffset {
-                if pendingSegments.count < 4096 {
-                    pendingSegments.append((offset, data))
-                    pendingSegments.sort { $0.offset < $1.offset }
-                }
-            } else {
-                let skip = Int(nextReadOffset - offset)
-                if skip < data.count {
-                    readBuffer.append(data[(data.startIndex + skip)...])
-                    nextReadOffset = end
-                }
-                while let first = pendingSegments.first, first.offset <= nextReadOffset {
-                    pendingSegments.removeFirst()
-                    let segEnd = first.offset + UInt64(first.data.count)
-                    if segEnd > nextReadOffset {
-                        let sSkip = Int(nextReadOffset - first.offset)
-                        readBuffer.append(first.data[(first.data.startIndex + sSkip)...])
-                        nextReadOffset = segEnd
+                if end > nextReadOffset && !data.isEmpty {
+                    if offset > nextReadOffset {
+                        let alreadyCovered = pendingSegments.contains { seg in
+                            seg.offset <= offset && seg.offset + UInt64(seg.data.count) >= end
+                        }
+                        if !alreadyCovered {
+                            if pendingSegments.count >= Self.maxPendingSegments || pendingBytes + data.count > Self.maxPendingBytes {
+                                overflowed = true
+                            } else {
+                                pendingSegments.append((offset, data))
+                                pendingBytes += data.count
+                                pendingSegments.sort { $0.offset < $1.offset }
+                            }
+                        }
+                    } else {
+                        let skip = Int(nextReadOffset - offset)
+                        if skip < data.count {
+                            let appendCount = data.count - skip
+                            if readBuffer.count + appendCount > Self.maxReadBufferBytes {
+                                overflowed = true
+                            } else {
+                                readBuffer.append(data[(data.startIndex + skip)...])
+                                nextReadOffset = end
+                            }
+                        }
+                        while !overflowed, let first = pendingSegments.first, first.offset <= nextReadOffset {
+                            pendingSegments.removeFirst()
+                            pendingBytes = max(0, pendingBytes - first.data.count)
+                            let segEnd = first.offset + UInt64(first.data.count)
+                            if segEnd > nextReadOffset {
+                                let sSkip = Int(nextReadOffset - first.offset)
+                                let segAdd = first.data.count - sSkip
+                                if readBuffer.count + segAdd > Self.maxReadBufferBytes {
+                                    overflowed = true
+                                    break
+                                }
+                                readBuffer.append(first.data[(first.data.startIndex + sSkip)...])
+                                nextReadOffset = segEnd
+                            }
+                        }
                     }
                 }
+                if overflowed {
+                    streamError = TsubasaClientError.streamReset
+                    readBuffer = Data()
+                    pendingSegments.removeAll(keepingCapacity: false)
+                    pendingBytes = 0
+                    datagramQueue.removeAll(keepingCapacity: false)
+                }
+                readableCond.broadcast()
             }
         }
-        readableCond.broadcast()
+        readableCond.unlock()
+
+        if overflowed {
+            client?.sendStreamReset(streamID: id)
+            client?.removeStream(id: id)
+        }
     }
 
     func deliverDatagram(_ payload: Data) {
         readableCond.lock()
-        if datagramQueue.count < 128 {
+        if streamError == nil && datagramQueue.count < 128 {
             datagramQueue.append(payload)
         }
         readableCond.broadcast()
@@ -729,6 +808,10 @@ final class TsubasaStream: @unchecked Sendable {
     func fail(_ error: Error) {
         readableCond.lock()
         if streamError == nil { streamError = error }
+        readBuffer = Data()
+        pendingSegments.removeAll(keepingCapacity: false)
+        pendingBytes = 0
+        datagramQueue.removeAll(keepingCapacity: false)
         readableCond.broadcast()
         readableCond.unlock()
     }
@@ -742,6 +825,7 @@ final class TsubasaStream: @unchecked Sendable {
                 let take = min(maxBytes, readBuffer.count)
                 let out = Data(readBuffer.prefix(take))
                 readBuffer.removeFirst(take)
+                if readBuffer.isEmpty { readBuffer = Data() }
                 consumedBytes += UInt64(take)
                 let shouldCredit = !remoteFIN && (consumedBytes - lastCreditSent >= TsubasaClient.creditStep)
                 let newCredit = consumedBytes + TsubasaClient.defaultStreamWindow
@@ -787,16 +871,27 @@ final class TsubasaStream: @unchecked Sendable {
         var remaining = data
         let chunkLimit = max(256, client.maxPayloadBudget - 64)
         while !remaining.isEmpty {
-            let chunk = Data(remaining.prefix(chunkLimit))
-            let offset: UInt64 = try readableCond.withLock {
-                if let err = streamError { throw err }
-                if writeClosed { throw TsubasaClientError.sessionClosed }
-                let off = sendOffset
-                sendOffset += UInt64(chunk.count)
-                return off
+            let streamDeadline = Date().addingTimeInterval(30)
+            let (offset, sendLen): (UInt64, Int) = try readableCond.withLock {
+                while true {
+                    if let err = streamError { throw err }
+                    if writeClosed { throw TsubasaClientError.sessionClosed }
+                    if sendOffset < sendLimit {
+                        let avail = sendLimit - sendOffset
+                        let n = Int(min(UInt64(min(chunkLimit, remaining.count)), avail))
+                        let off = sendOffset
+                        sendOffset += UInt64(n)
+                        return (off, n)
+                    }
+                    if !readableCond.wait(until: streamDeadline) {
+                        throw TsubasaClientError.timeout
+                    }
+                }
             }
+            let chunk = Data(remaining.prefix(sendLen))
+            try client.waitForConnSendCredit(UInt64(sendLen), timeout: 30)
             try client.sendStreamData(streamID: id, offset: offset, data: chunk, fin: false)
-            remaining.removeFirst(chunk.count)
+            remaining.removeFirst(sendLen)
         }
     }
 
@@ -809,6 +904,7 @@ final class TsubasaStream: @unchecked Sendable {
         let (shouldSend, offset): (Bool, UInt64) = readableCond.withLock {
             guard !writeClosed, streamError == nil else { return (false, 0) }
             writeClosed = true
+            readableCond.broadcast()
             return (true, sendOffset)
         }
         if shouldSend {
@@ -817,8 +913,25 @@ final class TsubasaStream: @unchecked Sendable {
     }
 
     func close() {
-        closeWrite()
-        fail(TsubasaClientError.sessionClosed)
+        let (shouldSendFIN, shouldSendReset, offset): (Bool, Bool, UInt64) = readableCond.withLock {
+            let hadError = (streamError != nil)
+            let needReset = !remoteFIN && !hadError
+            let needFIN = remoteFIN && !writeClosed && !hadError
+            let off = sendOffset
+            writeClosed = true
+            if streamError == nil { streamError = TsubasaClientError.sessionClosed }
+            readBuffer = Data()
+            pendingSegments.removeAll(keepingCapacity: false)
+            pendingBytes = 0
+            datagramQueue.removeAll(keepingCapacity: false)
+            readableCond.broadcast()
+            return (needFIN, needReset, off)
+        }
+        if shouldSendReset {
+            client?.sendStreamReset(streamID: id)
+        } else if shouldSendFIN {
+            try? client?.sendStreamData(streamID: id, offset: offset, data: Data(), fin: true)
+        }
         client?.removeStream(id: id)
     }
 }
@@ -827,9 +940,10 @@ final class TsubasaStream: @unchecked Sendable {
 /// - 维护 UDP 套接字、Wire Protocol v2 会话密钥、可靠流重传、ACK 回执与 15s 保活心跳
 /// - 多条 SOCKS5 连接共享同一 Tsubasa 会话多路复用
 final class TsubasaClient: @unchecked Sendable {
-    static let defaultStreamWindow: UInt64 = 1 * 1024 * 1024
-    static let defaultConnWindow: UInt64 = 4 * 1024 * 1024
-    static let creditStep: UInt64 = 256 * 1024
+    static let defaultStreamWindow: UInt64 = 256 * 1024
+    static let defaultConnWindow: UInt64 = 1 * 1024 * 1024
+    static let creditStep: UInt64 = 128 * 1024
+    private static let maxUnackedPackets = 256
 
     private struct SentPacket {
         var pn: UInt64
@@ -841,7 +955,10 @@ final class TsubasaClient: @unchecked Sendable {
     let node: TsubasaSidecarNode
     private let logLine: @Sendable (String) -> Void
     private let lock = NSLock()
+    private let fdLock = NSLock()
+    private let windowCond = NSCondition()
     private var sockFD: Int32 = -1
+    private var readLoopActive = false
     private var keys: TsubasaSessionKeys?
     private var token: UInt32 = UInt32.random(in: 1...UInt32.max)
     private var nextStreamID: UInt64 = 1
@@ -849,6 +966,11 @@ final class TsubasaClient: @unchecked Sendable {
     private var streams: [UInt64: TsubasaStream] = [:]
     private var unacked: [UInt64: SentPacket] = [:]
     private var closed = false
+
+    // 发送侧流控（由对端 frameLimit(id=0) / frameWindows 推进）
+    private var peerStreamWindow: UInt64 = TsubasaClient.defaultStreamWindow
+    private var connSendOffset: UInt64 = 0
+    private var connSendLimit: UInt64 = TsubasaClient.defaultConnWindow
 
     // 接收进度与 ACK
     private var recvLargest: UInt64 = 0
@@ -909,6 +1031,7 @@ final class TsubasaClient: @unchecked Sendable {
                     self.sockFD = fd
                     self.keys = sessionKeys
                     self.closed = false
+                    self.readLoopActive = true
                     self.lastRecvAt = Date()
                     self.lastPingAt = Date()
                 }
@@ -950,14 +1073,56 @@ final class TsubasaClient: @unchecked Sendable {
             guard !closed, keys != nil else { throw TsubasaClientError.sessionClosed }
             let id = nextStreamID
             nextStreamID += 2 // 客户端发起奇数流 ID
-            let s = TsubasaStream(id: id, client: self, isUDP: isUDP)
+            let s = TsubasaStream(id: id, client: self, isUDP: isUDP, initialSendLimit: peerStreamWindow)
             streams[id] = s
             return (id, s)
         }
-        try sendReliableFrames([
-            TsubasaWire.StreamFrame(kind: TsubasaWire.frameOpen, id: sid, data: Data(address.utf8)),
-        ])
+        do {
+            try sendReliableFrames([
+                TsubasaWire.StreamFrame(kind: TsubasaWire.frameOpen, id: sid, data: Data(address.utf8)),
+            ])
+        } catch {
+            removeStream(id: sid)
+            throw error
+        }
         return stream
+    }
+
+    func waitForConnSendCredit(_ bytes: UInt64, timeout: TimeInterval) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        windowCond.lock()
+        defer { windowCond.unlock() }
+        while true {
+            let isClosed = lock.withLock { closed || keys == nil }
+            if isClosed { throw TsubasaClientError.sessionClosed }
+            if connSendOffset + bytes <= connSendLimit || connSendOffset < connSendLimit {
+                connSendOffset += bytes
+                return
+            }
+            if !windowCond.wait(until: deadline) {
+                throw TsubasaClientError.timeout
+            }
+        }
+    }
+
+    private func updateConnSendLimit(_ newLimit: UInt64) {
+        windowCond.lock()
+        if newLimit > connSendLimit { connSendLimit = newLimit }
+        windowCond.broadcast()
+        windowCond.unlock()
+    }
+
+    private func updateInitialWindows(streamWindow: UInt64, connWindow: UInt64) {
+        let allStreams: [TsubasaStream] = lock.withLock {
+            if streamWindow > peerStreamWindow { peerStreamWindow = streamWindow }
+            return Array(streams.values)
+        }
+        if streamWindow > 0 {
+            for s in allStreams { s.updateSendLimit(streamWindow) }
+        }
+        if connWindow > 0 {
+            updateConnSendLimit(connWindow)
+        }
     }
 
     func sendStreamData(streamID: UInt64, offset: UInt64, data: Data, fin: Bool) throws {
@@ -973,7 +1138,10 @@ final class TsubasaClient: @unchecked Sendable {
     }
 
     func sendStreamDatagram(streamID: UInt64, data: Data) throws {
-        try sendReliableFrames([
+        guard data.count <= max(256, maxPayloadBudget - 24) else {
+            throw TsubasaClientError.socketError("UDP 数据报超过 MTU 负载上限 (\(data.count)B)")
+        }
+        try sendUnreliableFrames([
             TsubasaWire.StreamFrame(kind: TsubasaWire.frameDatagram, id: streamID, data: data),
         ])
     }
@@ -981,6 +1149,12 @@ final class TsubasaClient: @unchecked Sendable {
     func sendStreamLimit(streamID: UInt64, limit: UInt64) {
         try? sendReliableFrames([
             TsubasaWire.StreamFrame(kind: TsubasaWire.frameLimit, id: streamID, value: limit),
+        ])
+    }
+
+    func sendStreamReset(streamID: UInt64) {
+        try? sendReliableFrames([
+            TsubasaWire.StreamFrame(kind: TsubasaWire.frameReset, id: streamID, value: 0),
         ])
     }
 
@@ -1007,8 +1181,8 @@ final class TsubasaClient: @unchecked Sendable {
     }
 
     func close() {
-        let (fd, activeStreams): (Int32, [TsubasaStream]) = lock.withLock {
-            if closed { return (-1, []) }
+        let (fd, ownsClose, activeStreams): (Int32, Bool, [TsubasaStream]) = lock.withLock {
+            if closed { return (-1, false, []) }
             closed = true
             let f = sockFD
             sockFD = -1
@@ -1016,11 +1190,22 @@ final class TsubasaClient: @unchecked Sendable {
             let all = Array(streams.values)
             streams.removeAll()
             unacked.removeAll()
-            return (f, all)
+            // readLoop 运行期间由 readLoop defer 负责关闭 fd，避免并发 close/FD 复用竞争
+            let directClose = !readLoopActive && f >= 0
+            return (f, directClose, all)
         }
+        windowCond.lock()
+        windowCond.broadcast()
+        windowCond.unlock()
         if fd >= 0 {
-            _ = shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
+            if ownsClose {
+                fdLock.withLock {
+                    _ = shutdown(fd, SHUT_RDWR)
+                    Darwin.close(fd)
+                }
+            } else {
+                _ = shutdown(fd, SHUT_RDWR)
+            }
         }
         for s in activeStreams {
             s.fail(TsubasaClientError.sessionClosed)
@@ -1045,91 +1230,133 @@ final class TsubasaClient: @unchecked Sendable {
         }
         defer { freeaddrinfo(res) }
 
-        var fd: Int32 = -1
+        var candidates: [UnsafeMutablePointer<addrinfo>] = []
         var cursor: UnsafeMutablePointer<addrinfo>? = first
-        while let info = cursor {
-            let candidate = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
-            if candidate >= 0 {
-                var one: Int32 = 1
-                _ = setsockopt(candidate, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-                if Darwin.connect(candidate, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
-                    fd = candidate
-                    break
-                }
-                Darwin.close(candidate)
-            }
+        while let info = cursor, candidates.count < 4 {
+            candidates.append(info)
             cursor = info.pointee.ai_next
         }
-        guard fd >= 0 else {
-            throw TsubasaClientError.socketError("UDP 连接失败 \(host):\(port)")
-        }
 
-        var rcvBuf: Int32 = 1_048_576
-        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        let waitsMs: [Int32] = candidates.count > 1 ? [250, 500, 1000] : [250, 500, 1000, 2000]
+        var lastError: Error = TsubasaClientError.socketError("UDP 连接失败 \(host):\(port)")
 
-        var attempts: [Curve25519.KeyAgreement.PrivateKey] = []
-        var recvBuf = [UInt8](repeating: 0, count: 4096)
-        let waitsMs: [Int32] = [250, 500, 1000, 2000]
-        var lastError: Error = TsubasaClientError.timeout
-
-        for waitMs in waitsMs {
-            let eph = Curve25519.KeyAgreement.PrivateKey()
-            attempts.append(eph)
-            let initRaw = try TsubasaSessionKeys.makeInitPacket(psk: psk, ephemeralKey: eph)
-            let wire = mask.wrap(initRaw)
-            let sent = wire.withUnsafeBytes { ptr -> Int in
-                guard let base = ptr.baseAddress else { return -1 }
-                return Darwin.send(fd, base, wire.count, 0)
-            }
-            if sent < 0 {
+        for info in candidates {
+            let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            guard fd >= 0 else { continue }
+            var one: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            guard Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else {
                 Darwin.close(fd)
-                throw TsubasaClientError.socketError("发送握手包失败 (errno=\(errno))")
+                continue
             }
 
-            let deadline = Date().addingTimeInterval(Double(waitMs) / 1000.0)
-            while true {
-                let remainMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
-                if remainMs <= 0 { break }
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                let rc = poll(&pfd, 1, remainMs)
-                if rc <= 0 { break }
-                let n = recv(fd, &recvBuf, recvBuf.count, 0)
-                if n <= 0 { continue }
-                let incoming = Data(recvBuf[0..<n])
-                guard let unwrapped = mask.unwrap(incoming) else { continue }
-                do {
-                    if let sessionKeys = try TsubasaSessionKeys.acceptResponsePacket(
-                        psk: psk,
-                        attempts: attempts,
-                        packet: unwrapped,
-                        mask: mask
-                    ) {
-                        return (fd, sessionKeys)
-                    }
-                } catch {
-                    lastError = error
+            var rcvBuf: Int32 = 524_288
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+
+            var handshaked = false
+            defer {
+                if !handshaked {
+                    Darwin.close(fd)
                 }
             }
+
+            var attempts: [Curve25519.KeyAgreement.PrivateKey] = []
+            var recvBuf = [UInt8](repeating: 0, count: 4096)
+
+            for waitMs in waitsMs {
+                let eph = Curve25519.KeyAgreement.PrivateKey()
+                attempts.append(eph)
+                let initRaw = try TsubasaSessionKeys.makeInitPacket(psk: psk, ephemeralKey: eph)
+                let wire = mask.wrap(initRaw)
+                let sent = wire.withUnsafeBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return -1 }
+                    return Darwin.send(fd, base, wire.count, 0)
+                }
+                if sent < 0 {
+                    lastError = TsubasaClientError.socketError("发送握手包失败 (errno=\(errno))")
+                    break
+                }
+
+                let deadline = Date().addingTimeInterval(Double(waitMs) / 1000.0)
+                while true {
+                    let remainMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
+                    if remainMs <= 0 { break }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let rc = poll(&pfd, 1, remainMs)
+                    if rc <= 0 { break }
+                    let n = recv(fd, &recvBuf, recvBuf.count, 0)
+                    if n <= 0 { continue }
+                    let incoming = Data(recvBuf[0..<n])
+                    guard let unwrapped = mask.unwrap(incoming) else { continue }
+                    do {
+                        if let sessionKeys = try TsubasaSessionKeys.acceptResponsePacket(
+                            psk: psk,
+                            attempts: attempts,
+                            packet: unwrapped,
+                            mask: mask
+                        ) {
+                            handshaked = true
+                            return (fd, sessionKeys)
+                        }
+                    } catch {
+                        lastError = error
+                    }
+                }
+            }
+            if case TsubasaClientError.socketError = lastError {
+                // 继续尝试下一个地址族（如 IPv6 不可达时回退 IPv4）
+            } else {
+                lastError = TsubasaClientError.timeout
+            }
         }
 
-        Darwin.close(fd)
         throw lastError
     }
 
     // MARK: - 帧发送、可靠重传与后台收包循环
 
     private func sendReliableFrames(_ frames: [TsubasaWire.StreamFrame]) throws {
-        let (pn, own): (UInt64, Data) = try lock.withLock {
+        let deadline = Date().addingTimeInterval(10)
+        windowCond.lock()
+        while true {
+            let (isClosed, count) = lock.withLock { (closed || keys == nil, unacked.count) }
+            if isClosed {
+                windowCond.unlock()
+                throw TsubasaClientError.sessionClosed
+            }
+            if count < Self.maxUnackedPackets {
+                break
+            }
+            if !windowCond.wait(until: deadline) {
+                windowCond.unlock()
+                throw TsubasaClientError.timeout
+            }
+        }
+        windowCond.unlock()
+
+        let own: Data = try lock.withLock {
             guard !closed, keys != nil else { throw TsubasaClientError.sessionClosed }
             let packetNum = nextPN
             nextPN += 1
-            let encoded = TsubasaWire.encodeDataPacket(pn: packetNum, back: 0, frames: frames)
-            if unacked.count < 512 {
-                unacked[packetNum] = SentPacket(pn: packetNum, own: encoded, sentAt: Date(), retries: 0)
-            }
-            return (packetNum, encoded)
+            let oldest = unacked.keys.min() ?? packetNum
+            let back = packetNum >= oldest ? (packetNum - oldest) : 0
+            let encoded = TsubasaWire.encodeDataPacket(pn: packetNum, back: back, frames: frames)
+            unacked[packetNum] = SentPacket(pn: packetNum, own: encoded, sentAt: Date(), retries: 0)
+            return encoded
         }
-        _ = pn
+        try sendStreamPayload(own)
+    }
+
+    /// 不可靠发送（专用于 UDP Datagram，避免丢包触发可靠重传风暴）
+    private func sendUnreliableFrames(_ frames: [TsubasaWire.StreamFrame]) throws {
+        let own: Data = try lock.withLock {
+            guard !closed, keys != nil else { throw TsubasaClientError.sessionClosed }
+            let packetNum = nextPN
+            nextPN += 1
+            let oldest = unacked.keys.min() ?? packetNum
+            let back = packetNum >= oldest ? (packetNum - oldest) : 0
+            return TsubasaWire.encodeDataPacket(pn: packetNum, back: back, frames: frames)
+        }
         try sendStreamPayload(own)
     }
 
@@ -1145,25 +1372,37 @@ final class TsubasaClient: @unchecked Sendable {
     }
 
     private func sendSessionFrame(_ frame: Data) throws {
-        let (fd, sessionKeys): (Int32, TsubasaSessionKeys) = try lock.withLock {
+        let sessionKeys: TsubasaSessionKeys = try lock.withLock {
             guard !closed, sockFD >= 0, let k = keys else {
                 throw TsubasaClientError.sessionClosed
             }
-            return (sockFD, k)
+            return k
         }
         let sealed = try sessionKeys.seal(path: 0, frame: frame)
-        let n = sealed.withUnsafeBytes { ptr -> Int in
-            guard let base = ptr.baseAddress else { return -1 }
-            return Darwin.send(fd, base, sealed.count, 0)
+        let sendResult: (Int, Int32) = fdLock.withLock {
+            let fd = lock.withLock { closed ? -1 : sockFD }
+            guard fd >= 0 else { return (-2, EBADF) }
+            let n = sealed.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.send(fd, base, sealed.count, 0)
+            }
+            return (n, errno)
         }
-        if n < 0 {
-            throw TsubasaClientError.socketError("UDP send 失败 (errno=\(errno))")
+        if sendResult.0 == -2 {
+            throw TsubasaClientError.sessionClosed
+        }
+        if sendResult.0 < 0 {
+            throw TsubasaClientError.socketError("UDP send 失败 (errno=\(sendResult.1))")
         }
     }
 
     private func startBackgroundLoops(fd: Int32) {
         ioQueue.async { [weak self] in
-            self?.readLoop(fd: fd)
+            guard let self else {
+                Darwin.close(fd)
+                return
+            }
+            self.readLoop(fd: fd)
         }
         ioQueue.async { [weak self] in
             self?.maintenanceLoop()
@@ -1171,6 +1410,15 @@ final class TsubasaClient: @unchecked Sendable {
     }
 
     private func readLoop(fd: Int32) {
+        defer {
+            close()
+            fdLock.withLock {
+                Darwin.close(fd)
+            }
+            lock.withLock {
+                readLoopActive = false
+            }
+        }
         var buf = [UInt8](repeating: 0, count: 65535)
         while isConnected {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -1190,7 +1438,6 @@ final class TsubasaClient: @unchecked Sendable {
             }
             handleSessionFrame(path: opened.path, counter: opened.counter, frame: opened.frame)
         }
-        close()
     }
 
     private func maintenanceLoop() {
@@ -1201,6 +1448,7 @@ final class TsubasaClient: @unchecked Sendable {
             var shouldAck = false
             var shouldPing = false
             var timedOut = false
+            var retransmitExceededPN: UInt64?
 
             lock.withLock {
                 guard !closed else { return }
@@ -1211,17 +1459,28 @@ final class TsubasaClient: @unchecked Sendable {
                 if pendingAckCount > 0 {
                     shouldAck = true
                 }
-                for (pn, var item) in unacked {
+                var expired: [SentPacket] = []
+                for item in unacked.values {
                     let rto = min(2.0, 0.25 * pow(1.6, Double(min(item.retries, 6))))
                     if now.timeIntervalSince(item.sentAt) >= rto {
                         if item.retries >= 12 {
-                            unacked.removeValue(forKey: pn)
-                        } else {
-                            item.retries += 1
-                            item.sentAt = now
-                            unacked[pn] = item
-                            toResend.append(item.own)
+                            retransmitExceededPN = item.pn
+                            return
                         }
+                        expired.append(item)
+                    }
+                }
+                // 按最早发送时间与包号排序，仅对实际重发的前 16 个包递增 retries 与刷新 sentAt
+                if !expired.isEmpty {
+                    expired.sort { a, b in
+                        if a.sentAt != b.sentAt { return a.sentAt < b.sentAt }
+                        return a.pn < b.pn
+                    }
+                    for var item in expired.prefix(16) {
+                        item.retries += 1
+                        item.sentAt = now
+                        unacked[item.pn] = item
+                        toResend.append(item.own)
                     }
                 }
                 if now.timeIntervalSince(lastPingAt) >= 15 {
@@ -1230,6 +1489,11 @@ final class TsubasaClient: @unchecked Sendable {
                 }
             }
 
+            if let failedPN = retransmitExceededPN {
+                logLine("[tsubasa:\(node.name)] 可靠帧重传超限 (pn=\(failedPN))，关闭会话等待重连")
+                close()
+                return
+            }
             if timedOut {
                 logLine("[tsubasa:\(node.name)] 会话 55s 无响应，自动关闭等待按需重连")
                 close()
@@ -1238,7 +1502,7 @@ final class TsubasaClient: @unchecked Sendable {
             if shouldAck {
                 sendAckNow()
             }
-            for own in toResend.prefix(16) {
+            for own in toResend {
                 try? sendStreamPayload(own)
             }
             if shouldPing {
@@ -1299,15 +1563,25 @@ final class TsubasaClient: @unchecked Sendable {
             lock.withLock {
                 if parsed.pn <= recvSettled || recvSet.contains(parsed.pn) {
                     isDuplicate = true
+                    // 收到对端重传说明上一次 ACK 可能丢失，尽快补发 ACK
+                    pendingAckCount += 1
+                    if pendingAckCount >= 2 {
+                        shouldSendImmediateAck = true
+                    }
                 } else {
                     if parsed.pn > recvLargest { recvLargest = parsed.pn }
                     recvSet.insert(parsed.pn)
+                    // 仅按连续序列推进 recvSettled；若对端明确推进了发送下界且集合过大则同步推进，绝不删除空洞上方的未确认 PN
+                    if parsed.back <= parsed.pn {
+                        let peerFloor = parsed.pn - parsed.back
+                        if peerFloor > 1 && peerFloor - 1 > recvSettled && recvSet.count > 2048 {
+                            recvSettled = peerFloor - 1
+                            recvSet = recvSet.filter { $0 > recvSettled }
+                        }
+                    }
                     while recvSet.contains(recvSettled + 1) {
                         recvSettled += 1
                         recvSet.remove(recvSettled)
-                    }
-                    if recvSet.count > 2048 {
-                        recvSet = recvSet.filter { $0 + 1024 >= recvLargest }
                     }
                     pendingAckCount += 1
                     if pendingAckCount >= 6 {
@@ -1317,6 +1591,7 @@ final class TsubasaClient: @unchecked Sendable {
             }
         }
 
+        var ackedAny = false
         for f in parsed.frames {
             switch f.kind {
             case TsubasaWire.frameGone:
@@ -1327,6 +1602,7 @@ final class TsubasaClient: @unchecked Sendable {
                     lock.withLock {
                         for pn in unacked.keys where pn <= tally.settled {
                             unacked.removeValue(forKey: pn)
+                            ackedAny = true
                         }
                     }
                 }
@@ -1335,6 +1611,11 @@ final class TsubasaClient: @unchecked Sendable {
                     dispatchStreamFrame(f)
                 }
             }
+        }
+        if ackedAny {
+            windowCond.lock()
+            windowCond.broadcast()
+            windowCond.unlock()
         }
 
         if shouldSendImmediateAck {
@@ -1360,11 +1641,12 @@ final class TsubasaClient: @unchecked Sendable {
             if f.id > 0 {
                 let stream = lock.withLock { streams[f.id] }
                 stream?.updateSendLimit(f.value)
+            } else {
+                updateConnSendLimit(f.value)
             }
 
         case TsubasaWire.frameWindows:
-            let all = lock.withLock { Array(streams.values) }
-            for s in all { s.updateSendLimit(f.id) }
+            updateInitialWindows(streamWindow: f.id, connWindow: f.value)
 
         default:
             break

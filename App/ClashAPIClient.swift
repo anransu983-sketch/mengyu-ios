@@ -222,7 +222,7 @@ enum ClashAPIClient {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 12
+        config.timeoutIntervalForResource = 30
         return URLSession(configuration: config)
     }()
 
@@ -465,7 +465,8 @@ enum ClashAPIClient {
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ClashAPIError.invalidPayload("memory")
         }
-        let footprint: UInt64? = obj["footprint"] != nil ? uint64Value(obj["footprint"]) : nil
+        let footprint: UInt64? = (obj["footprint"] != nil && !(obj["footprint"] is NSNull))
+            ? uint64Value(obj["footprint"]) : nil
         return MemorySnapshot(
             inuse: uint64Value(obj["inuse"]),
             oslimit: uint64Value(obj["oslimit"]),

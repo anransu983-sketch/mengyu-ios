@@ -226,10 +226,11 @@ enum MCPAuthPolicy {
         queryParams: [String: String],
         expectedToken: String,
         tailnetTokenlessEnabled: Bool,
-        bindScope: MCPBindScope
+        bindScope: MCPBindScope,
+        localIsTailscaleUtun: Bool = true
     ) -> Bool {
         if tailnetTokenlessEnabled, bindScope == .lanAndTailscale,
-           isTailnet(peerIP), !isLoopback(peerIP) {
+           localIsTailscaleUtun, isTailnet(peerIP), !isLoopback(peerIP) {
             return true
         }
         guard !expectedToken.isEmpty else { return false }
@@ -265,7 +266,7 @@ final class MCPServer: @unchecked Sendable {
         "2024-11-05",
     ]
     static let serverName = "mengyu-ios"
-    static let serverVersion = "0.7.4"
+    static let serverVersion = "0.8.1"
     static let maxRequestBodyBytes = 4 * 1024 * 1024
 
     private struct SessionState {
@@ -280,6 +281,7 @@ final class MCPServer: @unchecked Sendable {
         let fd: Int32
         private let writeLock = NSLock()
         private var closed = false
+        private var fdClosed = false
 
         init(id: String, fd: Int32) {
             self.id = id
@@ -290,7 +292,7 @@ final class MCPServer: @unchecked Sendable {
         func sendRaw(_ data: Data) -> Bool {
             writeLock.lock()
             defer { writeLock.unlock() }
-            guard !closed else { return false }
+            guard !closed, !fdClosed else { return false }
             var ok = true
             data.withUnsafeBytes { ptr in
                 guard let base = ptr.baseAddress else { return }
@@ -326,8 +328,23 @@ final class MCPServer: @unchecked Sendable {
         func markClosed() {
             writeLock.lock()
             closed = true
+            let shouldShutdown = !fdClosed
             writeLock.unlock()
-            _ = shutdown(fd, SHUT_RDWR)
+            if shouldShutdown {
+                _ = shutdown(fd, SHUT_RDWR)
+            }
+        }
+
+        /// 在 writeLock 保护下标记关闭并真正 close(fd)，杜绝写线程向已关闭/被内核复用的 fd 写入。
+        func closeSocket() {
+            writeLock.lock()
+            closed = true
+            if !fdClosed {
+                fdClosed = true
+                _ = shutdown(fd, SHUT_RDWR)
+                close(fd)
+            }
+            writeLock.unlock()
         }
     }
 
@@ -381,7 +398,6 @@ final class MCPServer: @unchecked Sendable {
         }
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
@@ -421,10 +437,14 @@ final class MCPServer: @unchecked Sendable {
         listenFD = fd
         running = true
         stateLock.unlock()
-        if oldFD >= 0 { close(oldFD) }
+        if oldFD >= 0 { _ = shutdown(oldFD, SHUT_RDWR) }
 
         acceptQueue.async { [weak self] in
-            self?.acceptLoop(listenFD: fd)
+            guard let self else {
+                close(fd)
+                return
+            }
+            self.acceptLoop(listenFD: fd)
         }
     }
 
@@ -441,8 +461,8 @@ final class MCPServer: @unchecked Sendable {
             conn.markClosed()
         }
         if fd >= 0 {
+            // acceptLoop 退出时 defer close(listenFD)，这里只 shutdown 唤醒阻塞中的 accept()
             _ = shutdown(fd, SHUT_RDWR)
-            close(fd)
         }
     }
 
@@ -453,6 +473,7 @@ final class MCPServer: @unchecked Sendable {
     }
 
     private func acceptLoop(listenFD: Int32) {
+        defer { close(listenFD) }
         while isRunning() {
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -466,13 +487,18 @@ final class MCPServer: @unchecked Sendable {
                 break
             }
             workerQueue.async { [weak self] in
-                self?.handleClient(fd: clientFD)
+                guard let self else {
+                    close(clientFD)
+                    return
+                }
+                self.handleClient(fd: clientFD)
             }
         }
         if isRunning() {
             // 非主动 stop 的退出（监听被系统回收等），通知上层自愈
             stateLock.lock()
             running = false
+            if self.listenFD == listenFD { self.listenFD = -1 }
             stateLock.unlock()
             onUnexpectedExit?()
         }
@@ -491,6 +517,26 @@ final class MCPServer: @unchecked Sendable {
         return "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
     }
 
+    static func localIP(fd: Int32) -> String {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len) == 0
+            }
+        }
+        guard ok else { return "" }
+        let ip = UInt32(bigEndian: addr.sin_addr.s_addr)
+        return "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
+    }
+
+    /// 校验该 TCP 连接是否真的落在本地 `utun*` Tailscale 网卡上，避免蜂窝/ISP CGNAT (100.64/10) 绕过鉴权。
+    private static func isLocalSocketOnTailscaleUtun(fd: Int32) -> Bool {
+        let local = localIP(fd: fd)
+        guard isTailscaleIPv4(local) else { return false }
+        return detectReachableAddresses().contains { $0.isTailscale && $0.ip == local }
+    }
+
     private static var corsHeaders: [String: String] {
         [
             "Access-Control-Allow-Origin": "*",
@@ -501,7 +547,10 @@ final class MCPServer: @unchecked Sendable {
     }
 
     private func handleClient(fd: Int32) {
-        defer { close(fd) }
+        var ownsFD = true
+        defer {
+            if ownsFD { close(fd) }
+        }
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 30, tv_usec: 0)
@@ -550,19 +599,24 @@ final class MCPServer: @unchecked Sendable {
         }
 
         // 鉴权：默认所有非 OPTIONS 请求须令牌（Bearer / X-API-Key / X-MCP-Token / ?token=）；
-        // 「Tailnet 免令牌」开启后仅 tailnet 地址段可免（见 MCPAuthPolicy），本机与局域网行为不变。
+        // 「Tailnet 免令牌」开启后仅当对端与本地均落在 utun* Tailscale 地址段才可免，防止运营商 CGNAT 绕过。
         let peerIP = Self.peerIP(fd: fd)
         if !peerIP.isEmpty && !MCPAuthPolicy.isLoopback(peerIP) {
             onRemoteConnection?(peerIP)
         }
         let expectedToken = tokenProvider()
+        let tailnetTokenless = tailnetTokenlessProvider()
+        let onTailscaleUtun = tailnetTokenless && bindScope == .lanAndTailscale && MCPAuthPolicy.isTailnet(peerIP)
+            ? Self.isLocalSocketOnTailscaleUtun(fd: fd)
+            : false
         let authorized = MCPAuthPolicy.isAuthorizedRequest(
             peerIP: peerIP,
             headers: request.headers,
             queryParams: request.queryParams,
             expectedToken: expectedToken,
-            tailnetTokenlessEnabled: tailnetTokenlessProvider(),
-            bindScope: bindScope
+            tailnetTokenlessEnabled: tailnetTokenless,
+            bindScope: bindScope,
+            localIsTailscaleUtun: onTailscaleUtun
         )
         guard authorized else {
             writeResponse(
@@ -600,6 +654,7 @@ final class MCPServer: @unchecked Sendable {
 
         // 兼容旧版 MCP HTTP+SSE 传输（2024-11-05）：GET /sse
         if request.method == "GET" && cleanPath == "/sse" {
+            ownsFD = false
             handleLegacySSEStream(fd: fd, request: request)
             return
         }
@@ -627,6 +682,7 @@ final class MCPServer: @unchecked Sendable {
         if request.method == "GET" {
             let accept = (request.headers["accept"] ?? "").lowercased()
             if accept.contains("text/event-stream") {
+                ownsFD = false
                 handleStreamableGETSSE(fd: fd, request: request)
                 return
             }
@@ -775,7 +831,7 @@ final class MCPServer: @unchecked Sendable {
     private func handleLegacySSEStream(fd: Int32, request: HTTPRequest) {
         let sid = UUID().uuidString.lowercased()
         var endpoint = "/messages?sessionId=\(sid)"
-        if let qToken = request.queryParams["token"] ?? request.queryParams["api_key"],
+        if let qToken = request.queryParams["token"] ?? request.queryParams["api_key"] ?? request.queryParams["access_token"],
            !qToken.isEmpty,
            let encoded = qToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             endpoint += "&token=\(encoded)"
@@ -811,18 +867,20 @@ final class MCPServer: @unchecked Sendable {
         header += "\r\n"
 
         let conn = SSEConnection(id: sessionID, fd: fd)
-        guard conn.sendRaw(Data(header.utf8)) else { return }
-
-        stateLock.lock()
-        sseClients[sessionID] = conn
-        stateLock.unlock()
         defer {
             stateLock.lock()
             if sseClients[sessionID] === conn {
                 sseClients.removeValue(forKey: sessionID)
             }
             stateLock.unlock()
+            // 先从 sseClients 摘除再在 writeLock 下 close(fd)，杜绝并发写向复用 FD 串写
+            conn.closeSocket()
         }
+        guard conn.sendRaw(Data(header.utf8)) else { return }
+
+        stateLock.lock()
+        sseClients[sessionID] = conn
+        stateLock.unlock()
 
         guard onOpen(conn) else { return }
 
@@ -854,7 +912,10 @@ final class MCPServer: @unchecked Sendable {
         let sid = (request.queryParams["sessionId"] ?? request.queryParams["session_id"] ?? request.headers["mcp-session-id"])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sseConn: SSEConnection? = stateLock.withLock {
-            if !sid.isEmpty, let matched = sseClients[sid] { return matched }
+            if !sid.isEmpty {
+                // 明确指定 sessionId 但已断开/不匹配时，绝不误投给其他客户端
+                return sseClients[sid]
+            }
             if sseClients.count == 1 { return sseClients.values.first }
             return nil
         }
@@ -1258,11 +1319,12 @@ final class MCPServer: @unchecked Sendable {
         let sem = DispatchSemaphore(value: 0)
         let box = ResultBox()
         let reg = registry
-        Task {
+        let task = Task {
             box.result = await reg.callTool(name: name, arguments: arguments, caller: .mcp)
             sem.signal()
         }
         if sem.wait(timeout: .now() + 30) == .timedOut {
+            task.cancel()
             return AgentToolCallResult(isError: true, text: "工具调用超时（30 秒）", permissionDenied: false)
         }
         return box.result ?? AgentToolCallResult(isError: true, text: "工具调用无返回", permissionDenied: false)
@@ -1421,13 +1483,14 @@ final class MCPServer: @unchecked Sendable {
             guard let sizeLine = readLine() else { return .malformed }
             let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first?
                 .trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else { return .malformed }
+            guard !hexPart.isEmpty, hexPart.count <= 16,
+                  let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else { return .malformed }
             if chunkSize == 0 {
                 // 跳过尾部 trailers 直至空行（容忍客户端直接关闭）
                 while let trailer = readLine(), !trailer.isEmpty {}
                 return .ok(decoded)
             }
-            if decoded.count + chunkSize > maxBytes {
+            if chunkSize > maxBytes - decoded.count {
                 return .tooLarge
             }
             guard ensureBytes(chunkSize + 2) else { return .malformed }
@@ -1516,7 +1579,7 @@ final class MCPServer: @unchecked Sendable {
             userInfo: [NSLocalizedDescriptionKey: "MCP \(op) 失败 (errno=\(code))"])
     }
 
-    // MARK: - 网络地址探测（识别 Tailscale 100.64.0.0/10 与 Wi-Fi 局域网地址）
+    // MARK: - 网络地址探测（识别 Tailscale utun 100.64.0.0/10 与 Wi-Fi 局域网地址）
 
     static func detectReachableAddresses() -> [MCPDetectedAddress] {
         var list: [MCPDetectedAddress] = []
@@ -1545,12 +1608,15 @@ final class MCPServer: @unchecked Sendable {
                 continue
             }
             guard seen.insert(ip).inserted else { continue }
-            let isTS = isTailscaleIPv4(ip)
+            // 仅将 utun* 网卡上的 100.64.0.0/10 识别为 Tailscale，防止蜂窝 pdp_ip* CGNAT 被误标
+            let isTS = name.hasPrefix("utun") && isTailscaleIPv4(ip)
             let label: String
             if isTS {
                 label = "Tailscale (\(name))"
             } else if name.hasPrefix("en") {
                 label = "Wi-Fi 局域网 (\(name))"
+            } else if name.hasPrefix("pdp_ip") {
+                label = "蜂窝网络 (\(name))"
             } else {
                 label = "接口 \(name)"
             }
@@ -1558,6 +1624,9 @@ final class MCPServer: @unchecked Sendable {
         }
         return list.sorted { a, b in
             if a.isTailscale != b.isTailscale { return a.isTailscale }
+            let aWiFi = a.interface.hasPrefix("en")
+            let bWiFi = b.interface.hasPrefix("en")
+            if aWiFi != bWiFi { return aWiFi }
             return a.interface < b.interface
         }
     }

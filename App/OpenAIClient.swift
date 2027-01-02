@@ -224,7 +224,8 @@ enum OpenAIClient {
     }
 
     static func fetchModels(baseURL: String, apiKey: String) async throws -> [String] {
-        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
             throw OpenAIClientError.missingAPIKey
         }
         guard let url = endpointURL(baseURL: baseURL, suffix: "models") else {
@@ -233,7 +234,7 @@ enum OpenAIClient {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 20
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await session.data(for: req)
@@ -263,7 +264,8 @@ enum OpenAIClient {
         tools: [[String: Any]],
         temperature: Double = 0.3
     ) async throws -> OpenAICompletionReply {
-        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
             throw OpenAIClientError.missingAPIKey
         }
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -300,7 +302,7 @@ enum OpenAIClient {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = attempt == 0 ? 180 : 120
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = bodyData
             let started = Date()
@@ -364,7 +366,8 @@ enum OpenAIClient {
 
     /// 按服务商真实接口查询服务端余额（支持 DeepSeek / OpenRouter / 硅基流动 / 常见中转计费接口，不支持时如实说明）。
     static func fetchServerQuota(baseURL: String, apiKey: String) async throws -> OpenAIQuotaInfo {
-        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
             throw OpenAIClientError.missingAPIKey
         }
         guard let base = normalizedBaseURL(baseURL), let origin = originURL(baseURL: baseURL) else {
@@ -375,19 +378,19 @@ enum OpenAIClient {
         // 1. DeepSeek 官方余额接口：GET https://api.deepseek.com/user/balance
         if host.contains("deepseek.com") {
             let url = origin.appendingPathComponent("user/balance")
-            let data = try await getJSON(url: url, apiKey: apiKey)
+            let data = try await getJSON(url: url, apiKey: cleanKey)
             return try decodeDeepSeekBalance(data)
         }
 
         // 2. OpenRouter 官方额度接口：GET https://openrouter.ai/api/v1/credits（回退 /key）
         if host.contains("openrouter.ai") {
             if let creditsURL = endpointURL(baseURL: baseURL, suffix: "credits"),
-               let data = try? await getJSON(url: creditsURL, apiKey: apiKey),
+               let data = try? await getJSON(url: creditsURL, apiKey: cleanKey),
                let parsed = try? decodeOpenRouterCredits(data) {
                 return parsed
             }
             if let keyURL = endpointURL(baseURL: baseURL, suffix: "key") {
-                let data = try await getJSON(url: keyURL, apiKey: apiKey)
+                let data = try await getJSON(url: keyURL, apiKey: cleanKey)
                 return try decodeOpenRouterCredits(data)
             }
         }
@@ -395,7 +398,7 @@ enum OpenAIClient {
         // 3. 硅基流动 SiliconFlow：GET https://api.siliconflow.cn/v1/user/info
         if host.contains("siliconflow.") {
             if let infoURL = endpointURL(baseURL: baseURL, suffix: "user/info") {
-                let data = try await getJSON(url: infoURL, apiKey: apiKey)
+                let data = try await getJSON(url: infoURL, apiKey: cleanKey)
                 return try decodeSiliconFlowUserInfo(data)
             }
         }
@@ -408,7 +411,7 @@ enum OpenAIClient {
             (origin.appendingPathComponent("user/balance"), decodeDeepSeekBalance),
         ]
         for (url, decoder) in candidates {
-            if let data = try? await getJSON(url: url, apiKey: apiKey),
+            if let data = try? await getJSON(url: url, apiKey: cleanKey),
                let info = try? decoder(data) {
                 return info
             }
@@ -420,10 +423,11 @@ enum OpenAIClient {
     }
 
     private static func getJSON(url: URL, apiKey: String) async throws -> Data {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 15
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -501,8 +505,11 @@ enum OpenAIClient {
             if let fr = first["finish_reason"] as? String, !fr.isEmpty { finishReason = fr }
             guard let delta = first["delta"] as? [String: Any] else { return }
             if let c = delta["content"] as? String { content += c }
-            if let r = delta["reasoning_content"] as? String { reasoning += r }
-            if let r = delta["reasoning"] as? String { reasoning += r }
+            if let r = delta["reasoning_content"] as? String, !r.isEmpty {
+                reasoning += r
+            } else if let r = delta["reasoning"] as? String, !r.isEmpty {
+                reasoning += r
+            }
             if let rawCalls = delta["tool_calls"] as? [[String: Any]] {
                 for item in rawCalls {
                     let idx = (item["index"] as? NSNumber)?.intValue ?? calls.count

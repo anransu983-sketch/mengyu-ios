@@ -27,7 +27,12 @@ final class MITMProxy: @unchecked Sendable {
     private var running = false
     private let lock = NSLock()
     private let slots = DispatchSemaphore(value: 24)
+    /// 上游缓冲抓取并发上限（命中有响应脚本/Body改写的请求才整包缓冲，避免冲破 50 MiB 扩展上限）。
+    private static let fetchSemaphore = DispatchSemaphore(value: 3)
     private var identityCache: [String: SecIdentity] = [:]
+    private var identityOrder: [String] = []
+    private static let maxCachedIdentities = 48
+    private var sharedLeafKeyPair: (privateKey: SecKey, publicKey: SecKey)?
     /// fail-open 熔断（上游连续失败 5 次 → 该 host 透传 300 秒，冷却后自动重试）。
     static let circuitBreaker = MITMCircuitBreaker()
     private let identityLock = NSLock()
@@ -109,14 +114,34 @@ final class MITMProxy: @unchecked Sendable {
             }
             slots.wait()
             Thread.detachNewThread { [weak self] in
-                defer { self?.slots.signal() }
-                self?.handle(clientFD: client)
-                close(client)
+                defer {
+                    close(client)
+                    self?.slots.signal()
+                }
+                autoreleasepool {
+                    self?.handle(clientFD: client)
+                }
             }
         }
     }
 
     // MARK: 连接处理
+
+    private static func parseConnectTarget(_ target: String) -> (host: String, port: Int) {
+        if target.hasPrefix("["), let closeBracket = target.firstIndex(of: "]") {
+            let host = String(target[target.index(after: target.startIndex)..<closeBracket]).lowercased()
+            let after = target[target.index(after: closeBracket)...]
+            if after.hasPrefix(":"), let p = Int(after.dropFirst()) {
+                return (host, p)
+            }
+            return (host, 443)
+        }
+        if let lastColon = target.lastIndex(of: ":"),
+           let p = Int(target[target.index(after: lastColon)...]) {
+            return (String(target[..<lastColon]).lowercased(), p)
+        }
+        return (target.lowercased(), 443)
+    }
 
     private func handle(clientFD: Int32) {
         setTimeout(clientFD, seconds: 30)
@@ -125,9 +150,9 @@ final class MITMProxy: @unchecked Sendable {
               let request = HTTPMessage.parse(headerBlock) else { return }
 
         if request.method == "CONNECT" {
-            let hostPort = request.target.split(separator: ":")
-            let host = String(hostPort.first ?? "").lowercased()
-            let targetPort = hostPort.count > 1 ? Int(hostPort[1]) ?? 443 : 443
+            let parsed = Self.parseConnectTarget(request.target)
+            let host = parsed.host
+            let targetPort = parsed.port
             if ModuleEngine.hostnameMatches(host, patterns: mitmHostnames),
                Self.circuitBreaker.shouldBypass(host: host) {
                 TunnelLog.logDeduped(
@@ -197,7 +222,7 @@ final class MITMProxy: @unchecked Sendable {
         var forwarded = request
         forwarded.headers.removeAll { $0.name.lowercased() == "accept-encoding" }
         forwarded.headers.append(("Accept-Encoding", "identity"))
-        var body = reader.readBody(headers: request.headers)
+        var body = reader.readBody(headers: request.headers, isRequest: true)
         let requestApplied = applyRequestScripts(
             url: url, method: request.method,
             headers: &forwarded.headers, body: &body, newURL: &url)
@@ -208,13 +233,15 @@ final class MITMProxy: @unchecked Sendable {
         if !requestApplied.isEmpty {
             TunnelLog.log("[mitm] 请求脚本改写 \(SensitiveMasker.maskText(url)) [\(requestApplied.joined(separator: ","))]")
         }
-        guard sendAll(upstream, forwarded.serialized(body: body)) else { return }
+        guard sendAll(upstream, forwarded.serialized(body: body, isResponse: false)) else { return }
         let upstreamReader = SocketReader(fd: upstream)
         guard let responseBlock = upstreamReader.readHeaderBlock(),
               var response = HTTPMessage.parse(responseBlock) else { return }
-        var responseBody = upstreamReader.readBody(headers: response.headers)
-        let applied = rewriteResponse(url: url, response: &response, body: &responseBody)
-        _ = sendAll(clientFD, response.serialized(body: responseBody))
+        var responseBody = upstreamReader.readBody(headers: response.headers, isRequest: false)
+        let applied = rewriteResponse(
+            url: url, requestMethod: request.method, requestHeaders: forwarded.headers,
+            response: &response, body: &responseBody)
+        _ = sendAll(clientFD, response.serialized(body: responseBody, isResponse: true))
         logCapture(method: request.method, url: url, status: response.statusCode,
                    bytes: responseBody.count, applied: applied, sampleBody: responseBody,
                    contentType: response.header("content-type") ?? "")
@@ -267,6 +294,23 @@ final class MITMProxy: @unchecked Sendable {
         return "无ALPN"
     }
 
+    /// 判断 URL 是否命中任何响应脚本或 Body Rewrite；未命中（如 videoplayback 视频流）走流式透传，绝不整包缓冲。
+    private func needsResponseRewrite(url: String) -> Bool {
+        for module in config.modules {
+            for script in module.scripts where script.type == "http-response" {
+                if ModuleEngine.regexMatches(script.pattern, url) {
+                    return true
+                }
+            }
+            for br in module.bodyRewrites {
+                if ModuleEngine.regexMatches(br.pattern, url) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func handleMITM(clientFD: Int32, reader: SocketReader, host: String, port: Int) {
         guard let identity = leafIdentity(for: host) else {
             TunnelLog.log("[mitm] \(host) 叶子证书签发失败，连接关闭")
@@ -286,93 +330,169 @@ final class MITMProxy: @unchecked Sendable {
             return
         }
         defer { tls.close() }
-        let tlsReader = TLSReader(tls: tls, initial: reader.buffered)
-        while let headerBlock = tlsReader.readHeaderBlock(),
-              var request = HTTPMessage.parse(headerBlock) {
-            let path = request.target
-            var url = "https://\(host)\(path)"
-            var requestBody = tlsReader.readBody(headers: request.headers)
-            switch ModuleEngine.urlAction(for: url, modules: config.modules) {
-            case .reject:
-                _ = tls.write(HTTPMessage.simpleResponse(status: 404, body: Data()))
-                logCapture(method: request.method, url: url, status: 404, bytes: 0, applied: ["url-reject"])
-                continue
-            case .rejectDict:
-                _ = tls.write(HTTPMessage.simpleResponse(status: 200, body: Data("{}".utf8), contentType: "application/json"))
-                logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-dict"])
-                continue
-            case .rejectArray:
-                _ = tls.write(HTTPMessage.simpleResponse(status: 200, body: Data("[]".utf8), contentType: "application/json"))
-                logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-array"])
-                continue
-            case .redirect(let location):
-                _ = tls.write(HTTPMessage.redirectResponse(location: location))
-                logCapture(method: request.method, url: url, status: 302, bytes: 0, applied: ["url-redirect"])
-                continue
-            case .pass:
-                break
-            }
+        // 注意：绝不把 CONNECT 阶段误预读的明文/密文塞进解密后的 TLSReader
+        let tlsReader = TLSReader(tls: tls, initial: Data())
+        while true {
+            let shouldContinue: Bool = autoreleasepool {
+                guard let headerBlock = tlsReader.readHeaderBlock(),
+                      var request = HTTPMessage.parse(headerBlock) else { return false }
+                let path = request.target
+                let portSuffix = (port == 443) ? "" : ":\(port)"
+                var url = "https://\(host)\(portSuffix)\(path)"
+                var requestBody = tlsReader.readBody(headers: request.headers, isRequest: true)
+                let clientClose = (request.header("connection") ?? "")
+                    .lowercased().contains("close")
 
-            let requestApplied = applyRequestScripts(
-                url: url, method: request.method,
-                headers: &request.headers, body: &requestBody,
-                newURL: &url)
-            if !requestApplied.isEmpty {
-                TunnelLog.log("[mitm] 请求脚本改写 \(SensitiveMasker.maskText(url)) [\(requestApplied.joined(separator: ","))]")
-                // URL 被改时同步请求行 path（host 变化只更新 Host 头，上游仍连原 host）
-                if let comps = URLComponents(string: url) {
-                    var target = comps.path.isEmpty ? "/" : comps.path
-                    if let query = comps.query { target += "?\(query)" }
-                    request.target = target
-                    request.startLine = "\(request.method) \(target) HTTP/1.1"
-                    if let newHost = comps.host, newHost != host {
-                        request.headers.removeAll { $0.name.lowercased() == "host" }
-                        request.headers.append(("Host", newHost))
+                switch ModuleEngine.urlAction(for: url, modules: config.modules) {
+                case .reject:
+                    _ = tls.write(HTTPMessage.simpleResponse(status: 404, body: Data()))
+                    logCapture(method: request.method, url: url, status: 404, bytes: 0, applied: ["url-reject"])
+                    return !clientClose
+                case .rejectDict:
+                    _ = tls.write(HTTPMessage.simpleResponse(status: 200, body: Data("{}".utf8), contentType: "application/json"))
+                    logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-dict"])
+                    return !clientClose
+                case .rejectArray:
+                    _ = tls.write(HTTPMessage.simpleResponse(status: 200, body: Data("[]".utf8), contentType: "application/json"))
+                    logCapture(method: request.method, url: url, status: 200, bytes: 2, applied: ["url-reject-array"])
+                    return !clientClose
+                case .redirect(let location):
+                    _ = tls.write(HTTPMessage.redirectResponse(location: location))
+                    logCapture(method: request.method, url: url, status: 302, bytes: 0, applied: ["url-redirect"])
+                    return !clientClose
+                case .pass:
+                    break
+                }
+
+                let requestApplied = applyRequestScripts(
+                    url: url, method: request.method,
+                    headers: &request.headers, body: &requestBody,
+                    newURL: &url)
+                if !requestApplied.isEmpty {
+                    TunnelLog.log("[mitm] 请求脚本改写 \(SensitiveMasker.maskText(url)) [\(requestApplied.joined(separator: ","))]")
+                    if let comps = URLComponents(string: url) {
+                        var target = comps.path.isEmpty ? "/" : comps.path
+                        if let query = comps.query { target += "?\(query)" }
+                        request.target = target
+                        request.startLine = "\(request.method) \(target) HTTP/1.1"
+                        if let newHost = comps.host, newHost != host {
+                            request.headers.removeAll { $0.name.lowercased() == "host" }
+                            request.headers.append(("Host", newHost))
+                        }
                     }
                 }
-            }
 
-            // 上游：URLSession 经 mihomo 入站 HTTP CONNECT 代理发 HTTPS。
-            // SecureTransport 客户端在扩展内对 Google 等站点握手即被断（-9806），
-            // 改用系统现代 TLS 栈；分流仍由 mihomo 按 CONNECT 目标决定。
-            request.headers.removeAll {
-                ["accept-encoding", "proxy-connection", "connection",
-                 "host", "content-length"]
-                    .contains($0.name.lowercased())
-            }
-            Self.fetchSemaphore.wait()
-            let fetchedResult = UpstreamFetcher.fetch(
-                url: url, method: request.method,
-                headers: request.headers, body: requestBody,
-                proxyPort: config.upstreamPort)
-            Self.fetchSemaphore.signal()
-            guard let fetched = fetchedResult else {
-                TunnelLog.logDeduped(
-                    key: "upstream-fail|\(host)",
-                    "[mitm] \(host) 上游 HTTPS 请求失败 server=false（MITM→上游方向，已重试 1 次仍失败）")
-                if let notice = Self.circuitBreaker.recordFailure(host: host) {
-                    TunnelLog.log(notice)
+                let originalRequestHeaders = request.headers
+                // 上游：URLSession 经 mihomo 入站 HTTP CONNECT 代理发 HTTPS。
+                request.headers.removeAll {
+                    ["accept-encoding", "proxy-connection", "connection",
+                     "host", "content-length", "transfer-encoding"]
+                        .contains($0.name.lowercased())
                 }
-                return
-            }
-            Self.circuitBreaker.recordSuccess(host: host)
-            var response = fetched.message
-            var responseBody = fetched.body
 
-            let applied = rewriteResponse(url: url, response: &response, body: &responseBody)
-            response.headers.removeAll {
-                ["content-encoding", "transfer-encoding", "connection", "content-length"]
-                    .contains($0.name.lowercased())
+                // 未命中任何响应脚本/Body 改写（例如 videoplayback 大视频分片）：直接流式透传，不整包进内存。
+                if !needsResponseRewrite(url: url) {
+                    let pathOnly = url.split(separator: "?", maxSplits: 1).first
+                        .map(String.init) ?? url
+                    TunnelLog.logDeduped(
+                        key: "resp-stream|\(pathOnly)",
+                        "[mitm] 流式透传 \(pathOnly)（无响应脚本命中，不整包缓冲）")
+                    let streamOutcome = UpstreamFetcher.stream(
+                        url: url, method: request.method,
+                        headers: request.headers, body: requestBody,
+                        proxyPort: config.upstreamPort,
+                        onResponse: { httpResp in
+                            var head = "HTTP/1.1 \(httpResp.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode))\r\n"
+                            for (k, v) in httpResp.allHeaderFields {
+                                let name = String(describing: k)
+                                let lower = name.lowercased()
+                                if lower == "content-encoding" || lower == "transfer-encoding"
+                                    || lower == "connection" || lower == "content-length" {
+                                    continue
+                                }
+                                head += "\(name): \(String(describing: v))\r\n"
+                            }
+                            let noBodyStatus = (100...199).contains(httpResp.statusCode)
+                                || httpResp.statusCode == 204 || httpResp.statusCode == 304
+                                || request.method.uppercased() == "HEAD"
+                            if noBodyStatus {
+                                head += "Connection: \(clientClose ? "close" : "keep-alive")\r\n\r\n"
+                            } else {
+                                head += "Transfer-Encoding: chunked\r\nConnection: \(clientClose ? "close" : "keep-alive")\r\n\r\n"
+                            }
+                            return tls.write(Data(head.utf8))
+                        },
+                        onChunk: { chunk in
+                            guard !chunk.isEmpty else { return true }
+                            let prefix = "\(String(chunk.count, radix: 16))\r\n"
+                            var frame = Data(capacity: prefix.utf8.count + chunk.count + 2)
+                            frame.append(contentsOf: prefix.utf8)
+                            frame.append(chunk)
+                            frame.append(contentsOf: [0x0D, 0x0A])
+                            return tls.write(frame)
+                        },
+                        onFinish: { httpResp in
+                            let noBodyStatus = (100...199).contains(httpResp.statusCode)
+                                || httpResp.statusCode == 204 || httpResp.statusCode == 304
+                                || request.method.uppercased() == "HEAD"
+                            if noBodyStatus { return true }
+                            return tls.write(Data("0\r\n\r\n".utf8))
+                        }
+                    )
+                    if !streamOutcome.succeeded {
+                        if !streamOutcome.headersSent {
+                            TunnelLog.logDeduped(
+                                key: "upstream-fail|\(host)",
+                                "[mitm] \(host) 上游流式 HTTPS 失败 server=false")
+                            if let notice = Self.circuitBreaker.recordFailure(host: host) {
+                                TunnelLog.log(notice)
+                            }
+                        }
+                        return false
+                    }
+                    Self.circuitBreaker.recordSuccess(host: host)
+                    return !clientClose
+                }
+
+                Self.fetchSemaphore.wait()
+                let fetchedResult: UpstreamFetcher.Result?
+                do {
+                    defer { Self.fetchSemaphore.signal() }
+                    fetchedResult = UpstreamFetcher.fetch(
+                        url: url, method: request.method,
+                        headers: request.headers, body: requestBody,
+                        proxyPort: config.upstreamPort)
+                }
+                guard let fetched = fetchedResult else {
+                    TunnelLog.logDeduped(
+                        key: "upstream-fail|\(host)",
+                        "[mitm] \(host) 上游 HTTPS 请求失败 server=false（MITM→上游方向，已重试 1 次仍失败）")
+                    if let notice = Self.circuitBreaker.recordFailure(host: host) {
+                        TunnelLog.log(notice)
+                    }
+                    return false
+                }
+                Self.circuitBreaker.recordSuccess(host: host)
+                var response = fetched.message
+                var responseBody = fetched.body
+
+                let applied = rewriteResponse(
+                    url: url, requestMethod: request.method,
+                    requestHeaders: originalRequestHeaders,
+                    response: &response, body: &responseBody)
+                response.headers.removeAll {
+                    ["content-encoding", "transfer-encoding", "connection", "content-length"]
+                        .contains($0.name.lowercased())
+                }
+                response.headers.append(("Connection", clientClose ? "close" : "keep-alive"))
+                guard tls.write(response.serialized(body: responseBody, isResponse: true)) else { return false }
+                logCapture(method: request.method, url: url, status: response.statusCode,
+                           bytes: responseBody.count, applied: applied,
+                           sampleBody: responseBody,
+                           contentType: response.header("content-type") ?? "")
+                return !clientClose
             }
-            let clientClose = (request.header("connection") ?? "")
-                .lowercased().contains("close")
-            response.headers.append(("Connection", clientClose ? "close" : "keep-alive"))
-            guard tls.write(response.serialized(body: responseBody)) else { return }
-            logCapture(method: request.method, url: url, status: response.statusCode,
-                       bytes: responseBody.count, applied: applied,
-                       sampleBody: responseBody,
-                       contentType: response.header("content-type") ?? "")
-            if clientClose { return }
+            if !shouldContinue { return }
         }
     }
 
@@ -391,9 +511,13 @@ final class MITMProxy: @unchecked Sendable {
             where script.kind == "request" && !script.code.isEmpty
                 && ModuleEngine.regexMatches(script.pattern, currentURL) {
                 // 请求体若是 gzip，脚本解 protobuf 会失败（首字节 0x1f = wire type 7）
-                if headers.contains(where: {
-                    $0.name.lowercased() == "content-encoding"
-                        && $0.value.lowercased() == "gzip" }) {
+                let isGzip = headers.contains { header in
+                    header.name.lowercased() == "content-encoding"
+                        && header.value.lowercased().split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespaces) }
+                            .contains("gzip")
+                }
+                if isGzip, !body.isEmpty {
                     if let plain = Self.gunzip(body) {
                         body = plain
                         headers.removeAll { $0.name.lowercased() == "content-encoding" }
@@ -420,7 +544,7 @@ final class MITMProxy: @unchecked Sendable {
     /// 去掉 gzip 头尾后按 raw deflate 解压（不支持多成员）。
     private static func gunzip(_ data: Data) -> Data? {
         let b = [UInt8](data)
-        guard b.count > 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { return nil }
+        guard b.count >= 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { return nil }
         let flags = b[3]
         var i = 10
         if flags & 0x04 != 0 {
@@ -432,13 +556,17 @@ final class MITMProxy: @unchecked Sendable {
             i += 1
         }
         if flags & 0x02 != 0 { i += 2 }
-        guard i < b.count - 8 else { return nil }
+        guard i <= b.count - 8 else { return nil }
         let deflate = Data(b[i..<(b.count - 8)]) as NSData
         return (try? deflate.decompressed(using: .zlib)) as Data?
     }
 
     private func rewriteResponse(
-        url: String, response: inout HTTPMessage, body: inout Data
+        url: String,
+        requestMethod: String,
+        requestHeaders: [(name: String, value: String)],
+        response: inout HTTPMessage,
+        body: inout Data
     ) -> [String] {
         var applied: [String] = []
         let contentType = (response.header("content-type") ?? "").lowercased()
@@ -454,6 +582,30 @@ final class MITMProxy: @unchecked Sendable {
                 key: "resp-script-nomatch|\(pathOnly)",
                 "[mitm] 无响应脚本命中 \(pathOnly)"
                 + "（已加载响应脚本 \(responseScripts.count) 个）")
+        }
+
+        func applyScriptOutcome(
+            _ outcome: ScriptRunner.ResponseOutcome,
+            moduleName: String,
+            scriptName: String
+        ) {
+            var changed = false
+            if let newBody = outcome.body, newBody != body {
+                body = newBody
+                changed = true
+            }
+            if let newStatus = outcome.status, newStatus > 0, newStatus != response.statusCode {
+                response.statusCode = newStatus
+                response.startLine = "HTTP/1.1 \(newStatus) \(HTTPURLResponse.localizedString(forStatusCode: newStatus))"
+                changed = true
+            }
+            if let newHeaders = outcome.headers {
+                response.headers = newHeaders
+                changed = true
+            }
+            if changed {
+                applied.append("\(moduleName) script \(scriptName)")
+            }
         }
 
         // 1) binary-body-mode 响应脚本：不看 content-type，protobuf 也跑。
@@ -476,14 +628,13 @@ final class MITMProxy: @unchecked Sendable {
                 TunnelLog.logDeduped(
                     key: "resp-script-hit|\(script.name)",
                     "[mitm] 响应脚本 \(script.name) 命中 content-type=\(contentType) \(body.count)B binary=true")
-                if let scripted = ScriptRunner.runBinary(
+                if let outcome = ScriptRunner.runBinary(
                     script: script, url: url,
+                    requestMethod: requestMethod,
+                    requestHeaders: requestHeaders,
                     status: response.statusCode,
                     headers: response.headers, body: body) {
-                    if scripted != body {
-                        body = scripted
-                        applied.append("\(module.name) script \(script.name)")
-                    }
+                    applyScriptOutcome(outcome, moduleName: module.name, scriptName: script.name)
                 } else {
                     TunnelLog.log("[mitm] 二进制脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
                 }
@@ -509,9 +660,7 @@ final class MITMProxy: @unchecked Sendable {
         }
 
         // 3) 普通 http-response 脚本：文本响应走文本模式；命中二进制响应
-        //    （如 youtubei protobuf）时自动按 binary 模式执行，不再因
-        //    content-type 不是文本就静默跳过——探针脚本没写
-        //    binary-body-mode 也能跑，console.log 会进隧道日志。
+        //    （如 youtubei protobuf）时自动按 binary 模式执行。
         for module in config.modules {
             for script in module.scripts
             where script.type == "http-response" && !script.binaryBody
@@ -528,19 +677,18 @@ final class MITMProxy: @unchecked Sendable {
                         "[mitm] 响应脚本 \(script.name) 跳过：响应体 \(body.count)B 超过 4MB 上限")
                     continue
                 }
-                if let text = String(data: body, encoding: .utf8),
-                   body.count <= 2 * 1024 * 1024 {
+                if !binaryContentType, body.count <= 2 * 1024 * 1024,
+                   let text = String(data: body, encoding: .utf8) {
                     TunnelLog.logDeduped(
                         key: "resp-script-hit|\(script.name)",
                         "[mitm] 响应脚本 \(script.name) 命中 content-type=\(contentType) \(body.count)B binary=false")
-                    if let scripted = ScriptRunner.run(
+                    if let outcome = ScriptRunner.run(
                         script: script, url: url,
+                        requestMethod: requestMethod,
+                        requestHeaders: requestHeaders,
                         status: response.statusCode,
                         headers: response.headers, body: text) {
-                        if scripted != text {
-                            body = Data(scripted.utf8)
-                            applied.append("\(module.name) script \(script.name)")
-                        }
+                        applyScriptOutcome(outcome, moduleName: module.name, scriptName: script.name)
                     } else {
                         TunnelLog.log("[mitm] 脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
                     }
@@ -548,14 +696,13 @@ final class MITMProxy: @unchecked Sendable {
                     TunnelLog.logDeduped(
                         key: "resp-script-hit|\(script.name)",
                         "[mitm] 响应脚本 \(script.name) 命中 content-type=\(contentType) \(body.count)B binary=auto（二进制响应自动按 binary 执行）")
-                    if let scripted = ScriptRunner.runBinary(
+                    if let outcome = ScriptRunner.runBinary(
                         script: script, url: url,
+                        requestMethod: requestMethod,
+                        requestHeaders: requestHeaders,
                         status: response.statusCode,
                         headers: response.headers, body: body) {
-                        if scripted != body {
-                            body = scripted
-                            applied.append("\(module.name) script \(script.name)")
-                        }
+                        applyScriptOutcome(outcome, moduleName: module.name, scriptName: script.name)
                     } else {
                         TunnelLog.log("[mitm] 脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
                     }
@@ -583,81 +730,48 @@ final class MITMProxy: @unchecked Sendable {
 
     /// 顶层 protobuf 字段直方图（字段号:次数/总字节），供 AI 判断广告字段位置。
     static func protobufFieldHistogram(_ data: Data) -> String {
-        var stats: [Int: (count: Int, bytes: Int)] = [:]
-        var index = data.startIndex
-        func readVarint() -> UInt64? {
-            var result: UInt64 = 0
-            var shift: UInt64 = 0
-            while index < data.endIndex {
-                let byte = data[index]
-                index = data.index(after: index)
-                result |= UInt64(byte & 0x7F) << shift
-                if byte & 0x80 == 0 { return result }
-                shift += 7
-                if shift > 63 { return nil }
-            }
-            return nil
-        }
-        var guardCount = 0
-        while index < data.endIndex, guardCount < 100_000 {
-            guardCount += 1
-            let fieldStart = index
-            guard let tag = readVarint(), tag > 0 else { break }
-            let field = Int(tag >> 3)
-            let wire = Int(tag & 0x07)
-            switch wire {
-            case 0:
-                guard readVarint() != nil else { return histogramText(stats) }
-            case 1:
-                guard data.distance(from: index, to: data.endIndex) >= 8 else {
-                    return histogramText(stats)
-                }
-                index = data.index(index, offsetBy: 8)
-            case 2:
-                guard let length = readVarint(),
-                      length <= UInt64(data.distance(from: index, to: data.endIndex))
-                else { return histogramText(stats) }
-                index = data.index(index, offsetBy: Int(length))
-            case 5:
-                guard data.distance(from: index, to: data.endIndex) >= 4 else {
-                    return histogramText(stats)
-                }
-                index = data.index(index, offsetBy: 4)
-            default:
-                return histogramText(stats)
-            }
-            let size = data.distance(from: fieldStart, to: index)
-            var entry = stats[field] ?? (0, 0)
-            entry.count += 1
-            entry.bytes += size
-            stats[field] = entry
-        }
-        return histogramText(stats)
-    }
-
-    private static func histogramText(_ stats: [Int: (count: Int, bytes: Int)]) -> String {
-        stats.keys.sorted().prefix(40)
-            .map { "\($0):x\(stats[$0]!.count)/\(stats[$0]!.bytes)B" }
-            .joined(separator: ",")
+        CaptureSample.protobufFieldHistogram(data)
     }
 
     // MARK: 叶子证书
 
+    /// 若 host 命中通配 MITM 规则（如 *.googlevideo.com），统一签一张通配叶子证书复用，
+    /// 避免数百个 CDN 子域名塞爆 Keychain 与 identityCache。
+    private func certSubject(for host: String) -> String {
+        let lower = host.lowercased()
+        let parts = lower.split(separator: ".")
+        if parts.count >= 3 {
+            let parent = parts.dropFirst().joined(separator: ".")
+            let wildcard = "*.\(parent)"
+            if mitmHostnames.contains(where: { $0.lowercased() == wildcard }) {
+                return wildcard
+            }
+        }
+        return lower
+    }
+
     private func leafIdentity(for host: String) -> SecIdentity? {
+        let subject = certSubject(for: host)
         identityLock.lock()
-        if let cached = identityCache[host] {
-            identityLock.unlock()
+        defer { identityLock.unlock() }
+        if let cached = identityCache[subject] {
             return cached
         }
-        identityLock.unlock()
-        guard let leaf = CertificateFactory.makeLeaf(host: host, ca: config.ca),
+        if sharedLeafKeyPair == nil {
+            sharedLeafKeyPair = CertificateFactory.generateECKeyPair()
+        }
+        guard let leaf = CertificateFactory.makeLeaf(
+            host: subject, ca: config.ca, sharedKeyPair: sharedLeafKeyPair),
               let identity = CertificateFactory.identity(
                 certificateDER: leaf.certificateDER,
                 privateKey: leaf.privateKey,
-                label: "mengyu-mitm-\(host)") else { return nil }
-        identityLock.lock()
-        identityCache[host] = identity
-        identityLock.unlock()
+                label: "mengyu-mitm-\(subject)") else { return nil }
+        if identityCache.count >= Self.maxCachedIdentities, let oldest = identityOrder.first {
+            identityOrder.removeFirst()
+            identityCache.removeValue(forKey: oldest)
+        }
+        identityCache[subject] = identity
+        identityOrder.append(subject)
         return identity
     }
 
@@ -693,12 +807,16 @@ final class MITMProxy: @unchecked Sendable {
                     let n = recv(from, &buffer, buffer.count, 0)
                     if n <= 0 { break }
                     var sent = 0
-                    while sent < n {
-                        let m = send(to, Array(buffer[sent..<n]), n - sent, 0)
-                        if m <= 0 { break }
-                        sent += m
+                    let ok = buffer.withUnsafeBytes { raw -> Bool in
+                        guard let base = raw.baseAddress else { return false }
+                        while sent < n {
+                            let m = send(to, base.advanced(by: sent), n - sent, 0)
+                            if m <= 0 { return false }
+                            sent += m
+                        }
+                        return true
                     }
-                    if sent < n { break }
+                    if !ok { break }
                 }
                 shutdown(to, SHUT_WR)
                 group.leave()
@@ -769,7 +887,7 @@ struct HTTPMessage {
         return message
     }
 
-    func serialized(body: Data) -> Data {
+    func serialized(body: Data, isResponse: Bool = false) -> Data {
         var out = startLine + "\r\n"
         var hasLength = false
         for header in headers {
@@ -777,11 +895,15 @@ struct HTTPMessage {
             if header.name.lowercased() == "transfer-encoding" { continue }
             out += "\(header.name): \(header.value)\r\n"
         }
-        if !hasLength && !body.isEmpty {
+        let noBodyStatus = isResponse && ((100...199).contains(statusCode) || statusCode == 204 || statusCode == 304)
+        if !hasLength && !noBodyStatus && (isResponse || !body.isEmpty) {
             out += "Content-Length: \(body.count)\r\n"
         }
         out += "\r\n"
-        return Data(out.utf8) + body
+        var result = Data(capacity: out.utf8.count + body.count)
+        result.append(contentsOf: out.utf8)
+        result.append(body)
+        return result
     }
 
     static func simpleResponse(status: Int, body: Data, contentType: String = "text/plain") -> Data {
@@ -807,11 +929,11 @@ extension ByteReader {
             if let range = buffered.range(of: delimiter) {
                 let head = buffered[..<range.lowerBound]
                 buffered = Data(buffered[range.upperBound...])
-                return String(data: head, encoding: .utf8)
+                return String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1)
             }
             if buffered.count > 64 * 1024 { return nil }
             if !readMore() {
-                return buffered.isEmpty ? nil : String(data: buffered, encoding: .utf8)
+                return buffered.isEmpty ? nil : (String(data: buffered, encoding: .utf8) ?? String(data: buffered, encoding: .isoLatin1))
             }
         }
     }
@@ -832,39 +954,67 @@ extension ByteReader {
             if let range = buffered.range(of: delimiter) {
                 let line = buffered[..<range.lowerBound]
                 buffered = Data(buffered[range.upperBound...])
-                return String(data: line, encoding: .utf8)
+                return String(data: line, encoding: .utf8) ?? String(data: line, encoding: .isoLatin1)
             }
             if !readMore() { return nil }
         }
     }
 
-    func readBody(headers: [(name: String, value: String)]) -> Data {
+    func readBody(headers: [(name: String, value: String)], isRequest: Bool = false) -> Data {
         let dict = Dictionary(headers.map { ($0.name.lowercased(), $0.value) },
                               uniquingKeysWith: { first, _ in first })
+        let maxBodyBytes = 8 * 1024 * 1024
         if (dict["transfer-encoding"] ?? "").lowercased().contains("chunked") {
             var body = Data()
-            while let line = readLine(),
-                  let size = Int(line.trimmingCharacters(in: .whitespaces), radix: 16) {
+            while let rawLine = readLine() {
+                let sizeToken = rawLine.split(separator: ";", maxSplits: 1).first
+                    .map(String.init) ?? rawLine
+                guard let size = Int(sizeToken.trimmingCharacters(in: .whitespaces), radix: 16),
+                      size >= 0 else { break }
                 if size == 0 {
-                    _ = readLine()
+                    // 消费可选 trailer 直到空行
+                    while let trailer = readLine(), !trailer.isEmpty {}
                     break
                 }
-                body.append(readExact(size))
-                _ = readExact(2)
-                if body.count > 8 * 1024 * 1024 { break }
+                let chunk = readExact(size)
+                if body.count < maxBodyBytes {
+                    let allow = min(chunk.count, maxBodyBytes - body.count)
+                    body.append(chunk.prefix(allow))
+                }
+                _ = readExact(2) // CRLF
+                if chunk.count < size { break }
             }
             return body
         }
-        if let lengthText = dict["content-length"], let length = Int(lengthText) {
-            return readExact(min(length, 8 * 1024 * 1024))
+        if let lengthText = dict["content-length"]?.trimmingCharacters(in: .whitespaces),
+           let length = Int(lengthText), length >= 0 {
+            if length == 0 { return Data() }
+            if length <= maxBodyBytes {
+                return readExact(length)
+            }
+            let captured = readExact(maxBodyBytes)
+            // 消费剩余字节防止 keep-alive 流错位
+            var remaining = length - captured.count
+            while remaining > 0 {
+                let skip = readExact(min(remaining, 32 * 1024))
+                if skip.isEmpty { break }
+                remaining -= skip.count
+            }
+            return captured
         }
-        // 无长度：读到连接关闭（上游已要求 Connection: close）
+        // RFC 9112：HTTP 请求无 Content-Length 且无 Transfer-Encoding 时，消息体长度为 0，严禁读到 EOF！
+        if isRequest {
+            return Data()
+        }
+        // 响应无长度：读到连接关闭
         var body = buffered
         buffered = Data()
         while readMore() {
-            body.append(buffered)
+            if body.count < maxBodyBytes {
+                body.append(buffered.prefix(maxBodyBytes - body.count))
+            }
             buffered = Data()
-            if body.count > 8 * 1024 * 1024 { break }
+            if body.count >= maxBodyBytes { break }
         }
         return body
     }
@@ -933,6 +1083,8 @@ func stSSLWrite(_ ctx: SSLContextRef, _ data: UnsafeRawPointer, _ length: Int, _
 @_silgen_name("SSLClose")
 @discardableResult
 func stSSLClose(_ ctx: SSLContextRef) -> OSStatus
+@_silgen_name("CFRelease")
+func stCFRelease(_ cf: UnsafeRawPointer)
 
 private let errSSLWouldBlock: OSStatus = -9843
 private let errSSLClosed: OSStatus = -9806
@@ -948,6 +1100,14 @@ final class TLSConnection: @unchecked Sendable {
     init(fd: Int32, isServer: Bool) {
         self.fd = fd
         self.isServer = isServer
+    }
+
+    deinit {
+        if let context {
+            stSSLClose(context)
+            stCFRelease(context)
+            self.context = nil
+        }
     }
 
     func startServer(identity: SecIdentity, chain: SecCertificate? = nil) -> Bool {
@@ -1029,10 +1189,21 @@ final class TLSConnection: @unchecked Sendable {
     func read(max: Int) -> Data? {
         guard let context else { return nil }
         var buffer = [UInt8](repeating: 0, count: max)
-        var processed = 0
-        _ = stSSLRead(context, &buffer, max, &processed)
-        if processed > 0 {
-            return Data(buffer[..<processed])
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline {
+            var processed = 0
+            let status = stSSLRead(context, &buffer, max, &processed)
+            if processed > 0 {
+                return Data(buffer[..<processed])
+            }
+            if status == errSSLWouldBlock {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let rc = poll(&pfd, 1, 1000)
+                if rc < 0 && errno != EINTR { return nil }
+                if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 { return nil }
+                continue
+            }
+            return nil
         }
         return nil
     }
@@ -1040,19 +1211,22 @@ final class TLSConnection: @unchecked Sendable {
     @discardableResult
     func write(_ data: Data) -> Bool {
         guard let context else { return false }
+        if data.isEmpty { return true }
         var sent = 0
         while sent < data.count {
             var processed = 0
             let status = data.withUnsafeBytes { raw -> OSStatus in
-                stSSLWrite(context, raw.baseAddress!.advanced(by: sent),
-                           data.count - sent, &processed)
+                guard let base = raw.baseAddress else { return errSecSuccess }
+                return stSSLWrite(context, base.advanced(by: sent),
+                                  data.count - sent, &processed)
             }
             if processed > 0 { sent += processed }
             if status != errSecSuccess && status != errSSLWouldBlock {
                 return sent == data.count
             }
             if processed == 0 && status == errSSLWouldBlock {
-                usleep(10_000)
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&pfd, 1, 100)
             }
         }
         return true
@@ -1061,6 +1235,7 @@ final class TLSConnection: @unchecked Sendable {
     func close() {
         if let context {
             stSSLClose(context)
+            stCFRelease(context)
             self.context = nil
         }
         retainedSelf?.release()
@@ -1069,7 +1244,7 @@ final class TLSConnection: @unchecked Sendable {
 }
 
 
-// MARK: - 上游 HTTPS（URLSession + mihomo CONNECT 代理）
+// MARK: - 上游 HTTPS（复用 URLSession 池 + mihomo CONNECT 代理，支持流式透传与受限缓冲）
 
 enum UpstreamFetcher {
     struct Result {
@@ -1077,26 +1252,113 @@ enum UpstreamFetcher {
         var body: Data
     }
 
-    private final class Delegate: NSObject, URLSessionDataDelegate {
-        var data = Data()
+    struct StreamOutcome {
+        var succeeded: Bool
+        var headersSent: Bool
+    }
+
+    private final class TaskState {
+        let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var finished = false
         var response: HTTPURLResponse?
         var error: Error?
-        let semaphore = DispatchSemaphore(value: 0)
-        private var finished = false
+        // 缓冲模式（命中脚本/Body 改写，上限 4 MiB 对齐脚本上限）
+        var buffer = Data()
+        let bufferCap: Int
+        // 流式透传模式（未命中脚本：直接把分片写回客户端 TLS，绝不整包进内存）
+        let isStreaming: Bool
+        var headersSent = false
+        var streamWriteFailed = false
+        let onResponse: ((HTTPURLResponse) -> Bool)?
+        let onChunk: ((Data) -> Bool)?
+        let onFinish: ((HTTPURLResponse) -> Bool)?
+
+        init(bufferCap: Int = 4 * 1024 * 1024) {
+            self.bufferCap = bufferCap
+            self.isStreaming = false
+            self.onResponse = nil
+            self.onChunk = nil
+            self.onFinish = nil
+        }
+
+        init(
+            onResponse: @escaping (HTTPURLResponse) -> Bool,
+            onChunk: @escaping (Data) -> Bool,
+            onFinish: @escaping (HTTPURLResponse) -> Bool
+        ) {
+            self.bufferCap = 0
+            self.isStreaming = true
+            self.onResponse = onResponse
+            self.onChunk = onChunk
+            self.onFinish = onFinish
+        }
+
+        func finish(error: Error?) {
+            lock.lock()
+            if !finished {
+                finished = true
+                self.error = error
+                semaphore.signal()
+            }
+            lock.unlock()
+        }
+    }
+
+    private final class MultiplexDelegate: NSObject, URLSessionDataDelegate {
         private let lock = NSLock()
-        let cap = 16 * 1024 * 1024
+        private var states: [Int: TaskState] = [:]
+
+        func register(_ state: TaskState, for taskID: Int) {
+            lock.lock()
+            states[taskID] = state
+            lock.unlock()
+        }
+
+        private func state(for taskID: Int) -> TaskState? {
+            lock.lock()
+            defer { lock.unlock() }
+            return states[taskID]
+        }
+
+        func remove(for taskID: Int) -> TaskState? {
+            lock.lock()
+            defer { lock.unlock() }
+            return states.removeValue(forKey: taskID)
+        }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive response: URLResponse,
                         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-            self.response = response as? HTTPURLResponse
+            guard let state = state(for: dataTask.taskIdentifier) else {
+                completionHandler(.cancel)
+                return
+            }
+            let http = response as? HTTPURLResponse
+            state.response = http
+            if state.isStreaming, let http, let onResponse = state.onResponse {
+                let ok = onResponse(http)
+                state.headersSent = ok
+                if !ok {
+                    state.streamWriteFailed = true
+                    completionHandler(.cancel)
+                    return
+                }
+            }
             completionHandler(.allow)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive data: Data) {
-            if self.data.count < cap {
-                self.data.append(data.prefix(cap - self.data.count))
+            guard let state = state(for: dataTask.taskIdentifier) else { return }
+            if state.isStreaming {
+                guard !state.streamWriteFailed, let onChunk = state.onChunk else { return }
+                if !onChunk(data) {
+                    state.streamWriteFailed = true
+                    dataTask.cancel()
+                }
+            } else if state.buffer.count < state.bufferCap {
+                state.buffer.append(data.prefix(state.bufferCap - state.buffer.count))
             }
         }
 
@@ -1110,17 +1372,99 @@ enum UpstreamFetcher {
 
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         didCompleteWithError error: Error?) {
-            lock.lock()
-            if !finished {
-                finished = true
-                self.error = error
-                semaphore.signal()
+            guard let state = remove(for: task.taskIdentifier) else { return }
+            if state.isStreaming, error == nil, !state.streamWriteFailed,
+               let http = state.response, let onFinish = state.onFinish {
+                if !onFinish(http) {
+                    state.streamWriteFailed = true
+                }
             }
-            lock.unlock()
+            state.finish(error: error)
         }
     }
 
-    /// 上游失败自动重试一次再报失败，日志带重试次数与最终结果。
+    private struct PoolEntry {
+        let session: URLSession
+        let delegate: MultiplexDelegate
+    }
+
+    private static let poolLock = NSLock()
+    private static var pool: [Int: PoolEntry] = [:]
+
+    private static func sharedSession(for proxyPort: Int) -> PoolEntry? {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        if let existing = pool[proxyPort] { return existing }
+        guard let port = NWEndpoint.Port(rawValue: UInt16(proxyPort)) else { return nil }
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
+        var proxy = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+        proxy.allowFailover = false
+        let config = URLSessionConfiguration.ephemeral
+        config.proxyConfigurations = [proxy]
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 120
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 6
+        let delegate = MultiplexDelegate()
+        let queue = OperationQueue()
+        queue.name = "mengyu.mitm.upstream.\(proxyPort)"
+        queue.maxConcurrentOperationCount = 4
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
+        let entry = PoolEntry(session: session, delegate: delegate)
+        pool[proxyPort] = entry
+        return entry
+    }
+
+    private static func makeRequest(
+        target: URL, method: String,
+        headers: [(name: String, value: String)], body: Data
+    ) -> URLRequest {
+        var request = URLRequest(url: target)
+        request.httpMethod = method
+        request.timeoutInterval = 30
+        for header in headers {
+            request.setValue(header.value, forHTTPHeaderField: header.name)
+        }
+        let upper = method.uppercased()
+        if !body.isEmpty && upper != "GET" && upper != "HEAD" {
+            request.httpBody = body
+        }
+        return request
+    }
+
+    /// 流式透传（用于未命中任何响应脚本/Body 改写的请求，如 videoplayback 视频分片）。
+    static func stream(
+        url: String, method: String,
+        headers: [(name: String, value: String)],
+        body: Data, proxyPort: Int,
+        onResponse: @escaping (HTTPURLResponse) -> Bool,
+        onChunk: @escaping (Data) -> Bool,
+        onFinish: @escaping (HTTPURLResponse) -> Bool
+    ) -> StreamOutcome {
+        guard let target = URL(string: url),
+              let entry = sharedSession(for: proxyPort) else {
+            return StreamOutcome(succeeded: false, headersSent: false)
+        }
+        let request = makeRequest(target: target, method: method, headers: headers, body: body)
+        let state = TaskState(onResponse: onResponse, onChunk: onChunk, onFinish: onFinish)
+        let task = entry.session.dataTask(with: request)
+        entry.delegate.register(state, for: task.taskIdentifier)
+        task.resume()
+        let wait = state.semaphore.wait(timeout: .now() + 125)
+        if wait == .timedOut {
+            task.cancel()
+            _ = entry.delegate.remove(for: task.taskIdentifier)
+            return StreamOutcome(succeeded: false, headersSent: state.headersSent)
+        }
+        let ok = state.error == nil && !state.streamWriteFailed && state.response != nil
+        return StreamOutcome(succeeded: ok, headersSent: state.headersSent)
+    }
+
+    /// 上游失败自动重试一次再报失败，日志带重试次数与最终结果（用于命中响应改写/脚本的请求）。
     static func fetch(url: String, method: String,
                       headers: [(name: String, value: String)],
                       body: Data, proxyPort: Int) -> Result? {
@@ -1149,77 +1493,59 @@ enum UpstreamFetcher {
                       headers: [(name: String, value: String)],
                       body: Data, proxyPort: Int, attempt: Int) -> Result? {
         guard let target = URL(string: url),
-              let port = NWEndpoint.Port(rawValue: UInt16(proxyPort)) else {
+              let entry = sharedSession(for: proxyPort) else {
             TunnelLog.log("[mitm] 上游 URL 无效")
             return nil
         }
-        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
-        var proxy = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
-        proxy.allowFailover = false
-        let config = URLSessionConfiguration.ephemeral
-        config.proxyConfigurations = [proxy]
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.waitsForConnectivity = false
-
-        var request = URLRequest(url: target)
-        request.httpMethod = method
-        request.timeoutInterval = 30
-        for header in headers {
-            request.setValue(header.value, forHTTPHeaderField: header.name)
-        }
-        if !body.isEmpty {
-            request.httpBody = body
-        }
-        let delegate = Delegate()
-        let session = URLSession(configuration: config, delegate: delegate,
-                                 delegateQueue: nil)
-        let task = session.dataTask(with: request)
+        let request = makeRequest(target: target, method: method, headers: headers, body: body)
+        let state = TaskState(bufferCap: 4 * 1024 * 1024)
+        let task = entry.session.dataTask(with: request)
+        entry.delegate.register(state, for: task.taskIdentifier)
         task.resume()
-        let wait = delegate.semaphore.wait(timeout: .now() + 65)
+        let wait = state.semaphore.wait(timeout: .now() + 65)
         if wait == .timedOut {
             task.cancel()
-            session.invalidateAndCancel()
+            _ = entry.delegate.remove(for: task.taskIdentifier)
             TunnelLog.log("[mitm] 上游 HTTPS 超时 host=\(target.host ?? "?")")
             return nil
         }
-        session.finishTasksAndInvalidate()
-        if let error = delegate.error {
+        if let error = state.error {
             let nsError = error as NSError
             TunnelLog.log("[mitm] 上游 HTTPS 失败 host=\(target.host ?? "?") domain=\(nsError.domain) code=\(nsError.code)")
             return nil
         }
-        guard let http = delegate.response else {
+        guard let http = state.response else {
             TunnelLog.log("[mitm] 上游 HTTPS 无响应 host=\(target.host ?? "?")")
             return nil
         }
         var message = HTTPMessage(
-            startLine: "HTTP/1.1 \(http.statusCode) OK")
+            startLine: "HTTP/1.1 \(http.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: http.statusCode))")
         message.statusCode = http.statusCode
         for (name, value) in http.allHeaderFields {
             message.headers.append(
                 (name: String(describing: name),
                  value: String(describing: value)))
         }
-        return Result(message: message, body: delegate.data)
+        return Result(message: message, body: state.buffer)
     }
 }
 
 // MARK: - JS 脚本（Surge 子集：$request/$response/$done）
 
 enum ScriptRunner {
+    struct ResponseOutcome {
+        var body: Data?
+        var status: Int?
+        var headers: [(name: String, value: String)]?
+    }
+
     /// 脚本串行执行：130KB 级脚本 + JSContext 并发跑会把扩展内存
     /// 顶过系统 50MiB 上限被杀，表现为 VPN 老是断开（2027-01-02 真机）。
     private static let executionLock = NSLock()
 
-    /// 注入 console（回传隧道日志）、atob/btoa 与异常日志。
-    /// JSContext 默认没有 console，脚本里 console.log 会抛错或无声消失，
-    /// 探针脚本靠它回传——必须桥到 TunnelLog，AI 读日志才看得到。
+    /// 注入 console（回传隧道日志）、atob/btoa、TextEncoder/TextDecoder/URLSearchParams、延迟 setTimeout 与异常日志。
     private static func installEnvironment(
-        context: JSContext, scriptName: String
+        context: JSContext, scriptName: String, scriptType: String
     ) {
         context.exceptionHandler = { _, exception in
             TunnelLog.log("[mitm] 脚本 \(scriptName) 异常：\(exception?.toString() ?? "?")")
@@ -1229,6 +1555,8 @@ enum ScriptRunner {
         }
         context.setObject(nativeLog,
                           forKeyedSubscript: "__mengyuLog" as NSString)
+        context.setObject(scriptName, forKeyedSubscript: "__mengyuScriptName" as NSString)
+        context.setObject(scriptType, forKeyedSubscript: "__mengyuScriptType" as NSString)
         context.evaluateScript("""
         var console = {
           log: function() {
@@ -1268,9 +1596,6 @@ enum ScriptRunner {
           }
           return out;
         };
-        // JavaScriptCore 缺 TextEncoder/TextDecoder/URLSearchParams/setTimeout，
-        // 现成 Surge/Egern 脚本（如 youtube.single.response）会直接抛
-        // ReferenceError: Can't find variable: TextEncoder（2027-01-02 真机日志）。
         var TextEncoder = function() {};
         TextEncoder.prototype.encode = function(str) {
           str = String(str == null ? '' : str);
@@ -1352,19 +1677,38 @@ enum ScriptRunner {
             return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]);
           }).join('&');
         };
-        // 无 runloop：定时器同步执行，避免 ReferenceError 与 $done 悬空。
-        var setTimeout = function(fn) {
-          if (typeof fn === 'function') {
-            var args = Array.prototype.slice.call(arguments, 2);
+        // 延迟定时器：delay <= 0 立即执行；delay > 0 先排队，仅当脚本同步执行完未调 $done 时才补跑，
+        // 防止 `setTimeout(() => $done({}), 5000)` 这类超时保护提前短路同步脚本。
+        var __mengyuTimers = [];
+        var __mengyuNextTimerId = 1;
+        var setTimeout = function(fn, delay) {
+          var id = __mengyuNextTimerId++;
+          if (typeof fn !== 'function') return id;
+          var args = Array.prototype.slice.call(arguments, 2);
+          if (!delay || delay <= 0) {
             try { fn.apply(null, args); } catch (e) { console.error(String(e)); }
+          } else {
+            __mengyuTimers.push({ id: id, fn: fn, args: args, cleared: false });
           }
-          return 0;
+          return id;
         };
-        var clearTimeout = function() {};
+        var clearTimeout = function(id) {
+          for (var i = 0; i < __mengyuTimers.length; i++) {
+            if (__mengyuTimers[i].id === id) __mengyuTimers[i].cleared = true;
+          }
+        };
         var setInterval = setTimeout;
         var clearInterval = clearTimeout;
+        var __mengyuFlushTimers = function() {
+          for (var i = 0; i < __mengyuTimers.length; i++) {
+            var t = __mengyuTimers[i];
+            if (!t.cleared) {
+              try { t.fn.apply(null, t.args); } catch (e) { console.error(String(e)); }
+            }
+          }
+        };
         var $environment = { 'surge-version': 'MengYu', 'surge-build': 'MengYu' };
-        var $script = { name: '', type: '' };
+        var $script = { name: __mengyuScriptName, type: __mengyuScriptType };
         var $persistentStore = {
           read: function() { return null; },
           write: function() { return true; }
@@ -1379,8 +1723,16 @@ enum ScriptRunner {
         """)
     }
 
-    /// Data 直达 JS Uint8Array（TypedArray C 接口），省掉
-    /// base64 字符串 + JS 逐字节解码的几份拷贝。
+    private static func cleanupContext(_ context: JSContext) {
+        context.exceptionHandler = nil
+        for key in ["$done", "__mengyuLog", "__mengyuLazyBase64",
+                    "__mengyuBodyBytes", "__mengyuDoneBody", "__mengyuBody",
+                    "__mengyuHeaders", "__mengyuReqHeaders"] {
+            context.setObject(nil, forKeyedSubscript: key as NSString)
+        }
+    }
+
+    /// Data 直达 JS Uint8Array（TypedArray C 接口），省掉 base64 与逐字节解码拷贝。
     private static func uint8ArrayValue(
         _ data: Data, context: JSContext
     ) -> JSValue? {
@@ -1404,50 +1756,116 @@ enum ScriptRunner {
         return JSValue(jsValueRef: object, in: context)
     }
 
+    /// 直接通过 JSC TypedArray C API 零 Base64 读取 JS Uint8Array / TypedArray / ArrayBuffer 字节。
+    private static func extractRawTypedBytes(_ value: JSValue, context: JSContext) -> Data? {
+        guard let ctxRef = context.jsGlobalContextRef,
+              let valRef = value.jsValueRef else { return nil }
+        var ex: JSValueRef?
+        let taType = JSValueGetTypedArrayType(ctxRef, valRef, &ex)
+        guard ex == nil, taType != kJSTypedArrayTypeNone else { return nil }
+        guard let objRef = JSValueToObject(ctxRef, valRef, &ex), ex == nil else { return nil }
+        if taType == kJSTypedArrayTypeArrayBuffer {
+            let len = JSObjectGetArrayBufferByteLength(ctxRef, objRef, &ex)
+            guard ex == nil, len >= 0 else { return nil }
+            if len == 0 { return Data() }
+            guard let ptr = JSObjectGetArrayBufferBytesPtr(ctxRef, objRef, &ex), ex == nil else { return nil }
+            return Data(bytes: ptr, count: len)
+        }
+        let byteLen = JSObjectGetTypedArrayByteLength(ctxRef, objRef, &ex)
+        guard ex == nil, byteLen >= 0 else { return nil }
+        if byteLen == 0 { return Data() }
+        let byteOffset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, &ex)
+        guard ex == nil, byteOffset >= 0,
+              let basePtr = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, &ex), ex == nil else { return nil }
+        return Data(bytes: basePtr.advanced(by: byteOffset), count: byteLen)
+    }
+
     /// $done 的 body 兼容四种写法：bodyBase64 字符串、body 字符串、
-    /// body Uint8Array/ArrayBuffer（Surge binary-body-mode 标准）、body 数组。
+    /// body Uint8Array/ArrayBuffer（Surge binary-body-mode 标准，直读内存零 Base64）、body 数组。
     private static func doneBodyData(
         _ value: JSValue?, context: JSContext,
-        originalBase64: String, textInput: Bool
+        originalBase64: () -> String,
+        bodyBase64WasAccessed: Bool,
+        textInput: Bool
     ) -> Data? {
         guard let value, value.isObject else { return nil }
-        if let b64 = value.objectForKeyedSubscript("bodyBase64"),
-           b64.isString, let text = b64.toString(),
-           // $done($response) 会带回原始 bodyBase64，只有被脚本改过才采用
-           text != originalBase64,
-           let decoded = Data(base64Encoded: text) {
-            return decoded
+        // 若脚本直接改写了 bodyBase64（不触发惰性 getter，仅检测对象自有字符串值变化）
+        if let hasOwnB64 = context.evaluateScript("(function(o){return o && Object.prototype.hasOwnProperty.call(o,'bodyBase64') && typeof o.bodyBase64==='string';})")?.call(withArguments: [value]),
+           hasOwnB64.toBool(),
+           let b64 = value.objectForKeyedSubscript("bodyBase64"),
+           b64.isString, let text = b64.toString() {
+            let orig = bodyBase64WasAccessed ? originalBase64() : nil
+            if orig == nil || text != orig, let decoded = Data(base64Encoded: text) {
+                return decoded
+            }
         }
         guard let body = value.objectForKeyedSubscript("body"),
               !body.isUndefined, !body.isNull else { return nil }
         if body.isString, let text = body.toString() {
             return textInput ? Data(text.utf8) : dataFromJSString(text)
         }
-        context.setObject(body,
-                          forKeyedSubscript: "__mengyuDoneBody" as NSString)
-        let result = context.evaluateScript("""
+        if let rawBytes = extractRawTypedBytes(body, context: context) {
+            return rawBytes
+        }
+        // 回退处理普通 JS Array / Array-like 对象：转为 Uint8Array 后走 C API 零 Base64 读取
+        context.setObject(body, forKeyedSubscript: "__mengyuDoneBody" as NSString)
+        if let converted = context.evaluateScript("""
         (function() {
           var b = __mengyuDoneBody;
-          var bytes = null;
-          if (b instanceof Uint8Array) bytes = b;
-          else if (typeof ArrayBuffer !== 'undefined' && b instanceof ArrayBuffer) {
-            bytes = new Uint8Array(b);
-          } else if (Array.isArray(b)) bytes = new Uint8Array(b);
-          else if (b && typeof b === 'object' && typeof b.length === 'number') {
-            bytes = new Uint8Array(b);
+          if (Array.isArray(b) || (b && typeof b === 'object' && typeof b.length === 'number')) {
+            return new Uint8Array(b);
           }
-          if (!bytes) return null;
-          var s = '';
-          for (var i = 0; i < bytes.length; i += 8192) {
-            s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
-          }
-          return btoa(s);
+          return null;
         })()
-        """)
-        guard let result, result.isString, let text = result.toString() else {
-            return nil
+        """), !converted.isNull, !converted.isUndefined {
+            return extractRawTypedBytes(converted, context: context)
         }
-        return Data(base64Encoded: text)
+        return nil
+    }
+
+    private static func parseResponsePayload(
+        _ rawDoneValue: JSValue?,
+        context: JSContext,
+        originalBase64: () -> String,
+        bodyBase64WasAccessed: Bool,
+        textInput: Bool
+    ) -> ResponseOutcome {
+        guard let rawDoneValue, rawDoneValue.isObject else {
+            return ResponseOutcome()
+        }
+        // 兼容 Egern / QX `$done({ response: { status, headers, body } })` 嵌套写法
+        let target: JSValue
+        if let nested = rawDoneValue.objectForKeyedSubscript("response"),
+           nested.isObject && !nested.isNull && !nested.isUndefined {
+            target = nested
+        } else {
+            target = rawDoneValue
+        }
+        var outcome = ResponseOutcome()
+        outcome.body = doneBodyData(
+            target, context: context,
+            originalBase64: originalBase64,
+            bodyBase64WasAccessed: bodyBase64WasAccessed,
+            textInput: textInput)
+        if let statusVal = target.objectForKeyedSubscript("status"),
+           !statusVal.isUndefined && !statusVal.isNull {
+            if statusVal.isNumber {
+                let code = Int(statusVal.toInt32())
+                if (100...599).contains(code) { outcome.status = code }
+            } else if statusVal.isString, let str = statusVal.toString() {
+                // 兼容 "HTTP/1.1 200 OK" 或 "200"
+                let parts = str.split(separator: " ")
+                if let code = parts.compactMap({ Int($0) }).first(where: { (100...599).contains($0) }) {
+                    outcome.status = code
+                }
+            }
+        }
+        if let headersVal = target.objectForKeyedSubscript("headers"),
+           headersVal.isObject && !headersVal.isNull && !headersVal.isUndefined,
+           let dict = headersVal.toDictionary() as? [String: Any] {
+            outcome.headers = dict.map { (name: $0.key, value: String(describing: $0.value)) }
+        }
+        return outcome
     }
 
     /// JS 二进制字符串（每字符一个字节）按 Latin-1 还原，避免 UTF-8 编码撑大。
@@ -1467,178 +1885,245 @@ enum ScriptRunner {
                    uniquingKeysWith: { first, _ in first })
     }
 
-    /// 文本响应脚本：$response.body 字符串 + bodyBase64；
-    /// $done({}) 或 $done() 表示保持原响应（成功，不是失败）。
+    /// 文本响应脚本：$response.body 字符串 + 惰性 bodyBase64；$request 传入真实请求头与方法。
     static func run(
-        script: ModuleScript, url: String, status: Int,
+        script: ModuleScript, url: String,
+        requestMethod: String = "GET",
+        requestHeaders: [(name: String, value: String)] = [],
+        status: Int,
         headers: [(name: String, value: String)], body: String
-    ) -> String? {
+    ) -> ResponseOutcome? {
         executionLock.lock()
         defer { executionLock.unlock() }
-        guard script.code.count <= 2_000_000,
-              let context = JSContext() else { return nil }
-        installEnvironment(context: context, scriptName: script.name)
-        var doneCalled = false
-        var doneValue: JSValue?
-        // JSValue 强引用 JSContext，而 context 又持有下面的 $done 闭包：
-        // 不清空就成环，每次执行都泄漏整个 JSContext（含脚本）。
-        defer { doneValue = nil }
-        let done: @convention(block) (JSValue?) -> Void = { value in
-            doneCalled = true
-            doneValue = value
+        return autoreleasepool {
+            guard script.code.count <= 2_000_000,
+                  let context = JSContext() else { return nil }
+            installEnvironment(context: context, scriptName: script.name, scriptType: script.type)
+            var doneCalled = false
+            var doneValue: JSValue?
+            var cachedBase64: String?
+            var b64Accessed = false
+            defer {
+                doneValue = nil
+                cleanupContext(context)
+            }
+            let done: @convention(block) (JSValue?) -> Void = { value in
+                doneCalled = true
+                doneValue = value
+            }
+            let lazyBase64: @convention(block) () -> String = {
+                b64Accessed = true
+                if let cachedBase64 { return cachedBase64 }
+                let encoded = Data(body.utf8).base64EncodedString()
+                cachedBase64 = encoded
+                return encoded
+            }
+            context.setObject(done, forKeyedSubscript: "$done" as NSString)
+            context.setObject(lazyBase64, forKeyedSubscript: "__mengyuLazyBase64" as NSString)
+            context.setObject(script.argument ?? "",
+                              forKeyedSubscript: "$argument" as NSString)
+            context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
+            context.setObject(requestMethod, forKeyedSubscript: "__mengyuReqMethod" as NSString)
+            context.setObject(headerDict(requestHeaders),
+                              forKeyedSubscript: "__mengyuReqHeaders" as NSString)
+            context.setObject(headerDict(headers),
+                              forKeyedSubscript: "__mengyuHeaders" as NSString)
+            context.setObject(body, forKeyedSubscript: "__mengyuBody" as NSString)
+            context.setObject(status,
+                              forKeyedSubscript: "__mengyuStatus" as NSString)
+            context.evaluateScript("""
+            var $request = { url: __mengyuURL, method: __mengyuReqMethod, headers: __mengyuReqHeaders };
+            var $response = { status: __mengyuStatus, headers: __mengyuHeaders, body: __mengyuBody };
+            Object.defineProperty($response, 'bodyBase64', {
+              configurable: true, enumerable: true,
+              get: function() { return __mengyuLazyBase64(); },
+              set: function(v) { Object.defineProperty(this, 'bodyBase64', { value: v, writable: true, enumerable: true, configurable: true }); }
+            });
+            """)
+            context.evaluateScript(script.code)
+            if !doneCalled {
+                context.evaluateScript("__mengyuFlushTimers();")
+            }
+            guard doneCalled else { return nil }
+            return parseResponsePayload(
+                doneValue, context: context,
+                originalBase64: { cachedBase64 ?? Data(body.utf8).base64EncodedString() },
+                bodyBase64WasAccessed: b64Accessed,
+                textInput: true)
         }
-        context.setObject(done, forKeyedSubscript: "$done" as NSString)
-        context.setObject(script.argument ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
-        context.setObject(headerDict(headers),
-                          forKeyedSubscript: "__mengyuHeaders" as NSString)
-        context.setObject(body, forKeyedSubscript: "__mengyuBody" as NSString)
-        context.setObject(Data(body.utf8).base64EncodedString(),
-                          forKeyedSubscript: "__mengyuBodyBase64" as NSString)
-        context.setObject(status,
-                          forKeyedSubscript: "__mengyuStatus" as NSString)
-        context.evaluateScript("""
-        var $request = { url: __mengyuURL, method: 'GET', headers: __mengyuHeaders };
-        var $response = {
-          status: __mengyuStatus, headers: __mengyuHeaders,
-          body: __mengyuBody, bodyBase64: __mengyuBodyBase64
-        };
-        """)
-        context.evaluateScript(script.code)
-        guard doneCalled else { return nil }
-        guard let data = doneBodyData(
-            doneValue, context: context,
-            originalBase64: Data(body.utf8).base64EncodedString(),
-            textInput: true) else {
-            return body
-        }
-        return String(data: data, encoding: .utf8) ?? body
     }
 
-    /// 二进制响应脚本（Surge binary-body-mode）：$response.body 是
-    /// Uint8Array，同时保留 bodyBase64；$done 可回 Uint8Array、
-    /// bodyBase64 或二进制字符串；$done({}) 保持原响应。
+    /// 二进制响应脚本（Surge binary-body-mode）：$response.body 为零 Base64 直达的 Uint8Array，
+    /// bodyBase64 仅在脚本真正读取时惰性计算；$request 传入真实请求头与方法。
     static func runBinary(
-        script: ModuleScript, url: String, status: Int,
+        script: ModuleScript, url: String,
+        requestMethod: String = "POST",
+        requestHeaders: [(name: String, value: String)] = [],
+        status: Int,
         headers: [(name: String, value: String)], body: Data
-    ) -> Data? {
+    ) -> ResponseOutcome? {
         executionLock.lock()
         defer { executionLock.unlock() }
-        guard script.code.count <= 2_000_000,
-              let context = JSContext() else { return nil }
-        installEnvironment(context: context, scriptName: script.name)
-        var doneCalled = false
-        var doneValue: JSValue?
-        // JSValue 强引用 JSContext，而 context 又持有下面的 $done 闭包：
-        // 不清空就成环，每次执行都泄漏整个 JSContext（含脚本）。
-        defer { doneValue = nil }
-        let done: @convention(block) (JSValue?) -> Void = { value in
-            doneCalled = true
-            doneValue = value
+        return autoreleasepool {
+            guard script.code.count <= 2_000_000,
+                  let context = JSContext() else { return nil }
+            installEnvironment(context: context, scriptName: script.name, scriptType: script.type)
+            var doneCalled = false
+            var doneValue: JSValue?
+            var cachedBase64: String?
+            var b64Accessed = false
+            defer {
+                doneValue = nil
+                cleanupContext(context)
+            }
+            let done: @convention(block) (JSValue?) -> Void = { value in
+                doneCalled = true
+                doneValue = value
+            }
+            let lazyBase64: @convention(block) () -> String = {
+                b64Accessed = true
+                if let cachedBase64 { return cachedBase64 }
+                let encoded = body.base64EncodedString()
+                cachedBase64 = encoded
+                return encoded
+            }
+            context.setObject(done, forKeyedSubscript: "$done" as NSString)
+            context.setObject(lazyBase64, forKeyedSubscript: "__mengyuLazyBase64" as NSString)
+            context.setObject(script.argument ?? "",
+                              forKeyedSubscript: "$argument" as NSString)
+            context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
+            context.setObject(requestMethod, forKeyedSubscript: "__mengyuReqMethod" as NSString)
+            context.setObject(headerDict(requestHeaders),
+                              forKeyedSubscript: "__mengyuReqHeaders" as NSString)
+            context.setObject(headerDict(headers),
+                              forKeyedSubscript: "__mengyuHeaders" as NSString)
+            context.setObject(status,
+                              forKeyedSubscript: "__mengyuStatus" as NSString)
+            if let bytes = Self.uint8ArrayValue(body, context: context) {
+                context.setObject(bytes,
+                                  forKeyedSubscript: "__mengyuBodyBytes" as NSString)
+            }
+            context.evaluateScript("""
+            var $request = { url: __mengyuURL, method: __mengyuReqMethod, headers: __mengyuReqHeaders };
+            var $response = {
+              status: __mengyuStatus, headers: __mengyuHeaders,
+              body: (typeof __mengyuBodyBytes !== 'undefined')
+                ? __mengyuBodyBytes
+                : __mengyuBytesFromBase64(__mengyuLazyBase64())
+            };
+            Object.defineProperty($response, 'bodyBase64', {
+              configurable: true, enumerable: true,
+              get: function() { return __mengyuLazyBase64(); },
+              set: function(v) { Object.defineProperty(this, 'bodyBase64', { value: v, writable: true, enumerable: true, configurable: true }); }
+            });
+            """)
+            context.evaluateScript(script.code)
+            if !doneCalled {
+                context.evaluateScript("__mengyuFlushTimers();")
+            }
+            guard doneCalled else { return nil }
+            return parseResponsePayload(
+                doneValue, context: context,
+                originalBase64: { cachedBase64 ?? body.base64EncodedString() },
+                bodyBase64WasAccessed: b64Accessed,
+                textInput: false)
         }
-        context.setObject(done, forKeyedSubscript: "$done" as NSString)
-        context.setObject(script.argument ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
-        context.setObject(headerDict(headers),
-                          forKeyedSubscript: "__mengyuHeaders" as NSString)
-        context.setObject(body.base64EncodedString(),
-                          forKeyedSubscript: "__mengyuBodyBase64" as NSString)
-        context.setObject(status,
-                          forKeyedSubscript: "__mengyuStatus" as NSString)
-        if let bytes = Self.uint8ArrayValue(body, context: context) {
-            context.setObject(bytes,
-                              forKeyedSubscript: "__mengyuBodyBytes" as NSString)
-        }
-        context.evaluateScript("""
-        var $request = { url: __mengyuURL, method: 'POST', headers: __mengyuHeaders };
-        var $response = {
-          status: __mengyuStatus, headers: __mengyuHeaders,
-          bodyBase64: __mengyuBodyBase64,
-          body: (typeof __mengyuBodyBytes !== 'undefined')
-            ? __mengyuBodyBytes
-            : __mengyuBytesFromBase64(__mengyuBodyBase64)
-        };
-        """)
-        context.evaluateScript(script.code)
-        guard doneCalled else { return nil }
-        return doneBodyData(
-            doneValue, context: context,
-            originalBase64: body.base64EncodedString(),
-            textInput: false) ?? body
     }
 
     /// http-request 脚本：$request{url,method,headers,body,bodyBase64} 进，
-    /// $done({url,headers,body,bodyBase64}) 出；未给的字段保持原样。
+    /// $done({url,headers,body,bodyBase64}) 出；二进制请求直达 Uint8Array 零 Base64。
     static func runRequest(
         script: ModuleScript, url: String, method: String,
         headers: [(name: String, value: String)], body: Data
     ) -> (url: String, headers: [(name: String, value: String)], body: Data)? {
         executionLock.lock()
         defer { executionLock.unlock() }
-        guard script.code.count <= 2_000_000,
-              let context = JSContext() else { return nil }
-        installEnvironment(context: context, scriptName: script.name)
-        var doneCalled = false
-        var doneValue: JSValue?
-        // JSValue 强引用 JSContext，而 context 又持有下面的 $done 闭包：
-        // 不清空就成环，每次执行都泄漏整个 JSContext（含脚本）。
-        defer { doneValue = nil }
-        let done: @convention(block) (JSValue?) -> Void = { value in
-            doneCalled = true
-            doneValue = value
-        }
-        context.setObject(done, forKeyedSubscript: "$done" as NSString)
-        context.setObject(script.argument ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
-        context.setObject(method,
-                          forKeyedSubscript: "__mengyuMethod" as NSString)
-        context.setObject(headerDict(headers),
-                          forKeyedSubscript: "__mengyuHeaders" as NSString)
-        context.setObject(body.base64EncodedString(),
-                          forKeyedSubscript: "__mengyuBodyBase64" as NSString)
-        let textBody = script.binaryBody
-            ? nil : String(data: body, encoding: .utf8)
-        if let text = textBody {
-            context.setObject(text,
-                              forKeyedSubscript: "__mengyuBody" as NSString)
-        }
-        context.evaluateScript("""
-        var $request = {
-          url: __mengyuURL, method: __mengyuMethod, headers: __mengyuHeaders,
-          bodyBase64: __mengyuBodyBase64,
-          body: (typeof __mengyuBody !== 'undefined')
-            ? __mengyuBody
-            : __mengyuBytesFromBase64(__mengyuBodyBase64)
-        };
-        """)
-        context.evaluateScript(script.code)
-        guard doneCalled else { return nil }
-        var resultURL = url
-        var resultHeaders = headers
-        var resultBody = body
-        if let value = doneValue, value.isObject {
-            if let urlValue = value.objectForKeyedSubscript("url"),
-               urlValue.isString, let text = urlValue.toString(),
-               !text.isEmpty {
-                resultURL = text
+        return autoreleasepool {
+            guard script.code.count <= 2_000_000,
+                  let context = JSContext() else { return nil }
+            installEnvironment(context: context, scriptName: script.name, scriptType: script.type)
+            var doneCalled = false
+            var doneValue: JSValue?
+            var cachedBase64: String?
+            var b64Accessed = false
+            defer {
+                doneValue = nil
+                cleanupContext(context)
             }
-            if let headersValue = value.objectForKeyedSubscript("headers"),
-               headersValue.isObject,
-               let dict = headersValue.toDictionary() as? [String: Any] {
-                resultHeaders = dict.map {
-                    (name: $0.key, value: String(describing: $0.value))
+            let done: @convention(block) (JSValue?) -> Void = { value in
+                doneCalled = true
+                doneValue = value
+            }
+            let lazyBase64: @convention(block) () -> String = {
+                b64Accessed = true
+                if let cachedBase64 { return cachedBase64 }
+                let encoded = body.base64EncodedString()
+                cachedBase64 = encoded
+                return encoded
+            }
+            context.setObject(done, forKeyedSubscript: "$done" as NSString)
+            context.setObject(lazyBase64, forKeyedSubscript: "__mengyuLazyBase64" as NSString)
+            context.setObject(script.argument ?? "",
+                              forKeyedSubscript: "$argument" as NSString)
+            context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
+            context.setObject(method,
+                              forKeyedSubscript: "__mengyuMethod" as NSString)
+            context.setObject(headerDict(headers),
+                              forKeyedSubscript: "__mengyuHeaders" as NSString)
+            let textBody = script.binaryBody
+                ? nil : String(data: body, encoding: .utf8)
+            if let text = textBody {
+                context.setObject(text,
+                                  forKeyedSubscript: "__mengyuBody" as NSString)
+            } else if let bytes = Self.uint8ArrayValue(body, context: context) {
+                context.setObject(bytes,
+                                  forKeyedSubscript: "__mengyuBodyBytes" as NSString)
+            }
+            context.evaluateScript("""
+            var $request = {
+              url: __mengyuURL, method: __mengyuMethod, headers: __mengyuHeaders,
+              body: (typeof __mengyuBody !== 'undefined')
+                ? __mengyuBody
+                : ((typeof __mengyuBodyBytes !== 'undefined')
+                    ? __mengyuBodyBytes
+                    : __mengyuBytesFromBase64(__mengyuLazyBase64()))
+            };
+            Object.defineProperty($request, 'bodyBase64', {
+              configurable: true, enumerable: true,
+              get: function() { return __mengyuLazyBase64(); },
+              set: function(v) { Object.defineProperty(this, 'bodyBase64', { value: v, writable: true, enumerable: true, configurable: true }); }
+            });
+            """)
+            context.evaluateScript(script.code)
+            if !doneCalled {
+                context.evaluateScript("__mengyuFlushTimers();")
+            }
+            guard doneCalled else { return nil }
+            var resultURL = url
+            var resultHeaders = headers
+            var resultBody = body
+            if let value = doneValue, value.isObject {
+                if let urlValue = value.objectForKeyedSubscript("url"),
+                   urlValue.isString, let text = urlValue.toString(),
+                   !text.isEmpty {
+                    resultURL = text
+                }
+                if let headersValue = value.objectForKeyedSubscript("headers"),
+                   headersValue.isObject && !headersValue.isNull && !headersValue.isUndefined,
+                   let dict = headersValue.toDictionary() as? [String: Any] {
+                    resultHeaders = dict.map {
+                        (name: $0.key, value: String(describing: $0.value))
+                    }
+                }
+                if let data = doneBodyData(
+                    value, context: context,
+                    originalBase64: { cachedBase64 ?? body.base64EncodedString() },
+                    bodyBase64WasAccessed: b64Accessed,
+                    textInput: textBody != nil) {
+                    resultBody = data
                 }
             }
-            if let data = doneBodyData(
-                value, context: context,
-                originalBase64: body.base64EncodedString(),
-                textInput: textBody != nil) {
-                resultBody = data
-            }
+            return (resultURL, resultHeaders, resultBody)
         }
-        return (resultURL, resultHeaders, resultBody)
     }
 }

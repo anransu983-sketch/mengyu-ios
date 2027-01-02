@@ -8,12 +8,22 @@ import Clash
 /// API 依据该仓 bind/clash/platform.go 与 Clash-Client ExtensionProvider 的真实调用方式。
 final class PlatformInterface: NSObject, ClashPlatformInterfaceProtocol {
     weak var provider: PacketTunnelProvider?
-    private let pathMonitor = NWPathMonitor()
+    private let monitorLock = NSLock()
+    private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "com.suanran.mengyu.path-monitor")
     private var interfaceListener: (any ClashInterfaceUpdateListenerProtocol)?
 
     init(provider: PacketTunnelProvider) {
         self.provider = provider
+    }
+
+    deinit {
+        monitorLock.lock()
+        let monitor = pathMonitor
+        pathMonitor = nil
+        interfaceListener = nil
+        monitorLock.unlock()
+        monitor?.cancel()
     }
 
     func writeLog(_ message: String?) {
@@ -50,11 +60,34 @@ final class PlatformInterface: NSObject, ClashPlatformInterfaceProtocol {
     func startDefaultInterfaceMonitor(
         _ listener: (any ClashInterfaceUpdateListenerProtocol)?
     ) throws {
+        let freshMonitor = NWPathMonitor()
+        monitorLock.lock()
+        let oldMonitor = pathMonitor
+        pathMonitor = freshMonitor
         interfaceListener = listener
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            guard let self, let listener = self.interfaceListener else { return }
-            let iface = path.availableInterfaces.first
-            listener.updateDefaultInterface(
+        monitorLock.unlock()
+        oldMonitor?.cancel()
+
+        freshMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.monitorLock.lock()
+            let currentListener = self.interfaceListener
+            self.monitorLock.unlock()
+            guard let currentListener else { return }
+            guard path.status == .satisfied else {
+                currentListener.updateDefaultInterface(
+                    "", interfaceIndex: 0,
+                    isExpensive: path.isExpensive,
+                    isConstrained: path.isConstrained,
+                    supportsIPv4: false,
+                    supportsIPv6: false
+                )
+                return
+            }
+            let iface = path.availableInterfaces.first(where: {
+                $0.type != .loopback && $0.type != .other
+            }) ?? path.availableInterfaces.first
+            currentListener.updateDefaultInterface(
                 iface?.name ?? "",
                 interfaceIndex: Int32(iface?.index ?? 0),
                 isExpensive: path.isExpensive,
@@ -63,14 +96,18 @@ final class PlatformInterface: NSObject, ClashPlatformInterfaceProtocol {
                 supportsIPv6: path.supportsIPv6
             )
         }
-        pathMonitor.start(queue: monitorQueue)
+        freshMonitor.start(queue: monitorQueue)
     }
 
     func closeDefaultInterfaceMonitor(
         _ listener: (any ClashInterfaceUpdateListenerProtocol)?
     ) throws {
+        monitorLock.lock()
         interfaceListener = nil
-        pathMonitor.cancel()
+        let oldMonitor = pathMonitor
+        pathMonitor = nil
+        monitorLock.unlock()
+        oldMonitor?.cancel()
     }
 
     func getInterfaces() throws -> any ClashNetworkInterfaceIteratorProtocol {
@@ -89,6 +126,24 @@ final class PlatformInterface: NSObject, ClashPlatformInterfaceProtocol {
         var addresses: [String]
     }
 
+    private static func prefixLength(fromNetmask mask: UnsafeMutablePointer<sockaddr>?, family: Int32) -> Int {
+        guard let mask else { return family == AF_INET ? 32 : 128 }
+        if family == AF_INET {
+            let sin = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let bits = UInt32(bigEndian: sin.sin_addr.s_addr)
+            return bits.nonzeroBitCount
+        }
+        if family == AF_INET6 {
+            var sin6 = mask.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            var total = 0
+            withUnsafeBytes(of: &sin6.sin6_addr) { raw in
+                for byte in raw { total += byte.nonzeroBitCount }
+            }
+            return total
+        }
+        return 0
+    }
+
     private static func enumerateInterfaces() -> [InterfaceRecord] {
         var records: [String: InterfaceRecord] = [:]
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -101,16 +156,30 @@ final class PlatformInterface: NSObject, ClashPlatformInterfaceProtocol {
             var record = records[name] ?? InterfaceRecord(
                 name: name,
                 index: Int32(if_nametoindex(entry.ifa_name)),
-                mtu: 0,
+                mtu: 1500,
                 flags: Int32(entry.ifa_flags),
                 addresses: []
             )
             if let addr = entry.ifa_addr {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
-                               &host, socklen_t(host.count),
-                               nil, 0, NI_NUMERICHOST) == 0 {
-                    record.addresses.append(String(cString: host))
+                let family = Int32(addr.pointee.sa_family)
+                if family == AF_LINK, let dataPtr = entry.ifa_data {
+                    let ifData = dataPtr.assumingMemoryBound(to: if_data.self).pointee
+                    if ifData.ifi_mtu > 0 {
+                        record.mtu = Int32(clamping: ifData.ifi_mtu)
+                    }
+                } else if family == AF_INET || family == AF_INET6 {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                                   &host, socklen_t(host.count),
+                                   nil, 0, NI_NUMERICHOST) == 0 {
+                        var ip = String(cString: host)
+                        // 去掉 IPv6 link-local 的 `%en0` 作用域后缀，确保 netip.ParsePrefix 可解析
+                        if let pct = ip.firstIndex(of: "%") {
+                            ip = String(ip[..<pct])
+                        }
+                        let prefix = prefixLength(fromNetmask: entry.ifa_netmask, family: family)
+                        record.addresses.append("\(ip)/\(prefix)")
+                    }
                 }
             }
             records[name] = record

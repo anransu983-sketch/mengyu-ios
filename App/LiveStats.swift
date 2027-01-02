@@ -71,6 +71,7 @@ final class LiveStatsStore: ObservableObject {
     private var prevDownTotal: Int64?
     private var prevUpTotal: Int64?
     private var seenConnBytes: [String: (up: Int64, down: Int64, direct: Bool)] = [:]
+    private var hasConnBaseline = false
     private var pathMonitor: NWPathMonitor?
     private let usageKey = "mengyu.usageDays.v1"
 
@@ -107,6 +108,9 @@ final class LiveStatsStore: ObservableObject {
             if let mem = try? await ClashAPIClient.fetchMemory(endpoint: endpoint) { memory = mem }
             if let p = try? await ClashAPIClient.fetchProxies(endpoint: endpoint) { proxies = p }
         }
+        if let cv {
+            connections = cv.connections
+        }
         if let tv {
             traffic = tv
             sampleSeq += 1
@@ -117,7 +121,6 @@ final class LiveStatsStore: ObservableObject {
             recordUsage(traffic: tv)
         }
         if let cv {
-            connections = cv.connections
             trackRequests(cv.connections)
         }
         if tv == nil && cv == nil {
@@ -132,18 +135,31 @@ final class LiveStatsStore: ObservableObject {
         let upDelta = StatsLogic.counterDelta(previous: prevUpTotal, current: tv.upTotal)
         prevDownTotal = tv.downTotal
         prevUpTotal = tv.upTotal
-        guard downDelta + upDelta > 0 else { return }
-        // 代理/直连占比按当前连接字节增量估算分配（真实连接链判定）
+        guard downDelta + upDelta > 0 else {
+            // 首轮无增量也先建立基线，避免把启动前已存在连接的累计字节算作增量
+            if !hasConnBaseline && !connections.isEmpty {
+                for conn in connections {
+                    let isDirect = conn.chains.contains("DIRECT") || conn.primaryOutbound == "DIRECT"
+                    seenConnBytes[conn.id] = (conn.upload, conn.download, isDirect)
+                }
+                hasConnBaseline = true
+            }
+            return
+        }
+        // 代理/直连占比按当前连接字节增量估算分配（真实连接链判定；建立基线后新出现连接计入首轮字节）
         var proxyDelta: Int64 = 0
         var directDelta: Int64 = 0
         for conn in connections {
             let prev = seenConnBytes[conn.id]
-            let dUp = StatsLogic.counterDelta(previous: prev?.up, current: conn.upload)
-            let dDown = StatsLogic.counterDelta(previous: prev?.down, current: conn.download)
+            let prevUp: Int64? = prev?.up ?? (hasConnBaseline ? 0 : nil)
+            let prevDown: Int64? = prev?.down ?? (hasConnBaseline ? 0 : nil)
+            let dUp = StatsLogic.counterDelta(previous: prevUp, current: conn.upload)
+            let dDown = StatsLogic.counterDelta(previous: prevDown, current: conn.download)
             let isDirect = conn.chains.contains("DIRECT") || conn.primaryOutbound == "DIRECT"
             if isDirect { directDelta += dUp + dDown } else { proxyDelta += dUp + dDown }
             seenConnBytes[conn.id] = (conn.upload, conn.download, isDirect)
         }
+        if !connections.isEmpty { hasConnBaseline = true }
         let now = Date()
         let key = StatsLogic.dayKey(for: now)
         var day = usageDays.first(where: { $0.dayKey == key }) ?? UsageDay(dayKey: key)
@@ -263,37 +279,48 @@ final class LiveStatsStore: ObservableObject {
     // MARK: 外部 IP（经当前出站查询，连接时即出口 IP）
 
     func refreshExternalIP() async {
-        var info = externalIP
-        info.error = nil
+        var info = ExternalIPInfo()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10
         let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
         var got = false
-        // 主源 JSON（地区/运营商/ASN）；非 JSON 响应也容错提取 IP，不报错文
-        if let (data, _) = try? await session.data(
-            from: URL(string: "https://ipapi.co/json/")!) {
+        func assignIP(_ ip: String) {
+            if ip.contains(":") {
+                info.ipv6 = ip
+            } else {
+                info.ipv4 = ip
+            }
+            got = true
+        }
+        // 主源 JSON（地区/运营商/ASN）；仅接受 HTTP 2xx 响应，非 JSON 也容错提取合法 IP
+        if let (data, resp) = try? await session.data(
+            from: URL(string: "https://ipapi.co/json/")!),
+           let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let ip = obj["ip"] as? String, !ip.isEmpty {
-                info.ipv4 = ip; got = true
+                assignIP(ip)
                 let city = obj["city"] as? String ?? ""
                 let country = obj["country_name"] as? String ?? ""
                 info.region = [country, city].filter { !$0.isEmpty }.joined(separator: " · ")
                 info.isp = obj["org"] as? String ?? ""
                 info.asn = obj["asn"] as? String ?? ""
             } else if let ip = StatsLogic.extractIP(from: data) {
-                info.ipv4 = ip; got = true
+                assignIP(ip)
             }
         }
-        // 兜底纯文本 IP
-        if !got, let (data, _) = try? await session.data(
+        // 兜底纯文本 IPv4
+        if info.ipv4.isEmpty, let (data, resp) = try? await session.data(
             from: URL(string: "https://api.ipify.org")!),
+           let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
            let ip = StatsLogic.extractIP(from: data) {
-            info.ipv4 = ip; got = true
+            assignIP(ip)
         }
-        if let (data6, _) = try? await session.data(
+        if info.ipv6.isEmpty, let (data6, resp6) = try? await session.data(
             from: URL(string: "https://api64.ipify.org")!),
+           let http6 = resp6 as? HTTPURLResponse, (200...299).contains(http6.statusCode),
            let ip6 = StatsLogic.extractIP(from: data6), ip6.contains(":") {
-            info.ipv6 = ip6; got = true
+            assignIP(ip6)
         }
         if got {
             info.fetchedAt = Date()

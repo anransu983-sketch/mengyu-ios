@@ -44,7 +44,6 @@ final class LocalIPCServer {
         }
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
@@ -83,9 +82,12 @@ final class LocalIPCServer {
         listenFD = fd
         running = true
         stateLock.unlock()
-        if oldFD >= 0 { close(oldFD) }
+        if oldFD >= 0 {
+            _ = shutdown(oldFD, SHUT_RDWR)
+        }
 
         queue.async { [weak self] in
+            defer { close(fd) }
             self?.acceptLoop(listenFD: fd)
         }
     }
@@ -97,8 +99,8 @@ final class LocalIPCServer {
         listenFD = -1
         stateLock.unlock()
         if fd >= 0 {
+            // 只做 shutdown 唤醒阻塞中的 accept，由 acceptLoop 退出时统一 close(fd)，杜绝关后复用竞争。
             _ = shutdown(fd, SHUT_RDWR)
-            close(fd)
         }
     }
 

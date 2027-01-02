@@ -113,44 +113,73 @@ enum SharedState {
     // MARK: - 日志（App Group 优先，沙盒兜底）
 
     private static let logLock = NSLock()
+    private static let logDateFormatter = ISO8601DateFormatter()
     private static let maxLogBytes = 512 * 1024
 
     private static var writableLogURL: URL { logFileURL ?? sandboxLogURL }
 
     static func appendLog(_ line: String) {
         let url = writableLogURL
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let entry = "[\(stamp)] \(line)\n"
         logLock.lock()
         defer { logLock.unlock() }
+        let stamp = logDateFormatter.string(from: Date())
+        let entryData = Data("[\(stamp)] \(line)\n".utf8)
+        var currentSize: UInt64 = 0
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(entry.utf8))
+            currentSize = (try? handle.seekToEnd()) ?? 0
+            try? handle.write(contentsOf: entryData)
+            currentSize &+= UInt64(entryData.count)
         } else {
-            try? Data(entry.utf8).write(to: url)
+            try? entryData.write(to: url, options: .atomic)
+            currentSize = UInt64(entryData.count)
         }
-        // 超限截断，保留后半
-        if let data = try? Data(contentsOf: url), data.count > maxLogBytes {
-            try? data.suffix(maxLogBytes / 2).write(to: url)
+        // 仅在文件确实超过上限时才读取并截断，避免每写一行就全量读入 512 KiB 拖爆 50 MiB 扩展内存。
+        guard currentSize > UInt64(maxLogBytes),
+              let data = try? Data(contentsOf: url),
+              data.count > maxLogBytes else {
+            return
         }
+        var slice = Data(data.suffix(maxLogBytes / 2))
+        // 对齐到下一个换行符（天然也是合法 UTF-8 字符边界），绝不把多字节汉字截断导致 readLog 永久变空。
+        if let nl = slice.firstIndex(of: 0x0A), slice.index(after: nl) < slice.endIndex {
+            slice = Data(slice[slice.index(after: nl)...])
+        } else {
+            // 无换行符时跳过开头残余的 UTF-8 续字节 (10xxxxxx)
+            var idx = slice.startIndex
+            while idx < slice.endIndex && (slice[idx] & 0xC0) == 0x80 {
+                idx = slice.index(after: idx)
+            }
+            if idx > slice.startIndex { slice = Data(slice[idx...]) }
+        }
+        try? slice.write(to: url, options: .atomic)
+    }
+
+    private static func readUTF8Lossy(from url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        if let strict = String(data: data, encoding: .utf8) {
+            return strict
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func readLog() -> String {
-        // App Group 日志与本进程沙盒回传日志都读，优先展示有效内容
+        // 优先读 App Group 日志；若 App Group 不可用或文件为空，则回退读沙盒 IPC 回传日志。
         var parts: [String] = []
         if let url = logFileURL,
-           let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+           let text = readUTF8Lossy(from: url), !text.isEmpty {
             parts.append(text)
         }
-        if logFileURL == nil,
-           let text = try? String(contentsOf: sandboxLogURL, encoding: .utf8), !text.isEmpty {
+        if parts.isEmpty,
+           let text = readUTF8Lossy(from: sandboxLogURL), !text.isEmpty {
             parts.append(text)
         }
         return parts.joined(separator: "\n")
     }
 
     static func clearLog() {
+        logLock.lock()
+        defer { logLock.unlock() }
         if let url = logFileURL { try? FileManager.default.removeItem(at: url) }
         try? FileManager.default.removeItem(at: sandboxLogURL)
     }

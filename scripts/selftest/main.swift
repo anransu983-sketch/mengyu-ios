@@ -1528,15 +1528,157 @@ do {
     check("Tsubasa v2握手Init包长度合法", (128...280).contains(initPkt.count))
 }
 
+// CONNECT 响应解析：状态码 + 粘包剩余字节 + ISO-8859-1 容错
+do {
+    let connectSample = Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8) + Data([0x16, 0x03, 0x01])
+    let connectParsed = ConnectResponse.parse(connectSample)
+    check("connect状态码", connectParsed?.status == 200)
+    check("connect剩余字节", connectParsed?.leftover == Data([0x16, 0x03, 0x01]))
+    check("connect不完整", ConnectResponse.parse(Data("HTTP/1.1 200 OK\r\n".utf8)) == nil)
+    check("connect非200", ConnectResponse.statusCode(headerBlock: "HTTP/1.1 403 Forbidden") == 403)
+    var latin1 = Data("HTTP/1.1 200 OK\r\nX-Note: caf".utf8)
+    latin1.append(0xE9) // ISO-8859-1 'é'
+    latin1.append(Data("\r\n\r\n".utf8))
+    check("connect ISO-8859-1容错", ConnectResponse.parse(latin1)?.status == 200)
+}
+
+// 0.8.1 全面审计回归自测
+do {
+    // 1. ModuleEngine: CRLF、#!arguments= 占位替换、JS 内 [...] 行不截断、jsonSet nan 不崩溃
+    let crlfMod = "#!name=CRLF测试\r\n#!arguments=flag:true,host:api.demo.com\r\n[Script]\r\ns1 = type=http-response, pattern=\"^https://{{{host}}}/v1\", requires-body=true, debug=1, argument='{\"f\":{{{flag}}}}'\r\n[Script Code s1]\r\nconst arr = [\r\n[1, 2, 3]\r\n];\r\n$done({body: JSON.stringify(arr)});\r\n[MITM]\r\nhostname = %INSERT% api.demo.com:443\r\nhostname-disabled = blocked.demo.com\r\n"
+    let parsedCRLF = ModuleEngine.parse(id: "crlf", text: crlfMod, keepRawText: false)
+    check("0.8.1 CRLF+#!arguments+debug解析",
+          parsedCRLF.scripts.count == 1
+          && parsedCRLF.scripts[0].pattern == "^https://api.demo.com/v1"
+          && parsedCRLF.scripts[0].argument == "{\"f\":true}"
+          && parsedCRLF.scripts[0].code.contains("[1, 2, 3]")
+          && parsedCRLF.scripts[0].code.contains("$done")
+          && parsedCRLF.mitmHostnames == ["api.demo.com"]
+          && parsedCRLF.rawText.isEmpty,
+          "\(parsedCRLF)")
+
+    let nanSet = ModuleEngine.jsonSet("{\"a\":1}", path: "a", rawValue: "nan")
+    check("0.8.1 jsonSet nan按字符串不崩溃", nanSet?.contains("\"nan\"") == true, "\(String(describing: nanSet))")
+    let arrSet = ModuleEngine.jsonSet("[{\"x\":1}]", path: "0.x", rawValue: "2")
+    check("0.8.1 jsonSet 保留根数组", arrSet?.contains("2") == true && arrSet?.hasPrefix("[") == true, "\(String(describing: arrSet))")
+
+    // 2. Egern YAML: 带引号 '_compat.$argument'、>- 折叠块标量、原生 env、trailing compat_arguments
+    let egernAdv = """
+    name: Egern高级测试
+    scriptings:
+    - http_response:
+        name: adv.resp
+        match: >-
+          ^https://api\\.example\\.com/
+          (v1|v2)/feed
+        script_url: https://example.com/adv.js
+        env:
+          '_compat.$argument': '{"block":{{{blockAds}}}}'
+        body_required: true
+    - http_request:
+        name: adv.env
+        match: ^https://api\\.example\\.com/native
+        script_url: https://example.com/native.js
+        env:
+          debug: true
+          tag: hello
+    rewrites:
+    - match: ^https://api\\.example\\.com/r1
+      actions:
+      - redirect:
+          location: https://new.example.com/r1
+          status: 302
+    compat_arguments:
+      blockAds: 'true'
+    mitm:
+      hostnames:
+        includes: [api.example.com, '*.cdn.example.com']
+    """
+    let convAdv = ModuleEngine.convertEgernYAML(egernAdv)
+    let modAdv = ModuleEngine.parse(id: "adv", text: convAdv ?? "")
+    check("0.8.1 Egern高级语法转换",
+          modAdv.scripts.count == 2
+          && modAdv.scripts[0].pattern == "^https://api\\.example\\.com/(v1|v2)/feed"
+          && modAdv.scripts[0].argument == "{\"block\":true}"
+          && (modAdv.scripts[1].argument?.contains("\"tag\":\"hello\"") == true)
+          && modAdv.urlRewrites.count == 1
+          && modAdv.mitmHostnames.contains("*.cdn.example.com"),
+          "\(modAdv)")
+
+    // 3. TsubasaSpec: obfs=none 保持 obfs=true、?ip= 写入 sidecar 并置顶、uvarint 溢出不崩溃
+    let noneObfsNode = try! TsubasaURI.parse("tsubasa://pass@node.example.com:443?obfs=none&ip=1.2.3.4#DirectIP")
+    check("0.8.1 Tsubasa obfs=none与?ip=",
+          noneObfsNode.obfs == true && noneObfsNode.obfsPrefix == "none"
+          && noneObfsNode.ip == "1.2.3.4"
+          && noneObfsNode.candidateEndpoints().first?.host == "1.2.3.4")
+    let badVarintPkt = Data([0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01])
+    check("0.8.1 Tsubasa uvarint溢出安全拒绝", TsubasaWire.parseStreamPacket(badVarintPkt) == nil)
+
+    // 4. ConfigInjector: Tsubasa 域名注入 fake-ip-filter + 不生成重复 rules:
+    let noRulesYAML = "proxies:\n  - name: T1\n    type: tsubasa\n    server: ts.example.com\n    port: 443\n    password: secret\n"
+    let injTsubasa = ConfigInjector.inject(
+        userYAML: noRulesYAML, loopbackEnabled: true,
+        mitmHosts: ["api.example.com"],
+        extraRules: ["DOMAIN,ad.example.com,REJECT"]
+    )
+    let rulesCount = injTsubasa.components(separatedBy: "\nrules:").count - 1 + (injTsubasa.hasPrefix("rules:") ? 1 : 0)
+    check("0.8.1 ConfigInjector fake-ip-filter与单rules段",
+          injTsubasa.contains("ts.example.com")
+          && injTsubasa.contains("DOMAIN,ad.example.com,REJECT")
+          && rulesCount == 1,
+          "rulesCount=\(rulesCount)\n\(injTsubasa)")
+
+    // 5. ConfigStore: 畸形链接不越界崩溃 + 纯字母数字老式 ss:// + Reality short-id 引号
+    check("0.8.1 ConfigStore 畸形vmess/ss不崩溃",
+          (try? ConfigStore.normalize("vmess://")) == nil
+          && (try? ConfigStore.normalize("ss://#")) == nil)
+    let legacySSPayload = Data("aes-256-gcm:pass123@1.2.3.4:8388".utf8).base64EncodedString()
+        .replacingOccurrences(of: "=", with: "")
+    let legacySSNorm = try? ConfigStore.normalize("ss://\(legacySSPayload)#Legacy")
+    check("0.8.1 ConfigStore 纯字母数字老式ss://",
+          legacySSNorm?.nodeCount == 1 && legacySSNorm?.yaml.contains("1.2.3.4") == true)
+    let vlessSid = try? ConfigStore.normalize("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=reality&pbk=abc&sid=01234567#R")
+    check("0.8.1 ConfigStore Reality short-id加引号",
+          vlessSid?.yaml.contains("short-id: '01234567'") == true
+          || vlessSid?.yaml.contains("short-id: \"01234567\"") == true)
+
+    // 6. StatsLogic.extractIP 拒绝 :: / 时间戳，接受合法 IPv4/IPv6
+    check("0.8.1 StatsLogic.extractIP 拒绝误匹配",
+          StatsLogic.extractIP(from: Data("<html>:: 12:34:56 error</html>".utf8)) == nil
+          && StatsLogic.extractIP(from: Data("ip=2001:db8::1".utf8)) == "2001:db8::1"
+          && StatsLogic.extractIP(from: Data("999.1.2.3 and 1.1.1.1".utf8)) == "1.1.1.1")
+
+    // 7. MCPAuthPolicy CGNAT 防绕过 + MCPClient SSE id 匹配 + OpenAIClient reasoning 去重 + ClashAPIClient null footprint
+    check("0.8.1 MCPAuthPolicy 非utun拒绝CGNAT免令牌",
+          !MCPAuthPolicy.isAuthorizedRequest(
+              peerIP: "100.64.1.2", headers: [:], queryParams: [:],
+              expectedToken: "tok", tailnetTokenlessEnabled: true,
+              bindScope: .lanAndTailscale, localIsTailscaleUtun: false))
+    let sseNotifFirst = Data("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n".utf8)
+    let parsedSSE = MCPClient.parseSSEFirstJSONMessage(from: sseNotifFirst, expectedID: 2)
+    check("0.8.1 MCPClient SSE 跳过通知匹配id", (parsedSSE?["id"] as? NSNumber)?.intValue == 2)
+    check("0.8.1 MCPClient rpcError/401不回退SSE",
+          !MCPClient.shouldRetryNextTransport(for: MCPClientError.rpcError(-32601, "Method not found"))
+          && !MCPClient.shouldRetryNextTransport(for: MCPClientError.httpStatus(401, "unauth")))
+    var acc = OpenAIClient.StreamAccumulator()
+    acc.feed("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考\",\"reasoning\":\"思考\",\"content\":\"答\"}}]}")
+    check("0.8.1 OpenAIClient reasoning不双倍重复", acc.reasoning == "思考" && acc.content == "答")
+    let memNull = try? ClashAPIClient.decodeMemory(Data("{\"inuse\":1024,\"oslimit\":0,\"footprint\":null}".utf8))
+    check("0.8.1 ClashAPIClient footprint:null不误作0", memNull?.footprint == nil)
+
+    // 8. MITMResilience: 熔断器单探针 + 去重表上限 + 64KB 文本预览
+    let cb = MITMCircuitBreaker(threshold: 1, cooldownSeconds: 0.01)
+    _ = cb.recordFailure(host: "h.example.com")
+    usleep(20_000)
+    check("0.8.1 熔断器半开单探针", !cb.shouldBypass(host: "h.example.com") && cb.shouldBypass(host: "h.example.com"))
+    cb.recordSuccess(host: "h.example.com")
+    check("0.8.1 熔断器成功后恢复", !cb.shouldBypass(host: "h.example.com"))
+    let bigJSON = Data(repeating: UInt8(ascii: "a"), count: 70_000)
+    let desc = CaptureSample.describe(url: "https://a/b", contentType: "application/json", body: bigJSON)
+    check("0.8.1 CaptureSample >64KB文本不误判protobuf", desc.contains("text(") && !desc.contains("protobuf"))
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }
 print("全部自测通过")
-
-// CONNECT 响应解析：状态码 + 粘包剩余字节
-let connectSample = Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8) + Data([0x16, 0x03, 0x01])
-let connectParsed = ConnectResponse.parse(connectSample)
-check("connect状态码", connectParsed?.status == 200)
-check("connect剩余字节", connectParsed?.leftover == Data([0x16, 0x03, 0x01]))
-check("connect不完整", ConnectResponse.parse(Data("HTTP/1.1 200 OK\r\n".utf8)) == nil)
-check("connect非200", ConnectResponse.statusCode(headerBlock: "HTTP/1.1 403 Forbidden") == 403)

@@ -25,6 +25,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var tsubasaManager: TsubasaSidecarManager?
     private var mitmEnabled = false
     private var mitmHostnames: [String] = []
+    private var mitmModuleRules: [String] = []
     private let lock = NSLock()
     private let coreQueue = DispatchQueue(
         label: "com.suanran.mengyu.core-start", qos: .userInitiated)
@@ -80,18 +81,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "[tunnel] 启动失败 \(nsError.domain) \(nsError.code)："
                 + "\(error.localizedDescription)")
             SharedState.tunnelRunning = false
-            stopLocalIPC()
-            stopTsubasaSidecars()
+            cleanupAllSubsystems()
             throw error
         }
     }
 
-    override func stopTunnel(with reason: NEProviderStopReason) async {
-        breadcrumb("[tunnel] stopTunnel reason=\(reason.rawValue)")
+    private func cleanupAllSubsystems() {
         stopLocalIPC()
         stopTsubasaSidecars()
-        lock.withLock { mitmProxy }?.stop()
-        lock.withLock { mitmProxy = nil }
+        stopMITM()
         let (service, bridge) = lock.withLock { () -> (ClashBoxService?, PacketFlowBridge?) in
             let s = self.service
             let b = self.bridge
@@ -106,6 +104,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
         bridge?.stop()
+    }
+
+    override func stopTunnel(with reason: NEProviderStopReason) async {
+        breadcrumb("[tunnel] stopTunnel reason=\(reason.rawValue)")
+        cleanupAllSubsystems()
         SharedState.tunnelRunning = false
     }
 
@@ -113,7 +116,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?
     ) {
-        let status = lock.withLock { service?.status() } ?? "stopped"
+        // 先释放 lock 再调 Go service.status()，消除与 service.start() -> openTun() 的 AB-BA 锁序死锁。
+        let svc = lock.withLock { self.service }
+        let status = svc?.status() ?? "stopped"
         let payload: [String: String] = [
             "status": status,
             "coreVersion": ClashVersion(),
@@ -130,7 +135,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let portNum = (providerConfig?["ipcPort"] as? NSNumber)?.uint16Value ?? SharedState.ipcPort
         let server = LocalIPCServer(port: portNum, secret: secret) { [weak self] in
-            let status = self?.lock.withLock { self?.service?.status() } ?? "starting"
+            let svc = self?.lock.withLock { self?.service }
+            let status = svc?.status() ?? "starting"
             return LocalIPCServer.Snapshot(
                 status: status,
                 coreVersion: ClashVersion(),
@@ -155,23 +161,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         server?.stop()
     }
 
+    private func stopMITM() {
+        let old = lock.withLock { () -> MITMProxy? in
+            let p = self.mitmProxy
+            self.mitmProxy = nil
+            return p
+        }
+        old?.stop()
+        mitmEnabled = false
+        mitmHostnames = []
+        mitmModuleRules = []
+    }
+
     private func startMITMIfConfigured(_ providerConfig: [String: Any]?) {
+        stopMITM()
         guard let payloadText = providerConfig?["mitmPayload"] as? String else {
-            mitmEnabled = false
             return
         }
         guard let decoded = ModulePayloadCodec.decode(payloadText) else {
-            mitmEnabled = false
             breadcrumb("[tunnel] MITM 模块载荷解码失败（\(payloadText.utf8.count) 字节），改包未启用，连接不受影响")
             return
         }
         let caCert = decoded.caCert
         let caKey = decoded.caKey
+        // 扩展侧关闭 keepRawText，省去 ~1.1 MB 常驻脏内存（脚本代码已在内部按内容共享）。
         let modules = decoded.modules.map {
-            ModuleEngine.parse(id: $0.id, text: $0.text)
+            ModuleEngine.parse(id: $0.id, text: $0.text, keepRawText: false)
         }
         guard !modules.isEmpty else {
-            mitmEnabled = false
             return
         }
         let proxy = MITMProxy(
@@ -185,9 +202,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             lock.withLock { mitmProxy = proxy }
             mitmEnabled = true
             mitmHostnames = proxy.mitmHostnames
+            mitmModuleRules = modules.flatMap { $0.rules }
             breadcrumb("[tunnel] MITM 改包代理已启动，模块 \(modules.map { $0.name }.joined(separator: ","))")
         } catch {
             mitmEnabled = false
+            mitmHostnames = []
+            mitmModuleRules = []
             breadcrumb("[tunnel] MITM 改包代理启动失败，降级直连内核代理：\(error.localizedDescription)")
         }
     }
@@ -313,7 +333,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             geodata: geodata,
             controllerAddress: controllerAddress,
             controllerSecret: controllerSecret,
-            quicBlockHosts: mitmEnabled ? mitmHostnames : []
+            quicBlockHosts: mitmEnabled ? mitmHostnames : [],
+            extraRules: mitmEnabled ? mitmModuleRules : []
         )
         if mitmEnabled {
             breadcrumb("[tunnel] MITM 域名已注入 QUIC/UDP 拦截规则：\(mitmHostnames.joined(separator: ","))")

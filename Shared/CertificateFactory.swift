@@ -59,10 +59,12 @@ enum CertificateFactory {
     }
 
     static func makeLeaf(
-        host: String, ca: CACertificateMaterial
+        host: String,
+        ca: CACertificateMaterial,
+        sharedKeyPair: (privateKey: SecKey, publicKey: SecKey)? = nil
     ) -> (certificateDER: Data, privateKey: SecKey)? {
         guard let caKey = privateKey(from: ca.privateKeyData),
-              let (leafKey, leafPublic) = generateECKeyPair() else { return nil }
+              let (leafKey, leafPublic) = sharedKeyPair ?? generateECKeyPair() else { return nil }
         let tbs = tbsCertificate(
             issuerCN: "MengYu MITM CA", subjectCN: host,
             publicKey: leafPublic, isCA: false, dnsNames: [host],
@@ -71,23 +73,36 @@ enum CertificateFactory {
         return (der, leafKey)
     }
 
+    static func deleteIdentityItems(label: String) {
+        let certQuery: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrLabel as String: label,
+        ]
+        SecItemDelete(certQuery as CFDictionary)
+        let keyQuery: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrLabel as String: label,
+        ]
+        SecItemDelete(keyQuery as CFDictionary)
+    }
+
     /// 把叶子证书+私钥放入钥匙串并取出 SecIdentity（SecureTransport 需要）。
     static func identity(
         certificateDER: Data, privateKey: SecKey, label: String
     ) -> SecIdentity? {
         guard let certificate = SecCertificateCreateWithData(nil, certificateDER as CFData)
         else { return nil }
-        // 先清同名旧条目，避免重复添加失败。
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassIdentity,
+        // 先清同名旧证书，避免重复添加失败（共享私钥时保留 key，避免删掉其他域名的 identity 匹配）。
+        let certDeleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
             kSecAttrLabel as String: label,
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
+        SecItemDelete(certDeleteQuery as CFDictionary)
 
         let keyAttrs: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecValueRef as String: privateKey,
-            kSecAttrLabel as String: label,
+            kSecAttrLabel as String: "mengyu-mitm-leaf-key",
             kSecAttrIsPermanent as String: true,
         ]
         var status = SecItemAdd(keyAttrs as CFDictionary, nil)

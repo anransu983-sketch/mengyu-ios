@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 0.7.0 首页卡片流 / 工具页的纯逻辑（Foundation only，供 selftest 覆盖）。
@@ -14,24 +15,38 @@ struct UsageDay: Codable, Equatable, Sendable {
 }
 
 enum StatsLogic {
-/// 从任意响应（JSON/纯文本/HTML）提取第一个 IPv4 或 IPv6。
-static func extractIP(from data: Data) -> String? {
-    guard let text = String(data: data, encoding: .utf8) else { return nil }
-    let patterns = [#"\b(?:\d{1,3}\.){3}\d{1,3}\b"#,
-                    #"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}"#]
-    for pattern in patterns {
-        guard let re = try? NSRegularExpression(pattern: pattern),
-              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let r = Range(m.range, in: text) else { continue }
-        let ip = String(text[r])
-        if ip.contains(".") {
-            if ip.split(separator: ".").allSatisfy({ (Int($0) ?? 999) <= 255 }) { return ip }
-        } else if ip.contains(":") {
-            return ip
+    /// 从任意响应（JSON/纯文本/HTML）提取第一个合法 IPv4 或 IPv6（使用 inet_pton 严检，排除 `::`、`12:34:56` 等误匹配）。
+    static func extractIP(from data: Data) -> String? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        let fullRange = NSRange(text.startIndex..., in: text)
+
+        if let re4 = try? NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#) {
+            for m in re4.matches(in: text, range: fullRange) {
+                guard let r = Range(m.range, in: text) else { continue }
+                let ip = String(text[r])
+                var addr4 = in_addr()
+                if inet_pton(AF_INET, ip, &addr4) == 1 {
+                    return ip
+                }
+            }
         }
+
+        if let re6 = try? NSRegularExpression(pattern: #"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![0-9A-Fa-f:])"#) {
+            for m in re6.matches(in: text, range: fullRange) {
+                guard let r = Range(m.range, in: text) else { continue }
+                let ip = String(text[r])
+                if ip == "::" || ip == "::1" || ip.hasPrefix("::") && ip.count <= 3 { continue }
+                var addr6 = in6_addr()
+                if inet_pton(AF_INET6, ip, &addr6) == 1 {
+                    let isZero = withUnsafeBytes(of: &addr6) { bytes in
+                        bytes.allSatisfy { $0 == 0 }
+                    }
+                    if !isZero { return ip }
+                }
+            }
+        }
+        return nil
     }
-    return nil
-}
     static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
         let c = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)

@@ -455,6 +455,15 @@ final class AppToolHub: ObservableObject {
     private var recoveryAttempts = 0
     private var registryStorage: AgentToolRegistry?
     private weak var attachedTunnel: TunnelManager?
+    private var vpnObserver: NSObjectProtocol?
+
+    deinit {
+        if let vpnObserver {
+            NotificationCenter.default.removeObserver(vpnObserver)
+        }
+        recoveryTask?.cancel()
+        server?.stop()
+    }
 
     init() {
         let initialPolicy: ToolAccessPolicy
@@ -562,7 +571,10 @@ final class AppToolHub: ObservableObject {
         }
         registryStorage = reg
         // MCP 与 VPN 解耦：上次开着就自动拉起；隧道状态变化时检查自愈
-        NotificationCenter.default.addObserver(
+        if let oldObs = vpnObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        vpnObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -599,8 +611,10 @@ final class AppToolHub: ObservableObject {
         recoveryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
+            self.recoveryTask = nil
             self.ensureServerRunning(reason: reason)
-            if !self.isServerRunning {
+            // 若 startServer 失败已自行调用 scheduleRecovery，recoveryTask 非空，避免二次递增退避
+            if !self.isServerRunning && self.recoveryTask == nil {
                 self.scheduleRecovery(reason: reason)
             }
         }
@@ -728,9 +742,10 @@ final class AppToolHub: ObservableObject {
                 AppLog.log("[MCP] 远程连接来源 \(source)")
             }
         }
-        srv.onUnexpectedExit = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.serverEnabledDesired else { return }
+        srv.onUnexpectedExit = { [weak self, weak srv] in
+            Task { @MainActor [weak self, weak srv] in
+                guard let self, let srv, self.server === srv, self.serverEnabledDesired else { return }
+                self.server = nil
                 self.isServerRunning = false
                 self.activePort = 0
                 self.lastServerError = "监听意外退出，正在自动恢复"

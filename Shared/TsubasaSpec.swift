@@ -138,6 +138,12 @@ struct TsubasaNodeConfig: Codable, Equatable, Sendable {
             }
         }
 
+        let overrideIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !overrideIP.isEmpty {
+            for p in primaryPorts {
+                appendUnique(overrideIP, p)
+            }
+        }
         for p in primaryPorts {
             appendUnique(server, p)
         }
@@ -331,7 +337,7 @@ enum TsubasaURI {
             obfs = false
             obfsPrefix = ""
         case "none":
-            obfs = false
+            obfs = true
             obfsPrefix = "none"
         case "tls", "1", "true", "yes":
             obfs = true
@@ -403,6 +409,7 @@ struct TsubasaSidecarNode: Codable, Equatable, Sendable {
     var hello: String
     var also: String
     var ports: String
+    var ip: String = ""
     var paths: Int
     var mtu: Int
     var fec: Bool
@@ -428,7 +435,7 @@ struct TsubasaSidecarNode: Codable, Equatable, Sendable {
             also: also,
             ports: ports,
             via: viaPSKBase64 != nil ? "x" : "",
-            ip: "",
+            ip: ip,
             paths: paths,
             mtu: mtu,
             fec: fec,
@@ -478,6 +485,7 @@ enum TsubasaPayloadCodec {
                 hello: node.hello,
                 also: node.also,
                 ports: node.ports,
+                ip: node.ip,
                 paths: node.paths,
                 mtu: node.mtu,
                 fec: node.fec,
@@ -513,7 +521,10 @@ enum TsubasaYAMLTools {
         yaml: String,
         basePort: UInt16 = SharedState.tsubasaBasePort
     ) -> (rewrittenYAML: String, mappings: [(node: TsubasaNodeConfig, localPort: UInt16)]) {
-        let lines = yaml.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let normalized = yaml
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var out: [String] = []
         var mappings: [(node: TsubasaNodeConfig, localPort: UInt16)] = []
         var nextPort = Int(basePort)
@@ -524,7 +535,7 @@ enum TsubasaYAMLTools {
         while i < lines.count {
             let line = lines[i]
             if let topKey = topLevelKey(of: line) {
-                inProxies = (topKey == "proxies")
+                inProxies = (topKey.lowercased() == "proxies")
                 out.append(line)
                 i += 1
                 continue
@@ -536,19 +547,19 @@ enum TsubasaYAMLTools {
                 continue
             }
 
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             let indentCount = line.prefix(while: { $0 == " " || $0 == "\t" }).count
 
-            // 识别 proxies 列表条目起点（`- ...` 或 `-`）
             guard trimmed == "-" || trimmed.hasPrefix("- ") else {
                 out.append(line)
                 i += 1
                 continue
             }
 
-            // 情况 1：单行 flow 风格 `- {name: ..., type: tsubasa, ...}`
-            if trimmed.hasPrefix("- {"), trimmed.hasSuffix("}") {
-                let inner = String(trimmed.dropFirst(3).dropLast())
+            // 情况 1：单行 flow 风格 `- {name: ..., type: tsubasa, ...}`（容忍行尾 `# 注释`）
+            let flowCandidate = stripInlineComment(trimmed)
+            if flowCandidate.hasPrefix("- {"), flowCandidate.hasSuffix("}") {
+                let inner = String(flowCandidate.dropFirst(3).dropLast())
                 let dict = parseFlowMapping(inner)
                 if let typeVal = dict["type"], isTsubasaType(typeVal),
                    let node = buildNode(from: dict), (try? node.validate()) != nil {
@@ -570,7 +581,7 @@ enum TsubasaYAMLTools {
             while blockEnd < lines.count {
                 let nextLine = lines[blockEnd]
                 if topLevelKey(of: nextLine) != nil { break }
-                let nextTrim = nextLine.trimmingCharacters(in: .whitespaces)
+                let nextTrim = nextLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 if nextTrim.isEmpty || nextTrim.hasPrefix("#") {
                     blockEnd += 1
                     continue
@@ -618,7 +629,7 @@ enum TsubasaYAMLTools {
     private static func parseBlockMapping(_ lines: [String]) -> [String: String] {
         var map: [String: String] = [:]
         for (idx, raw) in lines.enumerated() {
-            var trimmed = raw.trimmingCharacters(in: .whitespaces)
+            var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
             if idx == 0 {
                 if trimmed == "-" { continue }
@@ -641,8 +652,19 @@ enum TsubasaYAMLTools {
         var parts: [String] = []
         var current = ""
         var quote: Character? = nil
+        var escaped = false
         var depth = 0
         for ch in inner {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && quote == "\"" {
+                current.append(ch)
+                escaped = true
+                continue
+            }
             if let q = quote {
                 current.append(ch)
                 if ch == q { quote = nil }
@@ -685,8 +707,9 @@ enum TsubasaYAMLTools {
         }
         let transport = (dict["transport"] ?? "udp").lowercased()
         let obfsRaw = (dict["obfs"] ?? "").lowercased()
-        let obfs = ["true", "1", "yes", "tls"].contains(obfsRaw)
+        let obfs = ["true", "1", "yes", "tls", "none"].contains(obfsRaw)
         var obfsPrefix = (dict["obfs-prefix"] ?? "").lowercased()
+        if obfsRaw == "none" && obfsPrefix.isEmpty { obfsPrefix = "none" }
         if obfs && obfsPrefix.isEmpty { obfsPrefix = "tls" }
         let look = (dict["look"] ?? "").lowercased()
         let lookName = dict["look-name"] ?? dict["sni"] ?? ""
@@ -729,14 +752,33 @@ enum TsubasaYAMLTools {
     }
 
     private static func stripInlineComment(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("'") || trimmed.hasPrefix("\"") {
-            return trimmed
+        var out = ""
+        var quote: Character?
+        var escaped = false
+        var prevSpace = true
+        for ch in raw {
+            if escaped {
+                out.append(ch); escaped = false; prevSpace = false; continue
+            }
+            if ch == "\\" && quote == "\"" {
+                out.append(ch); escaped = true; prevSpace = false; continue
+            }
+            if let q = quote {
+                out.append(ch)
+                if ch == q { quote = nil }
+                prevSpace = false
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+                out.append(ch)
+                prevSpace = false
+            } else if ch == "#" && prevSpace {
+                break
+            } else {
+                out.append(ch)
+                prevSpace = ch.isWhitespace
+            }
         }
-        if let range = trimmed.range(of: " #") {
-            return String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-        }
-        return trimmed
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func unquote(_ raw: String) -> String {

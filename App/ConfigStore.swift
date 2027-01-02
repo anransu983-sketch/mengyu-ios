@@ -1023,14 +1023,16 @@ enum NodeLinkConverter {
 
     private static func convertShadowsocks(_ link: String, fallbackName: String) throws -> (String, String) {
         // ss://base64(method:password)@host:port#name 或 ss://method:password@host:port#name
-        // 也兼容 ss://base64(method:password@host:port)#name（旧式整段编码）
+        // 也兼容 ss://base64(method:password@host:port)#name（旧式整段编码，可能不含 = 或 /）
         var effective = link
-        if URL(string: link)?.host == nil {
-            let body = String(link.dropFirst("ss://".count))
-                .split(separator: "#", maxSplits: 1).map(String.init)
-            if let decoded = ConfigStore.decodeBase64(body[0]),
+        let initialURL = URL(string: link)
+        if initialURL?.host == nil || initialURL?.port == nil || initialURL?.user == nil {
+            let rawBody = String(link.dropFirst("ss://".count))
+            let body = rawBody.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if let firstPart = body.first, !firstPart.isEmpty, !firstPart.contains("@"),
+               let decoded = ConfigStore.decodeBase64(firstPart),
                let text = String(data: decoded, encoding: .utf8), text.contains("@") {
-                effective = "ss://" + text + (body.count > 1 ? "#" + body[1] : "")
+                effective = "ss://" + text + (body.count > 1 && !body[1].isEmpty ? "#" + body[1] : "")
             }
         }
         guard let url = URL(string: effective), let host = url.host, let port = url.port else {
@@ -1044,8 +1046,8 @@ enum NodeLinkConverter {
            let text = String(data: decoded, encoding: .utf8) {
             userinfo = text
         }
-        let parts = userinfo.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { throw ConfigStore.ImportError.unrecognized }
+        let parts = userinfo.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2, !parts[0].isEmpty else { throw ConfigStore.ImportError.unrecognized }
         let name = fragmentName(url, fallback: fallbackName)
         return (name, proxyYAML(name: name, fields: [
             ("type", "ss"), ("server", host), ("port", "\(port)"),
@@ -1098,7 +1100,7 @@ enum NodeLinkConverter {
             if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
             if security == "reality", let pbk = query["pbk"], !pbk.isEmpty {
                 var reality = "      public-key: \(pbk)"
-                if let sid = query["sid"], !sid.isEmpty { reality += "\n      short-id: \(sid)" }
+                if let sid = query["sid"], !sid.isEmpty { reality += "\n      short-id: \(ConfigStore.yamlQuote(sid))" }
                 fields.append(("reality-opts", "\n" + reality))
             }
         }
@@ -1107,8 +1109,12 @@ enum NodeLinkConverter {
     }
 
     private static func convertVMess(_ link: String, fallbackName: String) throws -> (String, String) {
-        let payload = String(link.dropFirst("vmess://".count))
-            .split(separator: "#", maxSplits: 1).map(String.init)[0]
+        let parts = String(link.dropFirst("vmess://".count))
+            .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first, !first.isEmpty else {
+            throw ConfigStore.ImportError.unrecognized
+        }
+        let payload = String(first)
         guard let data = ConfigStore.decodeBase64(payload),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let host = json["add"] as? String, !host.isEmpty,
@@ -1263,9 +1269,11 @@ enum NodeLinkConverter {
         if password.isEmpty, !username.isEmpty,
            let decoded = ConfigStore.decodeBase64(username),
            let text = String(data: decoded, encoding: .utf8), text.contains(":") {
-            let parts = text.split(separator: ":", maxSplits: 1).map(String.init)
-            username = parts[0]
-            password = parts[1]
+            let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 2 {
+                username = parts[0]
+                password = parts[1]
+            }
         }
         if !username.isEmpty { fields.append(("username", ConfigStore.yamlQuote(username))) }
         if !password.isEmpty { fields.append(("password", ConfigStore.yamlQuote(password))) }

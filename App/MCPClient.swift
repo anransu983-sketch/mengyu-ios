@@ -181,6 +181,9 @@ enum MCPClient {
                 }
             } catch {
                 lastError = error
+                if !shouldRetryNextTransport(for: error) {
+                    throw error
+                }
             }
         }
         throw lastError
@@ -216,9 +219,22 @@ enum MCPClient {
                 return extractToolCallResult(resultObj)
             } catch {
                 lastError = error
+                if !shouldRetryNextTransport(for: error) {
+                    throw error
+                }
             }
         }
         throw lastError
+    }
+
+    static func shouldRetryNextTransport(for error: Error) -> Bool {
+        if case MCPClientError.rpcError = error {
+            return false
+        }
+        if case MCPClientError.httpStatus(let code, _) = error, code == 401 || code == 403 {
+            return false
+        }
+        return true
     }
 
     private static func resolveTransportOrder(
@@ -318,7 +334,7 @@ enum MCPClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.data(for: req)
         let sid = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Mcp-Session-Id")
-        _ = try decodeRPCResponse(data: data, response: resp)
+        _ = try decodeRPCResponse(data: data, response: resp, expectedID: 1)
 
         // 发送 notifications/initialized（容忍 200/202/204）
         var noteReq = URLRequest(url: url)
@@ -358,7 +374,8 @@ enum MCPClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await session.data(for: req)
-        return try decodeRPCResponse(data: data, response: resp)
+        let expectedID = (payload["id"] as? NSNumber)?.intValue
+        return try decodeRPCResponse(data: data, response: resp, expectedID: expectedID)
     }
 
     private static func closeStreamableSession(url: URL, token: String?, sessionID: String) async {
@@ -542,7 +559,7 @@ enum MCPClient {
 
     // MARK: - 响应解码辅助
 
-    static func decodeRPCResponse(data: Data, response: URLResponse) throws -> [String: Any] {
+    static func decodeRPCResponse(data: Data, response: URLResponse, expectedID: Int? = nil) throws -> [String: Any] {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let preview = String(data: data.prefix(200), encoding: .utf8) ?? ""
             throw MCPClientError.httpStatus(http.statusCode, preview)
@@ -551,7 +568,7 @@ enum MCPClient {
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             parsed = obj
         } else {
-            parsed = parseSSEFirstJSONMessage(from: data)
+            parsed = parseSSEFirstJSONMessage(from: data, expectedID: expectedID)
         }
         guard let obj = parsed else {
             throw MCPClientError.invalidResponse("返回体既非 JSON 也非 SSE message")
@@ -564,34 +581,39 @@ enum MCPClient {
         return obj
     }
 
-    static func parseSSEFirstJSONMessage(from data: Data) -> [String: Any]? {
+    static func parseSSEFirstJSONMessage(from data: Data, expectedID: Int? = nil) -> [String: Any]? {
         guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var candidates: [[String: Any]] = []
         var dataLines: [String] = []
+        func flushEvent() {
+            guard !dataLines.isEmpty else { return }
+            let joined = dataLines.joined(separator: "\n")
+            dataLines.removeAll()
+            if let d = joined.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                candidates.append(obj)
+            }
+        }
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             if line.isEmpty {
-                if !dataLines.isEmpty {
-                    let joined = dataLines.joined(separator: "\n")
-                    if let d = joined.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                        return obj
-                    }
-                    dataLines.removeAll()
-                }
+                flushEvent()
                 continue
             }
             if line.hasPrefix("data:") {
                 dataLines.append(line.dropFirst(5).trimmingCharacters(in: .whitespaces))
             }
         }
-        if !dataLines.isEmpty {
-            let joined = dataLines.joined(separator: "\n")
-            if let d = joined.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                return obj
-            }
+        flushEvent()
+
+        if let expectedID,
+           let matched = candidates.first(where: { ($0["id"] as? NSNumber)?.intValue == expectedID }) {
+            return matched
         }
-        return nil
+        if let responseObj = candidates.first(where: { $0["result"] != nil || $0["error"] != nil }) {
+            return responseObj
+        }
+        return candidates.first
     }
 
     static func extractToolCallResult(_ resultObj: [String: Any]) -> (text: String, isError: Bool) {

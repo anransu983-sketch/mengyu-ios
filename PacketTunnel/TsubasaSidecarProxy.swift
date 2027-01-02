@@ -75,6 +75,7 @@ final class TsubasaSidecarServer: @unchecked Sendable {
             self.running = true
         }
         acceptQueue.async { [weak self] in
+            defer { Darwin.close(fd) }
             self?.acceptLoop(listenFD: fd)
         }
     }
@@ -87,8 +88,8 @@ final class TsubasaSidecarServer: @unchecked Sendable {
             return f
         }
         if fd >= 0 {
+            // 只做 shutdown 唤醒 accept，由 acceptLoop 退出时统一 close(fd)，杜绝关后复用竞争
             _ = shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
         }
         let client: TsubasaClient? = clientLock.withLock {
             let c = activeClient
@@ -102,16 +103,40 @@ final class TsubasaSidecarServer: @unchecked Sendable {
         stateLock.withLock { running }
     }
 
+    private let tcpSlots = DispatchSemaphore(value: 24)
+    private let dialLock = NSLock()
+
     private func ensureClient() throws -> TsubasaClient {
-        clientLock.lock()
-        defer { clientLock.unlock() }
-        if let existing = activeClient, existing.isConnected {
+        guard isRunning() else {
+            throw TsubasaClientError.sessionClosed
+        }
+        if let existing = clientLock.withLock({ activeClient }), existing.isConnected {
             return existing
         }
-        activeClient?.close()
+        // 串行拨号但不长时间持有 clientLock，避免阻塞 stop()
+        dialLock.lock()
+        defer { dialLock.unlock() }
+        guard isRunning() else {
+            throw TsubasaClientError.sessionClosed
+        }
+        if let existing = clientLock.withLock({ activeClient }), existing.isConnected {
+            return existing
+        }
+        let stale = clientLock.withLock { () -> TsubasaClient? in
+            let old = activeClient
+            activeClient = nil
+            return old
+        }
+        stale?.close()
         let fresh = TsubasaClient(node: node, logLine: logLine)
         try fresh.connect()
-        activeClient = fresh
+        guard isRunning() else {
+            fresh.close()
+            throw TsubasaClientError.sessionClosed
+        }
+        clientLock.withLock {
+            activeClient = fresh
+        }
         return fresh
     }
 
@@ -129,7 +154,11 @@ final class TsubasaSidecarServer: @unchecked Sendable {
                 break
             }
             workerQueue.async { [weak self] in
-                self?.handleSOCKS5Client(fd: clientFD)
+                guard let self else {
+                    Darwin.close(clientFD)
+                    return
+                }
+                self.handleSOCKS5Client(fd: clientFD)
             }
         }
     }
@@ -158,7 +187,8 @@ final class TsubasaSidecarServer: @unchecked Sendable {
         guard let reqHead = readExact(fd: fd, count: 4), reqHead[0] == 0x05 else { return }
         let cmd = reqHead[1]
         let atyp = reqHead[3]
-        guard let target = readSOCKS5Address(fd: fd, atyp: atyp) else {
+        // RFC 1928 §4: UDP ASSOCIATE (0x03) 允许 DST.ADDR=0.0.0.0, DST.PORT=0
+        guard let target = readSOCKS5Address(fd: fd, atyp: atyp, allowZeroPort: cmd == 0x03) else {
             sendSOCKS5Reply(fd: fd, rep: 0x08) // address type not supported
             return
         }
@@ -174,37 +204,44 @@ final class TsubasaSidecarServer: @unchecked Sendable {
     }
 
     private func handleTCPConnect(fd: Int32, host: String, port: UInt16) {
+        tcpSlots.wait()
+        defer { tcpSlots.signal() }
+
         let stream: TsubasaStream
         do {
             let client = try ensureClient()
             stream = try client.openTCPStream(host: host, port: port)
         } catch {
             logLine("[tsubasa:\(node.name)] CONNECT \(host):\(port) 失败：\(error.localizedDescription)")
-            sendSOCKS5Reply(fd: fd, rep: 0x05) // connection refused / general failure
+            sendSOCKS5Reply(fd: fd, rep: 0x05)
             return
         }
-        defer { stream.close() }
 
         sendSOCKS5Reply(fd: fd, rep: 0x00, bindIP: [127, 0, 0, 1], bindPort: boundPort)
 
-        // 清除读写超时，进入双向全双工转发
         var zeroTV = timeval(tv_sec: 0, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
 
         let group = DispatchGroup()
-        // 下行：TsubasaStream -> SOCKS5 TCP
+        // 下行独立线程（不挤占 GCD 线程池上限）；读超时时继续保活长连接，不 60s 强断。
         group.enter()
-        workerQueue.async {
+        Thread.detachNewThread { [weak self] in
             defer {
                 _ = shutdown(fd, SHUT_WR)
                 group.leave()
             }
-            while true {
+            while self?.isRunning() == true {
                 do {
-                    let data = try stream.read(maxBytes: 16384, timeout: 60)
+                    let data = try stream.read(maxBytes: 16384, timeout: 15)
                     if data.isEmpty { break }
-                    if !Self.writeAllStatic(fd: fd, data: data) { break }
+                    if !Self.writeAllStatic(fd: fd, data: data) {
+                        stream.close()
+                        break
+                    }
+                } catch TsubasaClientError.timeout {
+                    if !stream.isAlive { break }
+                    continue
                 } catch {
                     break
                 }
@@ -213,17 +250,20 @@ final class TsubasaSidecarServer: @unchecked Sendable {
 
         // 上行：SOCKS5 TCP -> TsubasaStream
         var buf = [UInt8](repeating: 0, count: 16384)
-        while true {
+        while isRunning() {
             let n = recv(fd, &buf, buf.count, 0)
             if n <= 0 { break }
             do {
                 try stream.write(Data(buf[0..<n]))
             } catch {
+                stream.close()
                 break
             }
         }
         stream.closeWrite()
-        _ = group.wait(timeout: .now() + 5)
+        // 等待下行线程完全退出后再关闭 stream 与 fd，既不误杀长响应半关闭，也杜绝关后 FD 复用写入。
+        group.wait()
+        stream.close()
     }
 
     private func handleUDPAssociate(controlFD: Int32) {
@@ -232,7 +272,6 @@ final class TsubasaSidecarServer: @unchecked Sendable {
             sendSOCKS5Reply(fd: controlFD, rep: 0x01)
             return
         }
-        defer { Darwin.close(udpFD) }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -245,6 +284,7 @@ final class TsubasaSidecarServer: @unchecked Sendable {
             }
         }
         guard bindOK else {
+            Darwin.close(udpFD)
             sendSOCKS5Reply(fd: controlFD, rep: 0x01)
             return
         }
@@ -261,6 +301,7 @@ final class TsubasaSidecarServer: @unchecked Sendable {
         let flowsLock = NSLock()
         var udpFlows: [String: TsubasaStream] = [:]
         var stopped = false
+        let udpGroup = DispatchGroup()
         defer {
             let active = flowsLock.withLock { () -> [TsubasaStream] in
                 stopped = true
@@ -269,6 +310,9 @@ final class TsubasaSidecarServer: @unchecked Sendable {
                 return list
             }
             for s in active { s.close() }
+            // 等所有 UDP 回包线程退出后再 close(udpFD)，防止关后复用 FD 串写
+            udpGroup.wait()
+            Darwin.close(udpFD)
         }
 
         // 同时轮询 TCP 控制连接关闭与 UDP 报到达
@@ -303,7 +347,7 @@ final class TsubasaSidecarServer: @unchecked Sendable {
                 guard let parsed = Self.parseSOCKS5UDPPacket(raw) else { continue }
                 let key = "\(parsed.host):\(parsed.port)"
                 let stream: TsubasaStream?
-                if let existing = flowsLock.withLock({ udpFlows[key] }) {
+                if let existing = flowsLock.withLock({ udpFlows[key] }), existing.isAlive {
                     stream = existing
                 } else if let client = try? ensureClient(),
                           let created = try? client.openUDPStream(host: parsed.host, port: parsed.port) {
@@ -312,7 +356,17 @@ final class TsubasaSidecarServer: @unchecked Sendable {
                     let targetHost = parsed.host
                     let targetPort = parsed.port
                     let capturedPeer = peerAddr
-                    workerQueue.async {
+                    udpGroup.enter()
+                    Thread.detachNewThread {
+                        defer {
+                            flowsLock.withLock {
+                                if udpFlows[key] === created {
+                                    udpFlows.removeValue(forKey: key)
+                                }
+                            }
+                            created.close()
+                            udpGroup.leave()
+                        }
                         while !flowsLock.withLock({ stopped }) {
                             guard let resp = try? created.readDatagram(timeout: 30) else { break }
                             let wrapped = Self.encodeSOCKS5UDPPacket(host: targetHost, port: targetPort, payload: resp)
@@ -336,7 +390,7 @@ final class TsubasaSidecarServer: @unchecked Sendable {
 
     // MARK: - SOCKS5 编解码辅助
 
-    private func readSOCKS5Address(fd: Int32, atyp: UInt8) -> (host: String, port: UInt16)? {
+    private func readSOCKS5Address(fd: Int32, atyp: UInt8, allowZeroPort: Bool = false) -> (host: String, port: UInt16)? {
         let host: String
         switch atyp {
         case 0x01: // IPv4
@@ -360,7 +414,9 @@ final class TsubasaSidecarServer: @unchecked Sendable {
         }
         guard let portBuf = readExact(fd: fd, count: 2) else { return nil }
         let port = (UInt16(portBuf[0]) << 8) | UInt16(portBuf[1])
-        guard port > 0 else { return nil }
+        if !allowZeroPort {
+            guard port > 0 else { return nil }
+        }
         return (host, port)
     }
 
@@ -411,9 +467,13 @@ final class TsubasaSidecarServer: @unchecked Sendable {
     static func encodeSOCKS5UDPPacket(host: String, port: UInt16, payload: Data) -> Data {
         var out = Data([0x00, 0x00, 0x00])
         var v4 = in_addr()
+        var v6 = in6_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
             out.append(0x01)
             withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
+        } else if inet_pton(AF_INET6, host, &v6) == 1 {
+            out.append(0x04)
+            withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
         } else {
             let nameBytes = Data(host.utf8.prefix(255))
             out.append(0x03)

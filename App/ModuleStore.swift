@@ -23,7 +23,10 @@ final class ModuleStore: ObservableObject {
     @Published var mitmEnabled: Bool {
         didSet {
             UserDefaults.standard.set(mitmEnabled, forKey: Self.mitmEnabledKey)
-            if mitmEnabled != oldValue { markPendingReconnect() }
+            if mitmEnabled != oldValue {
+                invalidatePayloadCache()
+                markPendingReconnect()
+            }
         }
     }
     @Published private(set) var enabledIDs: Set<String> = []
@@ -72,6 +75,7 @@ final class ModuleStore: ObservableObject {
     /// 重新读取真实状态：模块文件、启用表、改包开关、CA 文件与指纹、远程元数据。
     /// 模块页出现/App 回前台/VPN 状态变化/启停更新/CA 重生成后都调用。
     func reload() {
+        invalidatePayloadCache()
         mitmEnabled = UserDefaults.standard.bool(forKey: Self.mitmEnabledKey)
         enabledIDs = Set(UserDefaults.standard.stringArray(forKey: Self.enabledIDsKey) ?? [])
         lastReloadAt = Date()
@@ -177,18 +181,28 @@ final class ModuleStore: ObservableObject {
         return "就绪，待重连生效"
     }
 
+    private var cachedPayloadInfo: ModulePayloadCodec.Encoded?
+    private var payloadCacheValid = false
+
+    private func invalidatePayloadCache() {
+        payloadCacheValid = false
+        cachedPayloadInfo = nil
+    }
+
     @discardableResult
     func saveModule(id: String, text: String) -> MengYuModule {
+        let converted = ModuleEngine.convertEgernYAML(text) ?? text
         let safeID = id.lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_")).inverted)
             .joined(separator: "-")
         let finalID = safeID.isEmpty ? "module-\(Int(Date().timeIntervalSince1970))" : safeID
         let url = Self.modulesDirectory.appendingPathComponent("\(finalID).sgmodule")
-        try? text.write(to: url, atomically: true, encoding: .utf8)
+        try? converted.write(to: url, atomically: true, encoding: .utf8)
+        invalidatePayloadCache()
         markPendingReconnect()
         reload()
         return modules.first { $0.id == finalID }
-            ?? ModuleEngine.parse(id: finalID, text: text)
+            ?? ModuleEngine.parse(id: finalID, text: converted)
     }
 
     func deleteModule(_ id: String) {
@@ -197,6 +211,7 @@ final class ModuleStore: ObservableObject {
         remoteMeta.removeValue(forKey: id)
         saveRemoteMeta()
         setEnabled(id, enabled: false)
+        invalidatePayloadCache()
         markPendingReconnect()
         reload()
     }
@@ -206,12 +221,14 @@ final class ModuleStore: ObservableObject {
     @discardableResult
     func generateCA() -> Bool {
         guard let material = CertificateFactory.makeCA() else { return false }
+        let savedKey = KeychainStore.saveData(material.privateKeyData, account: Self.caKeyAccount)
+        guard savedKey else { return false }
         do {
             try material.certificateDER.write(to: Self.caCertificateURL, options: [.atomic])
         } catch {
             return false
         }
-        KeychainStore.saveData(material.privateKeyData, account: Self.caKeyAccount)
+        invalidatePayloadCache()
         markPendingReconnect()
         reload()
         return caExists
@@ -241,26 +258,36 @@ final class ModuleStore: ObservableObject {
         payloadTooLargeNotice = notice
     }
 
-    /// 连接时传给扩展的 MITM 载荷（去重+zlib 压缩，见 ModulePayloadCodec）；
-    /// 未启用或无 CA/无启用模块时 nil。
+    /// 连接时传给扩展的 MITM 载荷（带缓存避免 SwiftUI body 每次击键重算 Keychain + zlib）。
     func extensionPayloadInfo() -> ModulePayloadCodec.Encoded? {
-        guard payloadMissingReason == nil, let ca = caMaterial() else { return nil }
-        return ModulePayloadCodec.encode(
+        guard payloadMissingReason == nil else {
+            invalidatePayloadCache()
+            return nil
+        }
+        if payloadCacheValid {
+            return cachedPayloadInfo
+        }
+        guard let ca = caMaterial() else {
+            invalidatePayloadCache()
+            return nil
+        }
+        let encoded = ModulePayloadCodec.encode(
             caCert: ca.certificateDER, caKey: ca.privateKeyData,
             modules: enabledModules.map { (id: $0.id, text: $0.rawText) })
+        cachedPayloadInfo = encoded
+        payloadCacheValid = true
+        return encoded
     }
 
     func extensionPayload() -> String? {
         extensionPayloadInfo()?.payload
     }
 
-    /// 下载一个远程文件：先走梦屿本地 mihomo 代理（127.0.0.1:3080，
-    /// 按分流规则出站，GitHub raw 等直连被墙的脚本源靠它），失败再直连。
-    /// 校验 HTTP 状态，失败原因带状态码/错误码，不再无声吞掉。
+    /// 下载一个远程文件：先走梦屿本地 mihomo 代理（127.0.0.1:3080），失败再直连；用完立即释放临时 URLSession。
     private func downloadRemote(_ url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
-        request.setValue("MengYu/0.7.5", forHTTPHeaderField: "User-Agent")
+        request.setValue("MengYu/0.8.1", forHTTPHeaderField: "User-Agent")
 
         let proxyConfig = URLSessionConfiguration.ephemeral
         proxyConfig.connectionProxyDictionary = [
@@ -268,8 +295,9 @@ final class ModuleStore: ObservableObject {
             "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 3080,
         ]
         proxyConfig.timeoutIntervalForRequest = 20
-        let sessions = [URLSession(configuration: proxyConfig),
-                        URLSession.shared]
+        let proxySession = URLSession(configuration: proxyConfig)
+        defer { proxySession.finishTasksAndInvalidate() }
+        let sessions = [proxySession, URLSession.shared]
         var lastReason = "未知错误"
         for session in sessions {
             do {
@@ -294,7 +322,7 @@ final class ModuleStore: ObservableObject {
             NSLocalizedDescriptionKey: "本地代理与直连均失败（\(lastReason)）"])
     }
 
-    /// 下载模块全文（Egern YAML 先转换）并内嵌远程脚本。
+    /// 下载模块全文（Egern YAML 先转换）并按 URL 去重内嵌远程脚本。
     private func fetchModuleText(
         from url: URL
     ) async throws -> (text: String, fetched: Int, failed: [String]) {
@@ -309,13 +337,24 @@ final class ModuleStore: ObservableObject {
         let parsed = ModuleEngine.parse(id: "import", text: text)
         var fetched = 0
         var failed: [String] = []
+        var downloadedByURL: [String: String] = [:]
+        var embeddedNames: Set<String> = []
         for script in parsed.scripts where script.code.isEmpty {
-            guard let path = script.scriptPath,
+            guard !embeddedNames.contains(script.name),
+                  let path = script.scriptPath,
                   let scriptURL = URL(string: path) else { continue }
+            if let cachedCode = downloadedByURL[path] {
+                text += "\n[Script Code \(script.name)]\n" + cachedCode + "\n"
+                embeddedNames.insert(script.name)
+                fetched += 1
+                continue
+            }
             do {
                 let scriptData = try await downloadRemote(scriptURL)
                 if let code = String(data: scriptData, encoding: .utf8) {
+                    downloadedByURL[path] = code
                     text += "\n[Script Code \(script.name)]\n" + code + "\n"
+                    embeddedNames.insert(script.name)
                     fetched += 1
                 } else {
                     failed.append("\(script.name)（非文本）")
@@ -356,7 +395,7 @@ final class ModuleStore: ObservableObject {
         }
     }
 
-    /// 更新一个远程模块：有变化才替换（启用状态不变），失败保留旧版。
+    /// 更新一个远程模块：有变化才替换（启用状态不变）；若远程脚本下载不完整则绝不覆盖本地可用脚本。
     @discardableResult
     func updateRemoteModule(_ id: String) async -> String {
         guard let meta = remoteMeta[id],
@@ -367,9 +406,19 @@ final class ModuleStore: ObservableObject {
         defer { updatingIDs.remove(id) }
         do {
             let result = try await fetchModuleText(from: url)
-            let current = modules.first { $0.id == id }?.rawText
+            let currentModule = modules.first { $0.id == id }
+            let currentHasEmbeddedCode = currentModule?.scripts.contains(where: { !$0.code.isEmpty }) == true
+            if !result.failed.isEmpty && currentHasEmbeddedCode {
+                let errMsg = "部分远程脚本下载失败（\(result.failed.joined(separator: ","))），保留本地旧版"
+                remoteMeta[id] = ModuleRemoteMeta(
+                    sourceURL: meta.sourceURL, updatedAt: meta.updatedAt, lastError: errMsg)
+                saveRemoteMeta()
+                return errMsg
+            }
+            let current = currentModule?.rawText
             remoteMeta[id] = ModuleRemoteMeta(
-                sourceURL: meta.sourceURL, updatedAt: Date(), lastError: nil)
+                sourceURL: meta.sourceURL, updatedAt: Date(),
+                lastError: result.failed.isEmpty ? nil : result.failed.joined(separator: ","))
             saveRemoteMeta()
             if current == result.text {
                 reload()

@@ -39,15 +39,36 @@ enum ConfigInjector {
         geodata: GeodataAvailability = .none,
         controllerAddress: String? = nil,
         controllerSecret: String? = nil,
-        quicBlockHosts: [String] = []
+        quicBlockHosts: [String] = [],
+        extraRules: [String] = []
     ) -> String {
-        var body = stripTopLevelKeys(userYAML, keys: overriddenKeys)
+        let normalizedYAML = userYAML
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var body = stripTopLevelKeys(normalizedYAML, keys: overriddenKeys)
         body = stripUnavailableGeoReferences(body, geodata: geodata)
         let tsubasaRewrite = TsubasaYAMLTools.rewriteForSidecar(
             yaml: body,
             basePort: SharedState.tsubasaBasePort
         )
         body = tsubasaRewrite.rewrittenYAML
+
+        // 收集所有域名型 Tsubasa 服务端地址，注入 fake-ip-filter，防止默认 fake-ip DNS 把旁路拨号黑洞到 198.18.0.x。
+        var tsubasaDomainHosts: [String] = []
+        var seenHost: Set<String> = []
+        func collectDomain(_ host: String) {
+            let clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty, !Self.isIPLiteral(clean), !seenHost.contains(clean) else { return }
+            seenHost.insert(clean)
+            tsubasaDomainHosts.append(clean)
+        }
+        for mapping in tsubasaRewrite.mappings {
+            collectDomain(mapping.node.server)
+            for ep in mapping.node.candidateEndpoints() {
+                collectDomain(ep.host)
+            }
+        }
+
         var header = """
         port: \(SharedState.httpPort)
         socks-port: \(SharedState.socksPort)
@@ -75,25 +96,86 @@ enum ConfigInjector {
             header += "\n  loopback-address:\n    - \(SharedState.loopbackAddress)"
         }
         var result = header + "\n" + body
+        if !extraRules.isEmpty {
+            result = insertRulesAtTop(result, rules: extraRules)
+        }
         if !quicBlockHosts.isEmpty {
             result = insertQUICBlockRules(result, hosts: quicBlockHosts)
         }
-        if !containsTopLevelKey(body, key: "dns") {
-            result += """
+        if !containsTopLevelKey(result, key: "dns") {
+            var dnsBlock = """
 
             dns:
               enable: true
               enhanced-mode: fake-ip
               fake-ip-range: 198.18.0.1/16
+            """
+            if !tsubasaDomainHosts.isEmpty {
+                dnsBlock += "\n  fake-ip-filter:"
+                for h in tsubasaDomainHosts {
+                    dnsBlock += "\n    - '\(h)'"
+                }
+            }
+            dnsBlock += """
+
               nameserver:
                 - 223.5.5.5
                 - 8.8.8.8
             """
+            result += dnsBlock
+        } else if !tsubasaDomainHosts.isEmpty {
+            result = insertFakeIPFilterHosts(result, hosts: tsubasaDomainHosts)
         }
-        if !containsTopLevelKey(body, key: "rules") {
+        // 以注入后的 result 检查 rules，避免 insertQUICBlockRules 已新建 rules: 后又追加第二段覆盖掉。
+        if !containsTopLevelKey(result, key: "rules") {
             result += "\nrules:\n  - MATCH,DIRECT\n"
         }
         return result
+    }
+
+    private static func isIPLiteral(_ host: String) -> Bool {
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return true }
+        var v6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 { return true }
+        return false
+    }
+
+    /// 在已有 `dns:` 节里追加 Tsubasa 服务端域名到 `fake-ip-filter`。
+    private static func insertFakeIPFilterHosts(_ yaml: String, hosts: [String]) -> String {
+        guard !hosts.isEmpty else { return yaml }
+        var lines = yaml.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let dnsIdx = lines.firstIndex(where: { topLevelKey(of: $0)?.lowercased() == "dns" }) else {
+            return yaml
+        }
+        var dnsEnd = lines.count
+        for i in (dnsIdx + 1)..<lines.count {
+            if topLevelKey(of: lines[i]) != nil {
+                dnsEnd = i
+                break
+            }
+        }
+        if let filterIdx = (dnsIdx + 1..<dnsEnd).first(where: {
+            let t = lines[$0].trimmingCharacters(in: .whitespaces)
+            return t == "fake-ip-filter:" || t.hasPrefix("fake-ip-filter: #")
+        }) {
+            let baseIndent = String(lines[filterIdx].prefix(while: { $0 == " " || $0 == "\t" }))
+            var itemIndent = baseIndent + "  "
+            for i in (filterIdx + 1)..<dnsEnd {
+                let t = lines[i].trimmingCharacters(in: .whitespaces)
+                if t.isEmpty || t.hasPrefix("#") { continue }
+                if t.hasPrefix("- ") {
+                    itemIndent = String(lines[i].prefix(while: { $0 == " " || $0 == "\t" }))
+                }
+                break
+            }
+            let injected = hosts.map { "\(itemIndent)- '\($0)'" }
+            lines.insert(contentsOf: injected, at: filterIdx + 1)
+            return lines.joined(separator: "\n")
+        }
+        let block = ["  fake-ip-filter:"] + hosts.map { "    - '\($0)'" }
+        lines.insert(contentsOf: block, at: dnsEnd)
+        return lines.joined(separator: "\n")
     }
 
     /// ProjectClash/Clash 在 iOS NE 下禁止联网拉 GeoData，若配置含未预置的 GEOIP/GEOSITE/IP-ASN
@@ -102,16 +184,19 @@ enum ConfigInjector {
         _ yaml: String,
         geodata: GeodataAvailability
     ) -> String {
+        let normalized = yaml
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         if geodata.hasGeoIP && geodata.hasGeoSite && geodata.hasASN {
-            return yaml
+            return normalized
         }
         var out: [String] = []
         var currentSection: String? = nil
         var skippingIndentedBlockIndent: Int? = nil
 
-        for rawLine in yaml.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             let indent = line.prefix(while: { $0 == " " || $0 == "\t" }).count
 
             if let blockIndent = skippingIndentedBlockIndent {
@@ -146,14 +231,12 @@ enum ConfigInjector {
                     continue
                 }
                 if !geodata.hasGeoSite {
-                    // fallback-filter.geosite 列表整段跳过
-                    if lower == "geosite:" || lower.hasPrefix("geosite: [") {
-                        if lower == "geosite:" {
+                    if lower == "geosite:" || lower.hasPrefix("geosite: #") || lower.hasPrefix("geosite: [") {
+                        if !lower.hasPrefix("geosite: [") {
                             skippingIndentedBlockIndent = indent
                         }
                         continue
                     }
-                    // fake-ip-filter / nameserver-policy 里的 geosite:... 条目
                     if lower.contains("geosite:") {
                         if !trimmed.hasPrefix("-"), trimmed.hasSuffix(":") {
                             skippingIndentedBlockIndent = indent
@@ -175,14 +258,13 @@ enum ConfigInjector {
         geodata: GeodataAvailability
     ) -> Bool {
         guard trimmed.hasPrefix("-") else { return false }
-        var body = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+        var body = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
         if (body.hasPrefix("'") && body.hasSuffix("'"))
             || (body.hasPrefix("\"") && body.hasSuffix("\"")), body.count >= 2 {
             body = String(body.dropFirst().dropLast())
         }
         let upper = body.uppercased()
         if !geodata.hasGeoIP {
-            // 保留 GEOIP,LAN 与 SRC-GEOIP,LAN（内核不要求预置 GeoIP 文件）
             if matchesGeoToken(upper, tokens: ["GEOIP", "SRC-GEOIP"], allowLAN: true) {
                 return true
             }
@@ -212,7 +294,7 @@ enum ConfigInjector {
             for match in regex.matches(in: upperRule, range: range) {
                 if allowLAN, match.numberOfRanges > 1,
                    let valueRange = Range(match.range(at: 1), in: upperRule) {
-                    let arg = upperRule[valueRange].trimmingCharacters(in: .whitespaces)
+                    let arg = upperRule[valueRange].trimmingCharacters(in: .whitespacesAndNewlines)
                     if arg == "LAN" { continue }
                 }
                 return true
@@ -221,27 +303,18 @@ enum ConfigInjector {
         return false
     }
 
-    /// MITM 域名拦截 UDP/QUIC，逼流量回落 TCP 才能被改包代理解密
-    /// （Surge/Loon YouTube 模块同款做法）。规则插到 rules 最前面。
-    static func insertQUICBlockRules(_ yaml: String, hosts: [String]) -> String {
-        var ruleLines: [String] = []
-        for host in hosts where !host.hasPrefix("-") {
-            if host.hasPrefix("*.") {
-                ruleLines.append(
-                    "  - AND,((DOMAIN-SUFFIX,\(host.dropFirst(2))),(NETWORK,UDP)),REJECT")
-            } else if !host.contains("*") {
-                ruleLines.append(
-                    "  - AND,((DOMAIN,\(host)),(NETWORK,UDP)),REJECT")
-            }
-        }
-        guard !ruleLines.isEmpty else { return yaml }
-        var lines = yaml.split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-        if let idx = lines.firstIndex(where: {
-            $0.trimmingCharacters(in: .whitespaces) == "rules:"
-                && !$0.hasPrefix(" ") && !$0.hasPrefix("\t")
-        }) {
-            // 与既有规则条目同缩进，避免注入行缩进更深把后续规则吞成一条多行标量
+    /// 通用规则前插工具：把规则插到 `rules:` 最前面，遵循既有缩进，无 `rules:` 时自动创建。
+    static func insertRulesAtTop(_ yaml: String, rules: [String]) -> String {
+        let normalized = yaml
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let cleanRules = rules
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        guard !cleanRules.isEmpty else { return normalized }
+        let formatted = cleanRules.map { $0.hasPrefix("- ") ? $0 : "- \($0)" }
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if let idx = lines.firstIndex(where: { topLevelKey(of: $0)?.lowercased() == "rules" }) {
             var indent = "  "
             for line in lines[(idx + 1)...] {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -251,21 +324,40 @@ enum ConfigInjector {
                 }
                 break
             }
-            let adjusted = ruleLines.map { indent + $0.trimmingCharacters(in: .whitespaces) }
+            let adjusted = formatted.map { indent + $0 }
             lines.insert(contentsOf: adjusted, at: idx + 1)
             return lines.joined(separator: "\n")
         }
-        return yaml + "\nrules:\n" + ruleLines.joined(separator: "\n")
+        return normalized + "\nrules:\n" + formatted.map { "  \($0)" }.joined(separator: "\n")
             + "\n  - MATCH,DIRECT\n"
+    }
+
+    /// MITM 域名拦截 UDP/QUIC，逼流量回落 TCP 才能被改包代理解密
+    /// （Surge/Loon YouTube 模块同款做法）。规则插到 rules 最前面。
+    static func insertQUICBlockRules(_ yaml: String, hosts: [String]) -> String {
+        var ruleLines: [String] = []
+        for host in hosts where !host.hasPrefix("-") {
+            if host.hasPrefix("*.") {
+                ruleLines.append(
+                    "AND,((DOMAIN-SUFFIX,\(host.dropFirst(2))),(NETWORK,UDP)),REJECT")
+            } else if !host.contains("*") {
+                ruleLines.append(
+                    "AND,((DOMAIN,\(host)),(NETWORK,UDP)),REJECT")
+            }
+        }
+        return insertRulesAtTop(yaml, rules: ruleLines)
     }
 
     /// 删除指定顶层键及其缩进子行。顶层键 = 行首无缩进的 `key:`。
     static func stripTopLevelKeys(_ yaml: String, keys: Set<String>) -> String {
+        let normalized = yaml
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         var kept: [String] = []
         var skipping = false
-        for line in yaml.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        for line in normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
             if let key = topLevelKey(of: line) {
-                skipping = keys.contains(key)
+                skipping = keys.contains(key.lowercased())
             }
             if !skipping { kept.append(line) }
         }
@@ -273,7 +365,13 @@ enum ConfigInjector {
     }
 
     static func containsTopLevelKey(_ yaml: String, key: String) -> Bool {
-        yaml.split(separator: "\n").contains { topLevelKey(of: String($0)) == key }
+        let target = key.lowercased()
+        let normalized = yaml
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return normalized.split(separator: "\n").contains {
+            topLevelKey(of: String($0))?.lowercased() == target
+        }
     }
 
     private static func topLevelKey(of line: String) -> String? {
@@ -281,7 +379,12 @@ enum ConfigInjector {
             return nil
         }
         guard let colon = line.firstIndex(of: ":") else { return nil }
-        let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+        var key = String(line[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.count >= 2,
+           (key.hasPrefix("'") && key.hasSuffix("'"))
+            || (key.hasPrefix("\"") && key.hasSuffix("\"")) {
+            key = String(key.dropFirst().dropLast())
+        }
         return key.isEmpty ? nil : key
     }
 }

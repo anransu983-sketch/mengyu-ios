@@ -12,12 +12,17 @@ enum CaptureSample {
         let declaredText = ct.contains("json") || ct.contains("text")
             || ct.contains("javascript") || ct.contains("xml")
             || ct.contains("x-www-form-urlencoded")
-        if declaredText, body.count <= 64 * 1024,
-           let text = String(data: body, encoding: .utf8) {
-            return " 样本:\(SensitiveMasker.maskText(String(text.prefix(600))))"
+        if declaredText {
+            if body.count <= 64 * 1024,
+               let text = String(data: body, encoding: .utf8) {
+                return " 样本:\(SensitiveMasker.maskText(String(text.prefix(600))))"
+            }
+            let prefixData = Data(body.prefix(1024))
+            let preview = String(decoding: prefixData, as: UTF8.self)
+            return " 文本样本[ct=\(ct) \(body.count)B]:\(SensitiveMasker.maskText(String(preview.prefix(400))))"
         }
-        if !declaredText, isMostlyPrintableText(body),
-           let text = String(data: body, encoding: .utf8), body.count <= 64 * 1024 {
+        if body.count <= 64 * 1024, isMostlyPrintableText(body),
+           let text = String(data: body, encoding: .utf8) {
             return " 样本:\(SensitiveMasker.maskText(String(text.prefix(600))))"
         }
         let histogram = protobufFieldHistogram(body)
@@ -30,6 +35,7 @@ enum CaptureSample {
     }
 
     static func isMostlyPrintableText(_ body: Data) -> Bool {
+        guard body.count <= 64 * 1024 else { return false }
         let sample = body.prefix(512)
         guard !sample.isEmpty else { return false }
         let printable = sample.filter {
@@ -106,6 +112,7 @@ enum CaptureSample {
 /// 窗口过期后的下一条带上「窗口内共 N 次」汇总，不刷屏淹没有效行。
 final class FailureLogDeduper: @unchecked Sendable {
     static let windowSeconds: TimeInterval = 60
+    static let maxEntries = 256
     private let lock = NSLock()
     private var entries: [String: (windowStart: Date, count: Int)] = [:]
 
@@ -113,6 +120,16 @@ final class FailureLogDeduper: @unchecked Sendable {
     func line(key: String, message: String, now: Date = Date()) -> String? {
         lock.lock()
         defer { lock.unlock() }
+        if entries.count >= Self.maxEntries {
+            entries = entries.filter { now.timeIntervalSince($0.value.windowStart) < Self.windowSeconds * 2 }
+            if entries.count >= Self.maxEntries {
+                let oldestKeys = entries
+                    .sorted { $0.value.windowStart < $1.value.windowStart }
+                    .prefix(entries.count - Self.maxEntries / 2)
+                    .map(\.key)
+                for k in oldestKeys { entries.removeValue(forKey: k) }
+            }
+        }
         if let entry = entries[key],
            now.timeIntervalSince(entry.windowStart) < Self.windowSeconds {
             entries[key] = (entry.windowStart, entry.count + 1)
@@ -134,7 +151,7 @@ final class FailureLogDeduper: @unchecked Sendable {
 }
 
 /// fail-open 熔断：同一 host 上游连续失败达阈值后，冷却期内对该 host 透传不解密
-/// （先保证 App 能正常用），冷却后自动重试 MITM（半开试探一次）。
+/// （先保证 App 能正常用），冷却后仅放行单个半开试探，试探失败立刻重开冷却。
 /// 保守值：连续失败 5 次熔断，冷却 300 秒。
 final class MITMCircuitBreaker: @unchecked Sendable {
     static let failureThreshold = 5
@@ -143,16 +160,16 @@ final class MITMCircuitBreaker: @unchecked Sendable {
     private let lock = NSLock()
     private var consecutiveFailures: [String: Int] = [:]
     private var openUntil: [String: Date] = [:]
+    private var probingHosts: Set<String> = []
 
-    /// 当前是否应透传（熔断中）。冷却到期自动半开：放行一次 MITM 试探。
+    /// 当前是否应透传（熔断中）。冷却到期自动半开：只放行 1 条 MITM 试探，避免并发惊群。
     func shouldBypass(host: String, now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard let until = openUntil[host] else { return false }
         if now < until { return true }
-        // 冷却到期：半开试探，失败计数清零重新累计
-        openUntil.removeValue(forKey: host)
-        consecutiveFailures[host] = 0
+        if probingHosts.contains(host) { return true }
+        probingHosts.insert(host)
         return false
     }
 
@@ -169,10 +186,14 @@ final class MITMCircuitBreaker: @unchecked Sendable {
         return openUntil.filter { now < $0.value }.map { $0.key }.sorted()
     }
 
-    /// 记录一次上游失败；刚触发熔断时返回提示文案，否则 nil。
+    /// 记录一次上游失败；刚触发熔断或半开试探失败重开时返回提示文案，否则 nil。
     func recordFailure(host: String, now: Date = Date()) -> String? {
         lock.lock()
         defer { lock.unlock() }
+        if probingHosts.remove(host) != nil {
+            openUntil[host] = now.addingTimeInterval(Self.cooldownSeconds)
+            return "[mitm] 半开试探失败 host=\(host)：继续熔断透传 \(Int(Self.cooldownSeconds)) 秒"
+        }
         let count = (consecutiveFailures[host] ?? 0) + 1
         consecutiveFailures[host] = count
         if count >= Self.failureThreshold, openUntil[host] == nil {
@@ -187,6 +208,7 @@ final class MITMCircuitBreaker: @unchecked Sendable {
         lock.lock()
         consecutiveFailures[host] = 0
         openUntil.removeValue(forKey: host)
+        probingHosts.remove(host)
         lock.unlock()
     }
 }

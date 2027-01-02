@@ -33,13 +33,11 @@ enum ModulePayloadCodec {
     static func encode(
         caCert: Data, caKey: Data, modules: [(id: String, text: String)]
     ) -> Encoded? {
-        // 旧格式大小作对照（原始字节数）
-        let legacy: [String: Any] = [
-            "caCert": caCert.base64EncodedString(),
-            "caKey": caKey.base64EncodedString(),
-            "modules": modules.map { ["id": $0.id, "text": $0.text] },
-        ]
-        let rawBytes = (try? JSONSerialization.data(withJSONObject: legacy))?.count ?? 0
+        let caCertB64 = caCert.base64EncodedString()
+        let caKeyB64 = caKey.base64EncodedString()
+        // 不再额外构建整份未压缩 legacy JSON 翻倍内存，直接按明文尺寸估算原始字节数
+        let rawBytes = caCertB64.utf8.count + caKeyB64.utf8.count
+            + modules.reduce(64) { $0 + $1.id.utf8.count + $1.text.utf8.count + 32 }
 
         var uniqueScripts: [String] = []
         var scriptIndex: [String: Int] = [:]
@@ -59,8 +57,8 @@ enum ModulePayloadCodec {
         }
 
         let inner: [String: Any] = [
-            "caCert": caCert.base64EncodedString(),
-            "caKey": caKey.base64EncodedString(),
+            "caCert": caCertB64,
+            "caKey": caKeyB64,
             "scripts": uniqueScripts,
             "modules": dedupedModules,
         ]
@@ -132,6 +130,9 @@ enum ModulePayloadCodec {
     private static func dedupeScriptSections(
         _ text: String, indexForCode: (String) -> Int
     ) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         var out: [String] = []
         var codeLines: [String]? = nil
         func flush() {
@@ -140,10 +141,10 @@ enum ModulePayloadCodec {
             out.append("\(refPrefix)\(indexForCode(code))\(refSuffix)")
             codeLines = nil
         }
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let isSection = trimmed.hasPrefix("[") && trimmed.hasSuffix("]")
+            let isSection = ModuleEngine.isModuleSectionHeader(trimmed)
             if codeLines != nil {
                 if isSection {
                     flush()
@@ -154,7 +155,8 @@ enum ModulePayloadCodec {
             }
             out.append(line)
             if isSection,
-               trimmed.dropFirst().dropLast().lowercased().hasPrefix("script code ") {
+               trimmed.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+                   .lowercased().hasPrefix("script code ") {
                 codeLines = []
             }
         }
@@ -163,7 +165,10 @@ enum ModulePayloadCodec {
     }
 
     private static func restoreScriptSections(_ text: String, scripts: [String]) -> String {
-        text.split(separator: "\n", omittingEmptySubsequences: false).map { rawLine in
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return normalized.split(separator: "\n", omittingEmptySubsequences: false).map { rawLine in
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix(refPrefix), trimmed.hasSuffix(refSuffix),
