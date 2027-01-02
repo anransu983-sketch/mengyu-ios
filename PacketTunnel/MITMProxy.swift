@@ -26,7 +26,10 @@ final class MITMProxy: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private let lock = NSLock()
-    private let slots = DispatchSemaphore(value: 20)
+    // 必须 static：实例信号量在连接处理中被 wait 扣减时，若 MITMProxy 先 deinit，
+    // libdispatch 会因 Semaphore deallocated while in use 直接 SIGTRAP 杀掉整个隧道扩展
+    //（0.8.1 崩溃报告定案，0.8.2 同代码未改）。
+    private static let slots = DispatchSemaphore(value: 20)
     /// 上游缓冲抓取+脚本执行并发上限（持锁跨越 fetch → 脚本改写 → 写回客户端，严控内存内同时存在的整包数量）。
     private static let fetchSemaphore = DispatchSemaphore(value: 2)
     private var identityCache: [String: SecIdentity] = [:]
@@ -116,11 +119,11 @@ final class MITMProxy: @unchecked Sendable {
                 continue
             }
             setNoSigPipe(client)
-            slots.wait()
+            Self.slots.wait()
             Thread.detachNewThread { [weak self] in
                 defer {
                     close(client)
-                    self?.slots.signal()
+                    Self.slots.signal()
                 }
                 autoreleasepool {
                     self?.handle(clientFD: client)
