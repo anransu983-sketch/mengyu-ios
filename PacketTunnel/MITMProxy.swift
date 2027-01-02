@@ -64,6 +64,19 @@ final class MITMProxy: @unchecked Sendable {
         running = true
         lock.unlock()
         TunnelLog.log("[mitm] 改包代理已监听 127.0.0.1:\(port)，模块 \(config.modules.count) 个，MITM 域名 \(mitmHostnames.joined(separator: ","))")
+        // 脚本清单进日志：脚本没命中时先确认隧道侧到底加载了哪些
+        // 脚本（名称/类型/binary/代码字节/pattern），不用靠猜。
+        for module in config.modules {
+            if module.scripts.isEmpty {
+                TunnelLog.log("[mitm] 模块 \(module.name) 无脚本（改写 \(module.urlRewrites.count) 条）")
+            }
+            for script in module.scripts {
+                TunnelLog.log(
+                    "[mitm] 已加载脚本 \(script.name) type=\(script.type)"
+                    + " binary=\(script.binaryBody) code=\(script.code.utf8.count)B"
+                    + " pattern=\(String(script.pattern.prefix(200)))")
+            }
+        }
         Thread.detachNewThread { [weak self] in
             self?.acceptLoop()
         }
@@ -394,6 +407,19 @@ final class MITMProxy: @unchecked Sendable {
     ) -> [String] {
         var applied: [String] = []
         let contentType = (response.header("content-type") ?? "").lowercased()
+        let responseScripts = config.modules.flatMap { $0.scripts }
+            .filter { $0.type == "http-response" }
+        let matchedScripts = responseScripts.filter {
+            ModuleEngine.regexMatches($0.pattern, url)
+        }
+        if matchedScripts.isEmpty {
+            let pathOnly = url.split(separator: "?", maxSplits: 1).first
+                .map(String.init) ?? url
+            TunnelLog.logDeduped(
+                key: "resp-script-nomatch|\(pathOnly)",
+                "[mitm] 无响应脚本命中 \(pathOnly)"
+                + "（已加载响应脚本 \(responseScripts.count) 个）")
+        }
 
         // 1) binary-body-mode 响应脚本：不看 content-type，protobuf 也跑。
         for module in config.modules {
