@@ -1702,11 +1702,11 @@ do {
         mitmHostnames: ["*.googlevideo.com"],
         loopbackEnabled: false,
         urlRewritePatterns: ["^http://ads\\.example\\.com/"])
-    check("0.8.2 含明文HTTP改写回退全域名", httpRewriteDomains == [""], "\(httpRewriteDomains)")
+    check("1.0.2 明文HTTP改写不回退全域名", httpRewriteDomains == ["googlevideo.com"], "\(httpRewriteDomains)")
     let wildcardAll = ProxyMatchDomainBuilder.matchDomains(
         mitmHostnames: ["*"],
         loopbackEnabled: false)
-    check("0.8.2 通配*回退全域名", wildcardAll == [""], "\(wildcardAll)")
+    check("1.0.2 通配*跳过不接管", wildcardAll == [], "\(wildcardAll)")
 }
 
 if failures > 0 {
