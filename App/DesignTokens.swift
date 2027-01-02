@@ -262,7 +262,7 @@ private struct EntranceModifier: ViewModifier {
     func body(content: Content) -> some View {
         MotionAware { motion, _ in
             content
-                .opacity(shown ? 1 : 0)
+                .opacity(shown || !motion.active ? 1 : 0)
                 .scaleEffect(shown || !motion.active ? 1 : 0.97)
                 .offset(y: shown || !motion.active ? 0 : 8)
                 .onAppear {
