@@ -74,6 +74,7 @@ final class MITMProxy: @unchecked Sendable {
                 TunnelLog.log(
                     "[mitm] 已加载脚本 \(script.name) type=\(script.type)"
                     + " binary=\(script.binaryBody) code=\(script.code.utf8.count)B"
+                    + " argument=\((script.argument ?? "").utf8.count)B"
                     + " pattern=\(String(script.pattern.prefix(200)))")
             }
         }
@@ -339,10 +340,13 @@ final class MITMProxy: @unchecked Sendable {
                  "host", "content-length"]
                     .contains($0.name.lowercased())
             }
-            guard let fetched = UpstreamFetcher.fetch(
+            Self.fetchSemaphore.wait()
+            let fetchedResult = UpstreamFetcher.fetch(
                 url: url, method: request.method,
                 headers: request.headers, body: requestBody,
-                proxyPort: config.upstreamPort) else {
+                proxyPort: config.upstreamPort)
+            Self.fetchSemaphore.signal()
+            guard let fetched = fetchedResult else {
                 TunnelLog.logDeduped(
                     key: "upstream-fail|\(host)",
                     "[mitm] \(host) 上游 HTTPS 请求失败 server=false（MITM→上游方向，已重试 1 次仍失败）")
@@ -486,8 +490,15 @@ final class MITMProxy: @unchecked Sendable {
             }
         }
 
-        // 2) Body Rewrite：只对文本响应。
-        if body.count <= 2 * 1024 * 1024,
+        // 2) Body Rewrite：只对文本响应（二进制 content-type 直接跳过，
+        // 避免对几百 KB protobuf 做整包 UTF-8 转换尝试）。
+        let binaryContentType = contentType.contains("protobuf")
+            || contentType.contains("octet-stream")
+            || contentType.contains("yt-ump")
+            || contentType.hasPrefix("video/")
+            || contentType.hasPrefix("audio/")
+            || contentType.hasPrefix("image/")
+        if !binaryContentType, body.count <= 2 * 1024 * 1024,
            let text = String(data: body, encoding: .utf8) {
             let result = ModuleEngine.applyBodyRewrites(
                 url: url, body: text, modules: config.modules)
@@ -1368,6 +1379,31 @@ enum ScriptRunner {
         """)
     }
 
+    /// Data 直达 JS Uint8Array（TypedArray C 接口），省掉
+    /// base64 字符串 + JS 逐字节解码的几份拷贝。
+    private static func uint8ArrayValue(
+        _ data: Data, context: JSContext
+    ) -> JSValue? {
+        let count = data.count
+        guard let buffer = malloc(max(count, 1)) else { return nil }
+        if count > 0 {
+            data.copyBytes(
+                to: buffer.assumingMemoryBound(to: UInt8.self), count: count)
+        }
+        var exception: JSValueRef?
+        let object = JSObjectMakeTypedArrayWithBytesNoCopy(
+            context.jsGlobalContextRef,
+            kJSTypedArrayTypeUint8Array,
+            buffer, count,
+            { pointer, _ in free(pointer) },
+            nil, &exception)
+        guard let object else {
+            free(buffer)
+            return nil
+        }
+        return JSValue(jsValueRef: object, in: context)
+    }
+
     /// $done 的 body 兼容四种写法：bodyBase64 字符串、body 字符串、
     /// body Uint8Array/ArrayBuffer（Surge binary-body-mode 标准）、body 数组。
     private static func doneBodyData(
@@ -1511,12 +1547,18 @@ enum ScriptRunner {
                           forKeyedSubscript: "__mengyuBodyBase64" as NSString)
         context.setObject(status,
                           forKeyedSubscript: "__mengyuStatus" as NSString)
+        if let bytes = Self.uint8ArrayValue(body, context: context) {
+            context.setObject(bytes,
+                              forKeyedSubscript: "__mengyuBodyBytes" as NSString)
+        }
         context.evaluateScript("""
         var $request = { url: __mengyuURL, method: 'POST', headers: __mengyuHeaders };
         var $response = {
           status: __mengyuStatus, headers: __mengyuHeaders,
           bodyBase64: __mengyuBodyBase64,
-          body: __mengyuBytesFromBase64(__mengyuBodyBase64)
+          body: (typeof __mengyuBodyBytes !== 'undefined')
+            ? __mengyuBodyBytes
+            : __mengyuBytesFromBase64(__mengyuBodyBase64)
         };
         """)
         context.evaluateScript(script.code)
