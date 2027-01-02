@@ -174,13 +174,13 @@ final class TunnelManager: ObservableObject {
             return
         }
         // 临时规则注入 rules 头部优先匹配（真实生效，日志只记条数）
-        let configYAML = StatsLogic.injectTempRules(
+        let injectedYAML = StatsLogic.injectTempRules(
             yaml: configYAML, rules: TempRuleStore.shared.rules)
         if TempRuleStore.shared.rules.contains(where: { $0.enabled }) {
             AppLog.log("[临时规则] 已注入 \(TempRuleStore.shared.rules.filter(\.enabled).count) 条")
         }
         // 连接前预检：格式不对/没节点直接弹窗，不让内核静默死
-        let report = ConfigInspect.inspect(configYAML)
+        let report = ConfigInspect.inspect(injectedYAML)
         AppLog.log("[连接] 配置预检：\(report.summary)")
         if let blocker = report.connectBlocker {
             lastError = blocker
@@ -194,11 +194,11 @@ final class TunnelManager: ObservableObject {
         isRetryingStaleSession = false
         connectAttemptAt = Date()
         AppLog.log(
-            "[连接] 开始连接「\(configName)」配置 \(configYAML.utf8.count) 字节，"
+            "[连接] 开始连接「\(configName)」配置 \(injectedYAML.utf8.count) 字节，"
             + "回环=\(loopback)，扩展=\(extensionBundleID)")
         do {
             let manager = try await ensureManager(
-                configYAML: configYAML, configName: configName, loopback: loopback)
+                configYAML: injectedYAML, configName: configName, loopback: loopback)
             AppLog.log(
                 "[连接] 偏好就绪 isEnabled=\(manager.isEnabled) "
                 + "状态=\(Self.statusName(manager.connection.status))，调用 startVPNTunnel")

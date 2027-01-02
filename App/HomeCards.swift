@@ -267,54 +267,68 @@ struct UsageCard: View {
                 Text("今天").tag(0); Text("本月").tag(1); Text("上月").tag(2)
             }
             .pickerStyle(.segmented)
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("下载").font(.caption2).foregroundStyle(.secondary)
-                    Text(ClashAPIClient.formatBytes(usage.download))
-                        .font(.headline.monospacedDigit())
+            totalsRow(usage)
+            splitBar(usage)
+            if period == 0 { hourlyChart(usage) }
+        }
+    }
+
+    private func totalsRow(_ usage: UsageDay) -> some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("下载").font(.caption2).foregroundStyle(.secondary)
+                Text(ClashAPIClient.formatBytes(usage.download))
+                    .font(.headline.monospacedDigit())
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("上传").font(.caption2).foregroundStyle(.secondary)
+                Text(ClashAPIClient.formatBytes(usage.upload))
+                    .font(.headline.monospacedDigit())
+            }
+            Spacer()
+            Text("合计 \(ClashAPIClient.formatBytes(usage.total))")
+                .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func splitBar(_ usage: UsageDay) -> some View {
+        let splitTotal = usage.proxyBytes + usage.directBytes
+        if splitTotal > 0 {
+            let proxyShare = StatsLogic.share(part: usage.proxyBytes, total: splitTotal)
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    Rectangle().fill(theme.primary)
+                        .frame(width: geo.size.width * proxyShare)
+                    Rectangle().fill(Color.secondary.opacity(0.35))
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("上传").font(.caption2).foregroundStyle(.secondary)
-                    Text(ClashAPIClient.formatBytes(usage.upload))
-                        .font(.headline.monospacedDigit())
-                }
+            }
+            .frame(height: 8)
+            .clipShape(Capsule())
+            HStack {
+                Text("代理 \(Int(proxyShare * 100))%")
                 Spacer()
-                Text("合计 \(ClashAPIClient.formatBytes(usage.total))")
-                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Text("直连 \(Int((1 - proxyShare) * 100))%")
             }
-            let splitTotal = usage.proxyBytes + usage.directBytes
-            if splitTotal > 0 {
-                GeometryReader { geo in
-                    HStack(spacing: 0) {
-                        Rectangle().fill(theme.primary)
-                            .frame(width: geo.size.width * StatsLogic.share(part: usage.proxyBytes, total: splitTotal))
-                        Rectangle().fill(Color.secondary.opacity(0.35))
-                    }
+            .font(.caption2).foregroundStyle(.secondary)
+        } else {
+            Text("连接后开始统计代理/直连占比").font(.caption2).foregroundStyle(.tertiary)
+        }
+    }
+
+    private func hourlyChart(_ usage: UsageDay) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .bottom, spacing: 2) {
+                let peak = max(usage.hourly.max() ?? 1, 1)
+                ForEach(0..<24, id: \.self) { h in
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(theme.derived(0).opacity(usage.hourly[h] > 0 ? 0.9 : 0.15))
+                        .frame(maxWidth: .infinity,
+                               height: max(3, 36 * CGFloat(usage.hourly[h]) / CGFloat(peak)))
                 }
-                .frame(height: 8)
-                .clipShape(Capsule())
-                HStack {
-                    Text("代理 \(Int(StatsLogic.share(part: usage.proxyBytes, total: splitTotal) * 100))%")
-                    Spacer()
-                    Text("直连 \(Int(StatsLogic.share(part: usage.directBytes, total: splitTotal) * 100))%")
-                }
-                .font(.caption2).foregroundStyle(.secondary)
-            } else {
-                Text("连接后开始统计代理/直连占比").font(.caption2).foregroundStyle(.tertiary)
             }
-            if period == 0 {
-                HStack(alignment: .bottom, spacing: 2) {
-                    let peak = max(usage.hourly.max() ?? 1, 1)
-                    ForEach(0..<24, id: \.self) { h in
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(theme.derived(0).opacity(usage.hourly[h] > 0 ? 0.9 : 0.15))
-                            .frame(maxWidth: .infinity,
-                                   height: max(3, 36 * CGFloat(usage.hourly[h]) / CGFloat(peak)))
-                    }
-                }
-                .frame(height: 36, alignment: .bottom)
-                Text("24 小时用量点阵柱图").font(.caption2).foregroundStyle(.tertiary)
-            }
+            .frame(height: 36, alignment: .bottom)
+            Text("24 小时用量点阵柱图").font(.caption2).foregroundStyle(.tertiary)
         }
     }
 }
