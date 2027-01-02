@@ -243,11 +243,51 @@ final class ModuleStore: ObservableObject {
         extensionPayloadInfo()?.payload
     }
 
+    /// 下载一个远程文件：先走梦屿本地 mihomo 代理（127.0.0.1:3080，
+    /// 按分流规则出站，GitHub raw 等直连被墙的脚本源靠它），失败再直连。
+    /// 校验 HTTP 状态，失败原因带状态码/错误码，不再无声吞掉。
+    private func downloadRemote(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("MengYu/0.7.5", forHTTPHeaderField: "User-Agent")
+
+        let proxyConfig = URLSessionConfiguration.ephemeral
+        proxyConfig.connectionProxyDictionary = [
+            "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 3080,
+            "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 3080,
+        ]
+        proxyConfig.timeoutIntervalForRequest = 20
+        let sessions = [URLSession(configuration: proxyConfig),
+                        URLSession.shared]
+        var lastReason = "未知错误"
+        for session in sessions {
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse,
+                   !(200..<300).contains(http.statusCode) {
+                    lastReason = "HTTP \(http.statusCode)"
+                    continue
+                }
+                if data.isEmpty {
+                    lastReason = "空响应"
+                    continue
+                }
+                return data
+            } catch let error as URLError {
+                lastReason = "网络错误 \(error.code.rawValue)"
+            } catch {
+                lastReason = error.localizedDescription
+            }
+        }
+        throw NSError(domain: "MengYuModule", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "本地代理与直连均失败（\(lastReason)）"])
+    }
+
     /// 下载模块全文（Egern YAML 先转换）并内嵌远程脚本。
     private func fetchModuleText(
         from url: URL
     ) async throws -> (text: String, fetched: Int, failed: [String]) {
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let data = try await downloadRemote(url)
         guard var text = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "MengYuModule", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "模块内容不是文本"])
@@ -262,15 +302,15 @@ final class ModuleStore: ObservableObject {
             guard let path = script.scriptPath,
                   let scriptURL = URL(string: path) else { continue }
             do {
-                let (scriptData, _) = try await URLSession.shared.data(from: scriptURL)
+                let scriptData = try await downloadRemote(scriptURL)
                 if let code = String(data: scriptData, encoding: .utf8) {
                     text += "\n[Script Code \(script.name)]\n" + code + "\n"
                     fetched += 1
                 } else {
-                    failed.append(script.name)
+                    failed.append("\(script.name)（非文本）")
                 }
             } catch {
-                failed.append(script.name)
+                failed.append("\(script.name)（\(error.localizedDescription)）")
             }
         }
         return (text, fetched, failed)

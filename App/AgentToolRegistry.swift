@@ -528,7 +528,7 @@ final class AgentToolRegistry: @unchecked Sendable {
         AgentToolDefinition(
             name: "write_module",
             title: "写改包模块",
-            description: "提交保存梦屿改包模块的提案（Surge 风格子集：[URL Rewrite] reject/reject-dict/reject-array/redirect、[Body Rewrite] json-del/json-set/regex-replace、[Script]+[Script Code 名称] JS 用 $response/$done、[MITM] hostname 清单）。enable=true 表示确认后保存并启用。全部走预览+用户手动确认，确认后回读 list_modules 核对并提示断开重连验证。先用 get_mitm_capture 看真实流量再写，不要凭空编域名。",
+            description: "提交保存梦屿改包模块的提案（Surge 风格子集：[URL Rewrite] reject/reject-dict/reject-array/redirect、[Body Rewrite] json-del/json-set/regex-replace、[Script]+[Script Code 名称] JS 用 $response/$done（binary 脚本 $response.body 为 Uint8Array、兼容 bodyBase64，console.log 回传隧道日志，$done({}) 保持原响应）、[MITM] hostname 清单）。enable=true 表示确认后保存并启用。全部走预览+用户手动确认，确认后回读 list_modules 核对并提示断开重连验证。先用 get_mitm_capture 看真实流量再写，不要凭空编域名。",
             scope: .writeModules,
             isWrite: true,
             inputSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"模块 ID，英文小写加连字符，如 bilibili-adblock"},"text":{"type":"string","description":"模块全文，含 #!name= 与各段"},"enable":{"type":"boolean","description":"是否直接启用，仅用户明确要求自动化时传 true"}},"required":["id","text"],"additionalProperties":false}"#

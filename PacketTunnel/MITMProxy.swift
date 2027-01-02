@@ -392,54 +392,107 @@ final class MITMProxy: @unchecked Sendable {
     private func rewriteResponse(
         url: String, response: inout HTTPMessage, body: inout Data
     ) -> [String] {
-        var binaryApplied: [String] = []
-        if body.count <= 4 * 1024 * 1024 {
-            for module in config.modules {
-                for script in module.scripts
-                where script.type == "http-response" && script.binaryBody
-                    && !script.code.isEmpty
-                    && ModuleEngine.regexMatches(script.pattern, url) {
+        var applied: [String] = []
+        let contentType = (response.header("content-type") ?? "").lowercased()
+
+        // 1) binary-body-mode 响应脚本：不看 content-type，protobuf 也跑。
+        for module in config.modules {
+            for script in module.scripts
+            where script.type == "http-response" && script.binaryBody
+                && ModuleEngine.regexMatches(script.pattern, url) {
+                guard !script.code.isEmpty else {
+                    TunnelLog.logDeduped(
+                        key: "resp-script-empty|\(script.name)",
+                        "[mitm] 响应脚本 \(script.name) 命中但没有内嵌代码（远程脚本下载失败），跳过")
+                    continue
+                }
+                guard body.count <= 4 * 1024 * 1024 else {
+                    TunnelLog.logDeduped(
+                        key: "resp-script-large|\(script.name)",
+                        "[mitm] 响应脚本 \(script.name) 跳过：响应体 \(body.count)B 超过 4MB 上限")
+                    continue
+                }
+                TunnelLog.logDeduped(
+                    key: "resp-script-hit|\(script.name)",
+                    "[mitm] 响应脚本 \(script.name) 命中 content-type=\(contentType) \(body.count)B binary=true")
+                if let scripted = ScriptRunner.runBinary(
+                    script: script, url: url,
+                    status: response.statusCode,
+                    headers: response.headers, body: body) {
+                    if scripted != body {
+                        body = scripted
+                        applied.append("\(module.name) script \(script.name)")
+                    }
+                } else {
+                    TunnelLog.log("[mitm] 二进制脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
+                }
+            }
+        }
+
+        // 2) Body Rewrite：只对文本响应。
+        if body.count <= 2 * 1024 * 1024,
+           let text = String(data: body, encoding: .utf8) {
+            let result = ModuleEngine.applyBodyRewrites(
+                url: url, body: text, modules: config.modules)
+            if !result.applied.isEmpty {
+                body = Data(result.body.utf8)
+                applied += result.applied
+            }
+        }
+
+        // 3) 普通 http-response 脚本：文本响应走文本模式；命中二进制响应
+        //    （如 youtubei protobuf）时自动按 binary 模式执行，不再因
+        //    content-type 不是文本就静默跳过——探针脚本没写
+        //    binary-body-mode 也能跑，console.log 会进隧道日志。
+        for module in config.modules {
+            for script in module.scripts
+            where script.type == "http-response" && !script.binaryBody
+                && ModuleEngine.regexMatches(script.pattern, url) {
+                guard !script.code.isEmpty else {
+                    TunnelLog.logDeduped(
+                        key: "resp-script-empty|\(script.name)",
+                        "[mitm] 响应脚本 \(script.name) 命中但没有内嵌代码（远程脚本下载失败），跳过")
+                    continue
+                }
+                guard body.count <= 4 * 1024 * 1024 else {
+                    TunnelLog.logDeduped(
+                        key: "resp-script-large|\(script.name)",
+                        "[mitm] 响应脚本 \(script.name) 跳过：响应体 \(body.count)B 超过 4MB 上限")
+                    continue
+                }
+                if let text = String(data: body, encoding: .utf8),
+                   body.count <= 2 * 1024 * 1024 {
+                    TunnelLog.logDeduped(
+                        key: "resp-script-hit|\(script.name)",
+                        "[mitm] 响应脚本 \(script.name) 命中 content-type=\(contentType) \(body.count)B binary=false")
+                    if let scripted = ScriptRunner.run(
+                        script: script, url: url,
+                        status: response.statusCode,
+                        headers: response.headers, body: text) {
+                        if scripted != text {
+                            body = Data(scripted.utf8)
+                            applied.append("\(module.name) script \(script.name)")
+                        }
+                    } else {
+                        TunnelLog.log("[mitm] 脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
+                    }
+                } else {
+                    TunnelLog.logDeduped(
+                        key: "resp-script-hit|\(script.name)",
+                        "[mitm] 响应脚本 \(script.name) 命中 content-type=\(contentType) \(body.count)B binary=auto（二进制响应自动按 binary 执行）")
                     if let scripted = ScriptRunner.runBinary(
                         script: script, url: url,
                         status: response.statusCode,
                         headers: response.headers, body: body) {
                         if scripted != body {
                             body = scripted
-                            binaryApplied.append("\(module.name) script \(script.name)")
+                            applied.append("\(module.name) script \(script.name)")
                         }
                     } else {
-                        TunnelLog.log("[mitm] 二进制脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
+                        TunnelLog.log("[mitm] 脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
                     }
                 }
             }
-        }
-        let contentType = (response.header("content-type") ?? "").lowercased()
-        let isText = contentType.contains("json") || contentType.contains("text")
-            || contentType.contains("javascript") || contentType.isEmpty
-        guard isText, body.count <= 2 * 1024 * 1024,
-              var text = String(data: body, encoding: .utf8) else { return binaryApplied }
-        let result = ModuleEngine.applyBodyRewrites(
-            url: url, body: text, modules: config.modules)
-        text = result.body
-        var applied = binaryApplied + result.applied
-        for module in config.modules {
-            for script in module.scripts
-            where script.type == "http-response" && !script.binaryBody
-                && !script.code.isEmpty
-                && ModuleEngine.regexMatches(script.pattern, url) {
-                if let scripted = ScriptRunner.run(
-                    script: script, url: url,
-                    status: response.statusCode,
-                    headers: response.headers, body: text) {
-                    text = scripted
-                    applied.append("\(module.name) script \(script.name)")
-                } else {
-                    TunnelLog.log("[mitm] 脚本 \(script.name) 执行失败或未调用 $done，保留原响应")
-                }
-            }
-        }
-        if !applied.isEmpty {
-            body = Data(text.utf8)
         }
         return applied
     }
@@ -1090,75 +1143,37 @@ enum UpstreamFetcher {
 // MARK: - JS 脚本（Surge 子集：$request/$response/$done）
 
 enum ScriptRunner {
-    static func run(
-        script: ModuleScript, url: String, status: Int,
-        headers: [(name: String, value: String)], body: String
-    ) -> String? {
-        guard script.code.count <= 200_000,
-              let context = JSContext() else { return nil }
-        var resultBody: String?
-        var doneCalled = false
-        let done: @convention(block) (JSValue?) -> Void = { value in
-            doneCalled = true
-            if let value, value.isObject,
-               let bodyValue = value.objectForKeyedSubscript("body"),
-               bodyValue.isString {
-                resultBody = bodyValue.toString()
-            }
-        }
-        context.setObject(done, forKeyedSubscript: "$done" as NSString)
-        context.setObject(script.argument ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
-                                    uniquingKeysWith: { first, _ in first })
-        context.setObject(
-            ["url": url, "method": "GET", "headers": headerDict],
-            forKeyedSubscript: "$request" as NSString)
-        context.setObject(
-            ["status": status, "headers": headerDict, "body": body],
-            forKeyedSubscript: "$response" as NSString)
+    /// 注入 console（回传隧道日志）、atob/btoa 与异常日志。
+    /// JSContext 默认没有 console，脚本里 console.log 会抛错或无声消失，
+    /// 探针脚本靠它回传——必须桥到 TunnelLog，AI 读日志才看得到。
+    private static func installEnvironment(
+        context: JSContext, scriptName: String
+    ) {
         context.exceptionHandler = { _, exception in
-            TunnelLog.log("[mitm] 脚本 \(script.name) 异常：\(exception?.toString() ?? "?")")
+            TunnelLog.log("[mitm] 脚本 \(scriptName) 异常：\(exception?.toString() ?? "?")")
         }
-        context.evaluateScript(script.code)
-        return doneCalled ? resultBody : nil
-    }
-
-    /// 二进制脚本（Surge binary-body-mode 近似）：$response.bodyBase64 进，
-    /// $done({bodyBase64}) 出；注入 atob/btoa 方便脚本处理字节。
-    static func runBinary(
-        script: ModuleScript, url: String, status: Int,
-        headers: [(name: String, value: String)], body: Data
-    ) -> Data? {
-        guard script.code.count <= 2_000_000,
-              let context = JSContext() else { return nil }
-        var result: Data?
-        var doneCalled = false
-        let done: @convention(block) (JSValue?) -> Void = { value in
-            doneCalled = true
-            guard let value, value.isObject else { return }
-            if let b64 = value.objectForKeyedSubscript("bodyBase64"),
-               b64.isString, let text = b64.toString(),
-               let decoded = Data(base64Encoded: text) {
-                result = decoded
-            } else if let bodyValue = value.objectForKeyedSubscript("body"),
-                      bodyValue.isString, let text = bodyValue.toString() {
-                result = Data(text.utf8)
-            }
+        let nativeLog: @convention(block) (String) -> Void = { message in
+            TunnelLog.log("[mitm] 脚本 \(scriptName) console: \(SensitiveMasker.maskText(String(message.prefix(500))))")
         }
-        context.setObject(done, forKeyedSubscript: "$done" as NSString)
-        context.setObject(script.argument ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
-                                    uniquingKeysWith: { first, _ in first })
-        context.setObject(
-            ["url": url, "method": "POST", "headers": headerDict],
-            forKeyedSubscript: "$request" as NSString)
-        context.setObject(
-            ["status": status, "headers": headerDict,
-             "bodyBase64": body.base64EncodedString()],
-            forKeyedSubscript: "$response" as NSString)
+        context.setObject(nativeLog,
+                          forKeyedSubscript: "__mengyuLog" as NSString)
         context.evaluateScript("""
+        var console = {
+          log: function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) {
+              var a = arguments[i];
+              try {
+                parts.push(typeof a === 'string' ? a : JSON.stringify(a));
+              } catch (e) { parts.push(String(a)); }
+            }
+            __mengyuLog(parts.join(' ').slice(0, 1000));
+          }
+        };
+        console.info = console.log;
+        console.warn = console.log;
+        console.error = console.log;
+        console.debug = console.log;
         var atob = function(s) {
           var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
           var out = ''; var buffer = 0; var bits = 0;
@@ -1181,12 +1196,153 @@ enum ScriptRunner {
           }
           return out;
         };
+        var __mengyuBytesFromBase64 = function(b64) {
+          var s = atob(b64);
+          var a = new Uint8Array(s.length);
+          for (var i = 0; i < s.length; i++) a[i] = s.charCodeAt(i);
+          return a;
+        };
         """)
-        context.exceptionHandler = { _, exception in
-            TunnelLog.log("[mitm] 二进制脚本 \(script.name) 异常：\(exception?.toString() ?? "?")")
+    }
+
+    /// $done 的 body 兼容四种写法：bodyBase64 字符串、body 字符串、
+    /// body Uint8Array/ArrayBuffer（Surge binary-body-mode 标准）、body 数组。
+    private static func doneBodyData(
+        _ value: JSValue?, context: JSContext
+    ) -> Data? {
+        guard let value, value.isObject else { return nil }
+        if let b64 = value.objectForKeyedSubscript("bodyBase64"),
+           b64.isString, let text = b64.toString(),
+           let decoded = Data(base64Encoded: text) {
+            return decoded
         }
+        guard let body = value.objectForKeyedSubscript("body"),
+              !body.isUndefined, !body.isNull else { return nil }
+        if body.isString, let text = body.toString() {
+            return dataFromJSString(text)
+        }
+        context.setObject(body,
+                          forKeyedSubscript: "__mengyuDoneBody" as NSString)
+        let result = context.evaluateScript("""
+        (function() {
+          var b = __mengyuDoneBody;
+          var bytes = null;
+          if (b instanceof Uint8Array) bytes = b;
+          else if (typeof ArrayBuffer !== 'undefined' && b instanceof ArrayBuffer) {
+            bytes = new Uint8Array(b);
+          } else if (Array.isArray(b)) bytes = new Uint8Array(b);
+          else if (b && typeof b === 'object' && typeof b.length === 'number') {
+            bytes = new Uint8Array(b);
+          }
+          if (!bytes) return null;
+          var s = '';
+          for (var i = 0; i < bytes.length; i += 8192) {
+            s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+          }
+          return btoa(s);
+        })()
+        """)
+        guard let result, result.isString, let text = result.toString() else {
+            return nil
+        }
+        return Data(base64Encoded: text)
+    }
+
+    /// JS 二进制字符串（每字符一个字节）按 Latin-1 还原，避免 UTF-8 编码撑大。
+    private static func dataFromJSString(_ text: String) -> Data {
+        let scalars = text.unicodeScalars
+        if scalars.contains(where: { $0.value > 127 }),
+           scalars.allSatisfy({ $0.value <= 255 }) {
+            return Data(scalars.map { UInt8($0.value) })
+        }
+        return Data(text.utf8)
+    }
+
+    private static func headerDict(
+        _ headers: [(name: String, value: String)]
+    ) -> [String: String] {
+        Dictionary(headers.map { ($0.name, $0.value) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
+    /// 文本响应脚本：$response.body 字符串 + bodyBase64；
+    /// $done({}) 或 $done() 表示保持原响应（成功，不是失败）。
+    static func run(
+        script: ModuleScript, url: String, status: Int,
+        headers: [(name: String, value: String)], body: String
+    ) -> String? {
+        guard script.code.count <= 2_000_000,
+              let context = JSContext() else { return nil }
+        installEnvironment(context: context, scriptName: script.name)
+        var doneCalled = false
+        var doneValue: JSValue?
+        let done: @convention(block) (JSValue?) -> Void = { value in
+            doneCalled = true
+            doneValue = value
+        }
+        context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        context.setObject(script.argument ?? "",
+                          forKeyedSubscript: "$argument" as NSString)
+        context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
+        context.setObject(headerDict(headers),
+                          forKeyedSubscript: "__mengyuHeaders" as NSString)
+        context.setObject(body, forKeyedSubscript: "__mengyuBody" as NSString)
+        context.setObject(Data(body.utf8).base64EncodedString(),
+                          forKeyedSubscript: "__mengyuBodyBase64" as NSString)
+        context.setObject(status,
+                          forKeyedSubscript: "__mengyuStatus" as NSString)
+        context.evaluateScript("""
+        var $request = { url: __mengyuURL, method: 'GET', headers: __mengyuHeaders };
+        var $response = {
+          status: __mengyuStatus, headers: __mengyuHeaders,
+          body: __mengyuBody, bodyBase64: __mengyuBodyBase64
+        };
+        """)
         context.evaluateScript(script.code)
-        return doneCalled ? result : nil
+        guard doneCalled else { return nil }
+        guard let data = doneBodyData(doneValue, context: context) else {
+            return body
+        }
+        return String(data: data, encoding: .utf8) ?? body
+    }
+
+    /// 二进制响应脚本（Surge binary-body-mode）：$response.body 是
+    /// Uint8Array，同时保留 bodyBase64；$done 可回 Uint8Array、
+    /// bodyBase64 或二进制字符串；$done({}) 保持原响应。
+    static func runBinary(
+        script: ModuleScript, url: String, status: Int,
+        headers: [(name: String, value: String)], body: Data
+    ) -> Data? {
+        guard script.code.count <= 2_000_000,
+              let context = JSContext() else { return nil }
+        installEnvironment(context: context, scriptName: script.name)
+        var doneCalled = false
+        var doneValue: JSValue?
+        let done: @convention(block) (JSValue?) -> Void = { value in
+            doneCalled = true
+            doneValue = value
+        }
+        context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        context.setObject(script.argument ?? "",
+                          forKeyedSubscript: "$argument" as NSString)
+        context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
+        context.setObject(headerDict(headers),
+                          forKeyedSubscript: "__mengyuHeaders" as NSString)
+        context.setObject(body.base64EncodedString(),
+                          forKeyedSubscript: "__mengyuBodyBase64" as NSString)
+        context.setObject(status,
+                          forKeyedSubscript: "__mengyuStatus" as NSString)
+        context.evaluateScript("""
+        var $request = { url: __mengyuURL, method: 'POST', headers: __mengyuHeaders };
+        var $response = {
+          status: __mengyuStatus, headers: __mengyuHeaders,
+          bodyBase64: __mengyuBodyBase64,
+          body: __mengyuBytesFromBase64(__mengyuBodyBase64)
+        };
+        """)
+        context.evaluateScript(script.code)
+        guard doneCalled else { return nil }
+        return doneBodyData(doneValue, context: context) ?? body
     }
 
     /// http-request 脚本：$request{url,method,headers,body,bodyBase64} 进，
@@ -1197,15 +1353,45 @@ enum ScriptRunner {
     ) -> (url: String, headers: [(name: String, value: String)], body: Data)? {
         guard script.code.count <= 2_000_000,
               let context = JSContext() else { return nil }
+        installEnvironment(context: context, scriptName: script.name)
+        var doneCalled = false
+        var doneValue: JSValue?
+        let done: @convention(block) (JSValue?) -> Void = { value in
+            doneCalled = true
+            doneValue = value
+        }
+        context.setObject(done, forKeyedSubscript: "$done" as NSString)
+        context.setObject(script.argument ?? "",
+                          forKeyedSubscript: "$argument" as NSString)
+        context.setObject(url, forKeyedSubscript: "__mengyuURL" as NSString)
+        context.setObject(method,
+                          forKeyedSubscript: "__mengyuMethod" as NSString)
+        context.setObject(headerDict(headers),
+                          forKeyedSubscript: "__mengyuHeaders" as NSString)
+        context.setObject(body.base64EncodedString(),
+                          forKeyedSubscript: "__mengyuBodyBase64" as NSString)
+        if let text = String(data: body, encoding: .utf8) {
+            context.setObject(text,
+                              forKeyedSubscript: "__mengyuBody" as NSString)
+        }
+        context.evaluateScript("""
+        var $request = {
+          url: __mengyuURL, method: __mengyuMethod, headers: __mengyuHeaders,
+          bodyBase64: __mengyuBodyBase64,
+          body: (typeof __mengyuBody !== 'undefined')
+            ? __mengyuBody
+            : __mengyuBytesFromBase64(__mengyuBodyBase64)
+        };
+        """)
+        context.evaluateScript(script.code)
+        guard doneCalled else { return nil }
         var resultURL = url
         var resultHeaders = headers
         var resultBody = body
-        var doneCalled = false
-        let done: @convention(block) (JSValue?) -> Void = { value in
-            doneCalled = true
-            guard let value, value.isObject else { return }
+        if let value = doneValue, value.isObject {
             if let urlValue = value.objectForKeyedSubscript("url"),
-               urlValue.isString, let text = urlValue.toString(), !text.isEmpty {
+               urlValue.isString, let text = urlValue.toString(),
+               !text.isEmpty {
                 resultURL = text
             }
             if let headersValue = value.objectForKeyedSubscript("headers"),
@@ -1215,34 +1401,10 @@ enum ScriptRunner {
                     (name: $0.key, value: String(describing: $0.value))
                 }
             }
-            if let b64 = value.objectForKeyedSubscript("bodyBase64"),
-               b64.isString, let text = b64.toString(),
-               let decoded = Data(base64Encoded: text) {
-                resultBody = decoded
-            } else if let bodyValue = value.objectForKeyedSubscript("body"),
-                      bodyValue.isString, let text = bodyValue.toString() {
-                resultBody = Data(text.utf8)
+            if let data = doneBodyData(value, context: context) {
+                resultBody = data
             }
         }
-        context.setObject(done, forKeyedSubscript: "$done" as NSString)
-        context.setObject(script.argument ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        let headerDict = Dictionary(headers.map { ($0.name, $0.value) },
-                                    uniquingKeysWith: { first, _ in first })
-        var requestObject: [String: Any] = [
-            "url": url, "method": method, "headers": headerDict,
-            "bodyBase64": body.base64EncodedString(),
-        ]
-        if let text = String(data: body, encoding: .utf8) {
-            requestObject["body"] = text
-        }
-        context.setObject(requestObject,
-                          forKeyedSubscript: "$request" as NSString)
-        context.exceptionHandler = { _, exception in
-            TunnelLog.log("[mitm] 请求脚本 \(script.name) 异常：\(exception?.toString() ?? "?")")
-        }
-        context.evaluateScript(script.code)
-        guard doneCalled else { return nil }
         return (resultURL, resultHeaders, resultBody)
     }
 }
