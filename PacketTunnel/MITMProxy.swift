@@ -1274,7 +1274,7 @@ enum ScriptRunner {
               var cp = ((b & 0x07) << 18) | ((bytes[i+1] & 0x3F) << 12) | ((bytes[i+2] & 0x3F) << 6) | (bytes[i+3] & 0x3F);
               cp -= 0x10000;
               out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4;
-            } else { out += '\uFFFD'; i++; }
+            } else { out += '\\uFFFD'; i++; }
           }
           return out;
         };
@@ -1286,8 +1286,8 @@ enum ScriptRunner {
               var idx = part.indexOf('=');
               var k = idx < 0 ? part : part.slice(0, idx);
               var v = idx < 0 ? '' : part.slice(idx + 1);
-              this._pairs.push([decodeURIComponent(k.replace(/\+/g, ' ')),
-                                decodeURIComponent(v.replace(/\+/g, ' '))]);
+              this._pairs.push([decodeURIComponent(k.replace(/\\+/g, ' ')),
+                                decodeURIComponent(v.replace(/\\+/g, ' '))]);
             }, this);
           } else if (init && typeof init === 'object') {
             for (var k in init) this._pairs.push([k, String(init[k])]);
