@@ -156,21 +156,38 @@ final class FailureLogDeduper: @unchecked Sendable {
 final class MITMCircuitBreaker: @unchecked Sendable {
     static let failureThreshold = 5
     static let cooldownSeconds: TimeInterval = 300
+    /// 半开试探名额超时：试探连接若中途断开未回报成功/失败，名额不能被永久占用，
+    /// 超过该时长视为名额自动释放，可重新放行一条试探。
+    static let probingTimeoutSeconds: TimeInterval = 60
 
     private let lock = NSLock()
     private var consecutiveFailures: [String: Int] = [:]
     private var openUntil: [String: Date] = [:]
-    private var probingHosts: Set<String> = []
+    /// 试探名额占用时间（host → 开始试探时刻）。
+    private var probingSince: [String: Date] = [:]
 
-    /// 当前是否应透传（熔断中）。冷却到期自动半开：只放行 1 条 MITM 试探，避免并发惊群。
+    /// 当前是否应透传（熔断中）。冷却到期自动半开：只放行 1 条 MITM 试探，避免并发惊群；
+    /// 试探超过 probingTimeoutSeconds 未回报则名额过期，重新放行一条。
     func shouldBypass(host: String, now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard let until = openUntil[host] else { return false }
         if now < until { return true }
-        if probingHosts.contains(host) { return true }
-        probingHosts.insert(host)
+        if let since = probingSince[host],
+           now.timeIntervalSince(since) < Self.probingTimeoutSeconds {
+            return true
+        }
+        probingSince[host] = now
         return false
+    }
+
+    /// 清空全部熔断状态（隧道 stop 时调用，重启后不带旧状态）。
+    func reset() {
+        lock.lock()
+        consecutiveFailures.removeAll()
+        openUntil.removeAll()
+        probingSince.removeAll()
+        lock.unlock()
     }
 
     func isOpen(host: String, now: Date = Date()) -> Bool {
@@ -190,7 +207,7 @@ final class MITMCircuitBreaker: @unchecked Sendable {
     func recordFailure(host: String, now: Date = Date()) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        if probingHosts.remove(host) != nil {
+        if probingSince.removeValue(forKey: host) != nil {
             openUntil[host] = now.addingTimeInterval(Self.cooldownSeconds)
             return "[mitm] 半开试探失败 host=\(host)：继续熔断透传 \(Int(Self.cooldownSeconds)) 秒"
         }
@@ -208,7 +225,7 @@ final class MITMCircuitBreaker: @unchecked Sendable {
         lock.lock()
         consecutiveFailures[host] = 0
         openUntil.removeValue(forKey: host)
-        probingHosts.remove(host)
+        probingSince.removeValue(forKey: host)
         lock.unlock()
     }
 }
