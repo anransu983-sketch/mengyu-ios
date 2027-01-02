@@ -384,7 +384,7 @@ struct ContentView: View {
         case .activity: activeShortcutTool = .analytics
         case .network: activeShortcutTool = .diagnostics
         case .externalIP: activeShortcutTool = .leakCheck
-        case .bandwidthDNS: activeShortcutTool = .dnsCache
+        case .bandwidthDNS: break // 带宽/DNS 两张子卡各自处理点按
         case .usage, .ranking: activeShortcutTool = .trafficStats
         case .policyDelay: selectedTab = 1
         case .events: activeShortcutTool = .logBook
@@ -561,11 +561,15 @@ struct ContentView: View {
         case .externalIP:
             ExternalIPCard(stats: liveStats)
         case .bandwidthDNS:
-            BandwidthDNSCard(stats: liveStats, theme: theme) {
+            BandwidthDNSCard(stats: liveStats, theme: theme, onMeasureDNS: {
                 if let endpoint = tunnel.controllerEndpoint {
                     Task { await liveStats.measureDNSLatency(endpoint: endpoint) }
                 }
-            }
+            }, onTapBandwidth: {
+                activeShortcutTool = .trafficStats
+            }, onTapDNS: {
+                activeShortcutTool = .dnsCache
+            })
         case .usage:
             UsageCard(stats: liveStats, theme: theme)
         case .ranking:

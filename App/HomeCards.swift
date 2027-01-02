@@ -385,6 +385,8 @@ struct BandwidthDNSCard: View {
     @ObservedObject var stats: LiveStatsStore
     let theme: MengYuTheme
     let onMeasureDNS: () -> Void
+    var onTapBandwidth: () -> Void = {}
+    var onTapDNS: () -> Void = {}
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             HomeCardShell(title: "带宽", icon: "speedometer") {
@@ -394,6 +396,8 @@ struct BandwidthDNSCard: View {
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                 Text("本会话峰值速率").font(.caption2).foregroundStyle(.tertiary)
             }
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+            .onTapGesture { onTapBandwidth() }
             HomeCardShell(title: "DNS", icon: "magnifyingglass.circle") {
                 if let avg = stats.dnsAverageLatency {
                     Text("平均 \(avg) ms")
@@ -415,6 +419,8 @@ struct BandwidthDNSCard: View {
                     Button("清空") { stats.clearDNSCache() }.font(.caption)
                 }
             }
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+            .onTapGesture { onTapDNS() }
         }
     }
 }
