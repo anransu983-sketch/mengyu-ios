@@ -447,14 +447,9 @@ struct EasingRing: View {
     let centerText: String
     var size: CGFloat = 64
     var body: some View {
+        // 简单 Circle trim：原 36 刻度 Capsule + spring + numericText
+        // 在每秒刷新的列表里动画事务堆积，是卡死放大器
         ZStack {
-            ForEach(0..<36, id: \.self) { i in
-                Capsule()
-                    .fill(Color.secondary.opacity(i % 9 == 0 ? 0.5 : 0.22))
-                    .frame(width: 1.5, height: i % 9 == 0 ? 5 : 3)
-                    .offset(y: -size / 2 + 3)
-                    .rotationEffect(.degrees(Double(i) * 10))
-            }
             Circle()
                 .stroke(Color(.tertiarySystemFill), lineWidth: 5)
                 .padding(7)
@@ -463,10 +458,8 @@ struct EasingRing: View {
                 .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
                 .padding(7)
                 .rotationEffect(.degrees(-90))
-                .animation(.spring(response: 0.7, dampingFraction: 0.85), value: fraction)
             Text(centerText)
                 .font(.subheadline.weight(.semibold).monospacedDigit())
-                .contentTransition(.numericText())
         }
         .frame(width: size, height: size)
     }
