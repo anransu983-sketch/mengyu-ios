@@ -13,16 +13,15 @@ struct LeakCheckView: View {
         List {
             Section("出口检测") {
                 LabeledContent("隧道", value: tunnel.status == .connected ? "已连接" : "未连接")
-                LabeledContent("外部 IPv4",
-                               value: stats.externalIP.ipv4.isEmpty ? "未查询" : stats.externalIP.ipv4)
+                MaskedIPRow(label: "外部 IPv4", value: stats.externalIP.ipv4)
                 if !stats.externalIP.ipv6.isEmpty {
-                    LabeledContent("外部 IPv6", value: stats.externalIP.ipv6)
-                        .font(.caption.monospacedDigit())
+                    MaskedIPRow(label: "外部 IPv6", value: stats.externalIP.ipv6,
+                                font: .caption.monospacedDigit())
                 }
                 if !stats.externalIP.region.isEmpty {
                     LabeledContent("地区", value: stats.externalIP.region)
                 }
-                LabeledContent("本地 IP", value: stats.localIP.isEmpty ? "—" : stats.localIP)
+                MaskedIPRow(label: "本地 IP", value: stats.localIP)
                 if let stunBlocked {
                     LabeledContent("配置 STUN/WebRTC 拦截规则",
                                    value: stunBlocked ? "已配置" : "未发现")

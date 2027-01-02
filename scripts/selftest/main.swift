@@ -1241,6 +1241,10 @@ do {
           && StatsLogic.eventCategory("[模块] 脚本报错") == "脚本"
           && StatsLogic.eventCategory("[连接] 隧道断开") == "网络"
           && StatsLogic.eventCategory("其他事") == "其他")
+    check("IP打码", StatsLogic.maskedIP("203.0.113.7") == "203.••.••.7"
+          && StatsLogic.maskedIP("2001:db8:1:2:3:4:5:6") == "2001:••••:6"
+          && StatsLogic.maskedIP("") == ""
+          && StatsLogic.maskedIP("not-an-ip") == "••••")
     check("卡片顺序合并", StatsLogic.mergedCardOrder(
         saved: ["usage", "gone"], all: ["activity", "usage", "events"])
         == ["usage", "activity", "events"])

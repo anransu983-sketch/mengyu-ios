@@ -186,6 +186,7 @@ struct ContentView: View {
 
     private var homeTab: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 Section {
                     HStack(spacing: 12) {
@@ -281,16 +282,67 @@ struct ContentView: View {
                 }
 
                 Section {
+                    // 锚点快捷跳转：点 chip 展开并滚到该卡，不用一滑到底找
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(homePrefs.visible) { card in
+                                Button {
+                                    withAnimation { homePrefs.expand(card) }
+                                    withAnimation { proxy.scrollTo(card.id, anchor: .top) }
+                                } label: {
+                                    Label(card.title, systemImage: card.icon)
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(
+                                            homePrefs.isCollapsed(card)
+                                                ? Color(.tertiarySystemFill)
+                                                : theme.primary.opacity(0.18),
+                                            in: Capsule())
+                                        .foregroundStyle(.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
                     ForEach(homePrefs.visible) { card in
-                        homeCardView(card)
-                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
+                        Group {
+                            if homePrefs.isCollapsed(card) {
+                                collapsedCardRow(card)
+                            } else {
+                                homeCardView(card)
+                                    .overlay(alignment: .topTrailing) {
+                                        Button {
+                                            withAnimation { homePrefs.toggleCollapsed(card) }
+                                        } label: {
+                                            Image(systemName: "chevron.up")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(8)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("收起\(card.title)")
+                                    }
+                            }
+                        }
+                        .id(card.id)
+                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                 } header: {
                     HStack {
                         Text("首页卡片")
                         Spacer()
+                        Button("只看核心") {
+                            withAnimation { homePrefs.collapseAllNonCore() }
+                        }
+                        .font(.caption).textCase(nil)
                         Button("自定义") { showingCustomizeHome = true }
                             .font(.caption).textCase(nil)
                     }
@@ -477,6 +529,63 @@ struct ContentView: View {
                     await pollHomeLiveStats(includeMode: false)
                 }
             }
+            }
+        }
+    }
+
+    /// 折叠卡一行摘要（0.7.1）：标题 + 真实数据摘要，点开才占屏。
+    private func collapsedCardRow(_ card: HomeCardID) -> some View {
+        Button {
+            withAnimation { homePrefs.toggleCollapsed(card) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: card.icon)
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(card.title).font(.subheadline.weight(.semibold))
+                Text(homeCardSummary(card))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("展开\(card.title)")
+    }
+
+    private func homeCardSummary(_ card: HomeCardID) -> String {
+        switch card {
+        case .activity:
+            return "↓\(ClashAPIClient.formatSpeed(liveStats.traffic?.down ?? 0)) ↑\(ClashAPIClient.formatSpeed(liveStats.traffic?.up ?? 0))"
+        case .network:
+            return "\(liveStats.networkKind) · \(liveStats.mode.title)"
+        case .externalIP:
+            let ip = liveStats.externalIP.ipv4
+            return ip.isEmpty ? "未查询" : StatsLogic.maskedIP(ip)
+                + (liveStats.externalIP.region.isEmpty ? "" : " · \(liveStats.externalIP.region)")
+        case .bandwidthDNS:
+            if let avg = liveStats.dnsAverageLatency { return "DNS 平均 \(avg) ms" }
+            return "峰值 ↓\(ClashAPIClient.formatSpeed(liveStats.peakDown))"
+        case .usage:
+            return "今天 \(ClashAPIClient.formatBytes(liveStats.usage(period: 0).total))"
+        case .ranking:
+            if let top = liveStats.hostRanking().first {
+                return "\(top.name) \(ClashAPIClient.formatBytes(top.bytes))"
+            }
+            return "暂无数据"
+        case .policyDelay:
+            if let groups = liveStats.proxies?.groups, !groups.isEmpty {
+                return "\(groups.count) 个策略组"
+            }
+            return "连接后显示"
+        case .events:
+            return "点开查看"
         }
     }
 

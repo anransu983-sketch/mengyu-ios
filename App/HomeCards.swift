@@ -16,6 +16,49 @@ enum HomeCardID: String, CaseIterable, Identifiable {
         case .events: return "事件"
         }
     }
+    var icon: String {
+        switch self {
+        case .activity: return "waveform.path.ecg"
+        case .network: return "antenna.radiowaves.left.and.right"
+        case .externalIP: return "globe.asia.australia"
+        case .bandwidthDNS: return "speedometer"
+        case .usage: return "chart.bar.fill"
+        case .ranking: return "list.number"
+        case .policyDelay: return "bolt.horizontal"
+        case .events: return "bell.badge"
+        }
+    }
+}
+
+/// IP 隐私行（0.7.1）：默认打码，点眼睛/整行临时显示，再点隐藏；
+/// 离开页面或切后台自动重新隐藏。地区/运营商/ASN 不在此行内，照常显示。
+struct MaskedIPRow: View {
+    let label: String
+    let value: String
+    var font: Font = .subheadline.monospacedDigit()
+    @State private var revealed = false
+    @Environment(\.scenePhase) private var scenePhase
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+            Spacer()
+            Text(value.isEmpty ? "未查询" : (revealed ? value : StatsLogic.maskedIP(value)))
+                .foregroundStyle(.secondary)
+            if !value.isEmpty {
+                Image(systemName: revealed ? "eye.slash" : "eye")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(font)
+        .contentShape(Rectangle())
+        .onTapGesture { if !value.isEmpty { revealed.toggle() } }
+        .onDisappear { revealed = false }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { revealed = false }
+        }
+        .accessibilityLabel("\(label) \(revealed ? value : "已隐藏，点按显示")")
+    }
 }
 
 @MainActor
@@ -23,8 +66,12 @@ final class HomeCardPrefs: ObservableObject {
     static let shared = HomeCardPrefs()
     @Published var order: [HomeCardID] = HomeCardID.allCases
     @Published var hidden: Set<HomeCardID> = []
+    /// 0.7.1：默认只展开核心卡（活动/网络/外部 IP），其余折叠成一行摘要，避免一滑到底。
+    @Published var collapsed: Set<HomeCardID> = []
+    static let coreCards: Set<HomeCardID> = [.activity, .network, .externalIP]
     private let orderKey = "mengyu.homeCardOrder.v1"
     private let hiddenKey = "mengyu.homeCardHidden.v1"
+    private let collapsedKey = "mengyu.homeCardCollapsed.v1"
 
     init() {
         let saved = UserDefaults.standard.stringArray(forKey: orderKey) ?? []
@@ -33,6 +80,29 @@ final class HomeCardPrefs: ObservableObject {
             .compactMap(HomeCardID.init(rawValue:))
         hidden = Set((UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
             .compactMap(HomeCardID.init(rawValue:)))
+        if let savedCollapsed = UserDefaults.standard.stringArray(forKey: collapsedKey) {
+            collapsed = Set(savedCollapsed.compactMap(HomeCardID.init(rawValue:)))
+        } else {
+            collapsed = Set(HomeCardID.allCases).subtracting(Self.coreCards)
+        }
+    }
+
+    func isCollapsed(_ card: HomeCardID) -> Bool { collapsed.contains(card) }
+
+    func toggleCollapsed(_ card: HomeCardID) {
+        if collapsed.contains(card) { collapsed.remove(card) } else { collapsed.insert(card) }
+        save()
+    }
+
+    func expand(_ card: HomeCardID) {
+        guard collapsed.contains(card) else { return }
+        collapsed.remove(card)
+        save()
+    }
+
+    func collapseAllNonCore() {
+        collapsed = Set(visible).subtracting(Self.coreCards)
+        save()
     }
 
     var visible: [HomeCardID] { order.filter { !hidden.contains($0) } }
@@ -40,6 +110,7 @@ final class HomeCardPrefs: ObservableObject {
     func save() {
         UserDefaults.standard.set(order.map(\.rawValue), forKey: orderKey)
         UserDefaults.standard.set(hidden.map(\.rawValue), forKey: hiddenKey)
+        UserDefaults.standard.set(collapsed.map(\.rawValue), forKey: collapsedKey)
     }
 }
 
@@ -174,12 +245,12 @@ struct NetworkCard: View {
                 Image(systemName: "globe").foregroundStyle(.secondary)
             }
             .font(.footnote)
-            HStack {
-                Text("本地 IP：\(stats.localIP.isEmpty ? "—" : stats.localIP)")
-                Spacer()
+            HStack(spacing: 8) {
+                MaskedIPRow(label: "本地 IP", value: stats.localIP,
+                            font: .caption.monospacedDigit())
                 Text(connected ? "经梦屿隧道" : "直连")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
 }
@@ -191,11 +262,10 @@ struct ExternalIPCard: View {
             if let error = stats.externalIP.error {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
-            LabeledContent("IPv4", value: stats.externalIP.ipv4.isEmpty ? "未查询" : stats.externalIP.ipv4)
-                .font(.subheadline.monospacedDigit())
+            MaskedIPRow(label: "IPv4", value: stats.externalIP.ipv4)
             if !stats.externalIP.ipv6.isEmpty {
-                LabeledContent("IPv6", value: stats.externalIP.ipv6)
-                    .font(.caption.monospacedDigit())
+                MaskedIPRow(label: "IPv6", value: stats.externalIP.ipv6,
+                            font: .caption.monospacedDigit())
             }
             if !stats.externalIP.region.isEmpty {
                 LabeledContent("地区", value: stats.externalIP.region).font(.subheadline)

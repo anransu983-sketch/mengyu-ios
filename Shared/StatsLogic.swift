@@ -171,6 +171,25 @@ enum StatsLogic {
         return out
     }
 
+    // MARK: IP 隐私打码（0.7.1：默认隐藏中间段，点开才看全）
+
+    /// IPv4 保留首尾段、IPv6 保留首尾组，中间打码；非 IP 原样返回空串处理。
+    static func maskedIP(_ ip: String) -> String {
+        let t = ip.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { return t }
+        if t.contains(":") {
+            let groups = t.split(separator: ":", omittingEmptySubsequences: false)
+            guard groups.count >= 3, let first = groups.first, let last = groups.last,
+                  !first.isEmpty else { return "••••" }
+            return "\(first):••••:\(last)"
+        }
+        let parts = t.split(separator: ".")
+        if parts.count == 4, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+            return "\(parts[0]).••.••.\(parts[3])"
+        }
+        return "••••"
+    }
+
     // MARK: DNS 缓存条目过期判定
 
     static func dnsRemainingSeconds(expiresAt: Date, now: Date) -> Int {

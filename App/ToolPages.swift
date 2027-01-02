@@ -147,7 +147,7 @@ struct NetworkDiagnosticsView: View {
         List {
             Section("当前网络") {
                 LabeledContent("接口", value: stats.networkKind)
-                LabeledContent("本地 IP", value: stats.localIP.isEmpty ? "—" : stats.localIP)
+                MaskedIPRow(label: "本地 IP", value: stats.localIP)
                 LabeledContent("隧道", value: tunnel.status == .connected ? "已连接" : "未连接")
                 LabeledContent("出站模式", value: stats.mode.title)
             }
@@ -182,7 +182,7 @@ struct NetworkDiagnosticsView: View {
         running = true
         defer { running = false }
         lines = []
-        lines.append("接口：\(stats.networkKind)，本地 IP \(stats.localIP.isEmpty ? "—" : stats.localIP)")
+        lines.append("接口：\(stats.networkKind)，本地 IP \(stats.localIP.isEmpty ? "—" : StatsLogic.maskedIP(stats.localIP))（完整值在上方点眼睛查看）")
         // DNS 测试（经内核）
         if let endpoint = tunnel.controllerEndpoint {
             let start = Date()
@@ -218,7 +218,7 @@ struct NetworkDiagnosticsView: View {
         lines.append(udpOK ? "UDP 转发：公共 DNS 有响应" : "UDP 转发：无响应（可能被网络拦截）")
         // 外部 IP
         await stats.refreshExternalIP()
-        lines.append("外部 IP：\(stats.externalIP.ipv4.isEmpty ? "查询失败" : stats.externalIP.ipv4)"
+        lines.append("外部 IP：\(stats.externalIP.ipv4.isEmpty ? "查询失败" : StatsLogic.maskedIP(stats.externalIP.ipv4))"
                      + (stats.externalIP.region.isEmpty ? "" : "（\(stats.externalIP.region)）"))
         AppLog.log("[诊断] 网络诊断完成 \(lines.count) 项")
     }
