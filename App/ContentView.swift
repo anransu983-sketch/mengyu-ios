@@ -786,11 +786,20 @@ struct LogView: View {
             .pickerStyle(.segmented)
             .padding()
             ScrollView {
-                Group { if currentText.isEmpty { MengyuEmptyState(title: "暂无日志", systemImage: "doc.text") } else { Text(currentText) } }
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                if currentText.isEmpty {
+                    MengyuEmptyState(title: "暂无日志", systemImage: "doc.text")
+                        .padding()
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(currentText.split(separator: "\n").suffix(400).enumerated()), id: \.offset) { _, line in
+                            Text(String(line))
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
                     .padding()
+                }
             }
         }
         .navigationTitle("运行日志")
