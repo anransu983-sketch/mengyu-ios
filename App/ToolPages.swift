@@ -697,7 +697,7 @@ struct TrafficStatsView: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading) {
                         Text("全部连接").font(.caption).foregroundStyle(.secondary)
-                        NumberFlowText(value: stats.recentRequests.count)
+                        NumberFlowText(value: stats.requestTotal)
                     }
                     Spacer()
                     VStack(alignment: .leading) {
