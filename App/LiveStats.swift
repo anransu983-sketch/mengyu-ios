@@ -99,43 +99,63 @@ final class LiveStatsStore: ObservableObject {
                    let endpoint = tunnel.controllerEndpoint {
                     await self.poll(endpoint: endpoint)
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
     }
 
     private func poll(endpoint: ClashControllerEndpoint) async {
         sampleSeq += 1 // 独立计数：每次采样 tick 都递增，不依赖 traffic 请求成功
+        // 先把所有请求取完，再整批赋值：中间不发布，避免一轮多次全树失效
         async let t = try? ClashAPIClient.fetchTraffic(endpoint: endpoint)
         async let c = try? ClashAPIClient.fetchConnections(endpoint: endpoint)
         let (tv, cv) = await (t, c)
-        if (sampleSeq - 1) % 5 == 0 {
-            if let m = try? await ClashAPIClient.fetchMode(endpoint: endpoint) { mode = m }
-            if let mem = try? await ClashAPIClient.fetchMemory(endpoint: endpoint) { memory = mem }
-            if let p = try? await ClashAPIClient.fetchProxies(endpoint: endpoint) { proxies = p }
+        var newMode: ProxyMode?
+        var newMemory: MemorySnapshot?
+        var newProxies: ProxiesSnapshot?
+        if (sampleSeq - 1) % 3 == 0 { // 2 秒轮询下约每 6 秒取一次慢变量
+            async let m = try? ClashAPIClient.fetchMode(endpoint: endpoint)
+            async let mem = try? ClashAPIClient.fetchMemory(endpoint: endpoint)
+            async let pr = try? ClashAPIClient.fetchProxies(endpoint: endpoint)
+            (newMode, newMemory, newProxies) = await (m, mem, pr)
         }
-        if let cv {
-            connections = cv.connections
-        }
+        // 局部攒好全部新值
+        let newConnections = cv?.connections
+        var newRateHistory = rateHistory
+        var newPeakDown = peakDown
+        var newPeakUp = peakUp
+        var newUsageDays: [UsageDay]?
         if let tv {
-            traffic = tv
-            rateHistory.append(RateSample(id: sampleSeq, down: tv.down, up: tv.up))
-            if rateHistory.count > 3600 { rateHistory.removeFirst(rateHistory.count - 3600) }
-            peakDown = max(peakDown, tv.down)
-            peakUp = max(peakUp, tv.up)
-            recordUsage(traffic: tv)
+            newRateHistory.append(RateSample(id: sampleSeq, down: tv.down, up: tv.up))
+            if newRateHistory.count > 3600 {
+                newRateHistory.removeFirst(newRateHistory.count - 3600)
+            }
+            newPeakDown = max(newPeakDown, tv.down)
+            newPeakUp = max(newPeakUp, tv.up)
+            newUsageDays = recordUsage(traffic: tv, connections: newConnections ?? connections)
         }
-        if let cv {
-            trackRequests(cv.connections)
+        var tracked: (requests: [RecentRequest], added: Int)?
+        if let cv { tracked = trackRequests(cv.connections) }
+        let newError: String? = (tv == nil && cv == nil) ? "内核接口暂无响应" : nil
+
+        // 整批赋值，值未变不赋（@Published 赋值即发布，不看相等）
+        if let newMode, newMode != mode { mode = newMode }
+        if let newMemory, newMemory != memory { memory = newMemory }
+        if let newProxies, newProxies != proxies { proxies = newProxies }
+        if let newConnections, newConnections != connections { connections = newConnections }
+        if let tv, tv != traffic { traffic = tv }
+        if newRateHistory != rateHistory { rateHistory = newRateHistory }
+        if newPeakDown != peakDown { peakDown = newPeakDown }
+        if newPeakUp != peakUp { peakUp = newPeakUp }
+        if let newUsageDays, newUsageDays != usageDays { usageDays = newUsageDays }
+        if let tracked {
+            if tracked.requests != recentRequests { recentRequests = tracked.requests }
+            if tracked.added > 0 { requestTotal += tracked.added }
         }
-        if tv == nil && cv == nil {
-            lastError = "内核接口暂无响应"
-        } else {
-            lastError = nil
-        }
+        if newError != lastError { lastError = newError }
     }
 
-    private func recordUsage(traffic tv: TrafficSnapshot) {
+    private func recordUsage(traffic tv: TrafficSnapshot, connections: [ActiveConnection]) -> [UsageDay]? {
         let downDelta = StatsLogic.counterDelta(previous: prevDownTotal, current: tv.downTotal)
         let upDelta = StatsLogic.counterDelta(previous: prevUpTotal, current: tv.upTotal)
         prevDownTotal = tv.downTotal
@@ -149,7 +169,7 @@ final class LiveStatsStore: ObservableObject {
                 }
                 hasConnBaseline = true
             }
-            return
+            return nil
         }
         // 代理/直连占比按当前连接字节增量估算分配（真实连接链判定；建立基线后新出现连接计入首轮字节）
         var proxyDelta: Int64 = 0
@@ -167,40 +187,44 @@ final class LiveStatsStore: ObservableObject {
         if !connections.isEmpty { hasConnBaseline = true }
         let now = Date()
         let key = StatsLogic.dayKey(for: now)
-        var day = usageDays.first(where: { $0.dayKey == key }) ?? UsageDay(dayKey: key)
+        var days = usageDays
+        var day = days.first(where: { $0.dayKey == key }) ?? UsageDay(dayKey: key)
         StatsLogic.applyUsage(to: &day, downloadDelta: downDelta, uploadDelta: upDelta,
                               proxyDelta: proxyDelta, directDelta: directDelta,
                               hour: Calendar.current.component(.hour, from: now))
-        usageDays.removeAll { $0.dayKey == key }
-        usageDays.append(day)
-        usageDays.sort { $0.dayKey < $1.dayKey }
-        if usageDays.count > 92 { usageDays.removeFirst(usageDays.count - 92) }
-        if sampleSeq % 10 == 0, let data = try? JSONEncoder().encode(usageDays) {
+        days.removeAll { $0.dayKey == key }
+        days.append(day)
+        days.sort { $0.dayKey < $1.dayKey }
+        if days.count > 92 { days.removeFirst(days.count - 92) }
+        if sampleSeq % 5 == 0, let data = try? JSONEncoder().encode(days) {
             UserDefaults.standard.set(data, forKey: usageKey)
         }
+        return days
     }
 
-    private func trackRequests(_ active: [ActiveConnection]) {
+    private func trackRequests(_ active: [ActiveConnection]) -> (requests: [RecentRequest], added: Int) {
         let activeIDs = Set(active.map(\.id))
-        // id 字典定位已有请求，避免逐条线性查找；新请求先收集、最后整批插到头部
-        // （逆序插入以保持原逐条 insert(at: 0) 的顺序）
+        // 全程改局部副本，最后整数组一次赋回；逐元素写 @Published 数组
+        // 每次都触发 objectWillChange，是发布风暴主源
+        var requests = recentRequests
+        var added = 0
         var indexByID: [String: Int] = [:]
-        indexByID.reserveCapacity(recentRequests.count)
-        for (idx, req) in recentRequests.enumerated() where indexByID[req.id] == nil {
+        indexByID.reserveCapacity(requests.count)
+        for (idx, req) in requests.enumerated() where indexByID[req.id] == nil {
             indexByID[req.id] = idx
         }
         var newRequests: [RecentRequest] = []
         var newIndexByID: [String: Int] = [:]
         for conn in active {
             if let idx = indexByID[conn.id] {
-                recentRequests[idx].upload = conn.upload
-                recentRequests[idx].download = conn.download
-                recentRequests[idx].closedAt = nil
+                requests[idx].upload = conn.upload
+                requests[idx].download = conn.download
+                requests[idx].closedAt = nil
             } else if let idx = newIndexByID[conn.id] {
                 newRequests[idx].upload = conn.upload
                 newRequests[idx].download = conn.download
             } else {
-                requestTotal += 1
+                added += 1
                 newIndexByID[conn.id] = newRequests.count
                 newRequests.append(RecentRequest(
                     id: conn.id, host: conn.endpointText, network: conn.network,
@@ -212,17 +236,19 @@ final class LiveStatsStore: ObservableObject {
             }
         }
         if !newRequests.isEmpty {
-            recentRequests.insert(contentsOf: newRequests.reversed(), at: 0)
+            requests.insert(contentsOf: newRequests.reversed(), at: 0)
         }
-        for idx in recentRequests.indices
-        where recentRequests[idx].closedAt == nil && !activeIDs.contains(recentRequests[idx].id) {
-            recentRequests[idx].closedAt = Date()
+        let now = Date()
+        for idx in requests.indices
+        where requests[idx].closedAt == nil && !activeIDs.contains(requests[idx].id) {
+            requests[idx].closedAt = now
         }
-        if recentRequests.count > 300 {
-            recentRequests.removeLast(recentRequests.count - 300)
+        if requests.count > 300 {
+            requests.removeLast(requests.count - 300)
         }
         // 清理已关闭连接的字节跟踪
         seenConnBytes = seenConnBytes.filter { activeIDs.contains($0.key) }
+        return (requests, added)
     }
 
     func clearSessionStats() {
