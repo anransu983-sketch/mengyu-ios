@@ -334,7 +334,8 @@ struct UsageCard: View {
         let height: CGFloat = max(3, 36 * ratio)
         return RoundedRectangle(cornerRadius: 1)
             .fill(theme.derived(0).opacity(value > 0 ? 0.9 : 0.15))
-            .frame(maxWidth: .infinity, height: height)
+            .frame(height: height)
+            .frame(maxWidth: .infinity)
     }
 }
 
