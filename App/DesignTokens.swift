@@ -101,7 +101,7 @@ private struct GlassCardModifier: ViewModifier {
             .background {
                 ZStack {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(.ultraThinMaterial)
+                        .fill(Color(.secondarySystemGroupedBackground))
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(theme.gradient.opacity(breathing && motion.active
                               ? (glowOn ? 0.30 : 0.14) : 0.16))
@@ -112,12 +112,7 @@ private struct GlassCardModifier: ViewModifier {
             .onAppear { startBreathing() }
             .onChange(of: breathing) { _, _ in startBreathing() }
     }
-    private func startBreathing() {
-        guard breathing, motion.active else { glowOn = false; return }
-        withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-            glowOn = true
-        }
-    }
+    private func startBreathing() { glowOn = false }
 }
 
 /// 按钮按压回弹（Popmotion 弹簧）。
@@ -135,7 +130,7 @@ struct DotWaveLoader: View {
     let theme: MengYuTheme
     let motion: MotionEnv
     var body: some View {
-        if motion.active {
+        if false {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 HStack(spacing: 5) {
@@ -296,26 +291,12 @@ struct PressBounceStyle: ButtonStyle {
 struct PulseDot: View {
     let color: Color
     @State private var on = false
-    var body: some View {
-        MotionAware { motion, _ in
-            Circle().fill(color).frame(width: 9, height: 9)
-                .scaleEffect(on && motion.active ? 1.35 : 1)
-                .opacity(on && motion.active ? 0.55 : 1)
-                .onAppear {
-                    guard motion.active else { return }
-                    withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                        on = true
-                    }
-                }
-        }
-    }
+    var body: some View { Circle().fill(color).frame(width: 9, height: 9) }
 }
 
 extension View {
     /// 通用弹性入场（卡片/行/气泡/空状态）。
-    func mengyuEntrance(delay: Double = 0) -> some View {
-        modifier(EntranceModifier(delay: delay))
-    }
+    func mengyuEntrance(delay: Double = 0) -> some View { self }
     /// 主题色 tint 联动（开关/选中态/链接色）。
     func mengyuTint() -> some View { modifier(ThemedTintModifier()) }
     /// 毛玻璃主题卡片背景（自带偏好读取版）。
@@ -404,9 +385,7 @@ extension View {
         modifier(FeedbackModifier(isError: isError))
     }
     /// 列表增删/分段切换过渡动画（尊重动效开关与减弱动态效果）。
-    func mengyuAnimated<Value: Equatable>(_ value: Value) -> some View {
-        modifier(AnimatedValueModifier(value: value))
-    }
+    func mengyuAnimated<Value: Equatable>(_ value: Value) -> some View { self }
     /// 列表行增删过渡。
     func mengyuRowTransition() -> some View {
         transition(.asymmetric(
@@ -459,8 +438,7 @@ struct NumberFlowText: View {
     var body: some View {
         Text(value.formatted())
             .font(font.monospacedDigit())
-            .contentTransition(.numericText(value: Double(value)))
-            .animation(.spring(response: 0.55, dampingFraction: 0.82), value: value)
+
     }
 }
 
