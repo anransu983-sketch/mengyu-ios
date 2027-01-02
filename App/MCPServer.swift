@@ -758,8 +758,8 @@ final class MCPServer: @unchecked Sendable {
     // MARK: - Streamable GET SSE & Legacy HTTP+SSE (2024-11-05)
 
     private func handleStreamableGETSSE(fd: Int32, request: HTTPRequest) {
-        let sid = request.headers["mcp-session-id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString.lowercased()
+        let trimmedSID = request.headers["mcp-session-id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sid = (trimmedSID?.isEmpty == false ? trimmedSID : nil) ?? UUID().uuidString.lowercased()
         var extra: [String: String] = [
             "Mcp-Session-Id": sid,
             "MCP-Protocol-Version": Self.protocolVersion,
