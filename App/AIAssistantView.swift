@@ -289,8 +289,6 @@ struct AIAssistantView: View {
     private let quickPrompts: [String] = [
         "检查当前连接状态、出站模式和扩展内存占用",
         "查看策略组与节点延迟，帮我分析当前出口情况",
-        "把 icloud.com 和 apple.com 添加为 DIRECT 直连分流规则",
-        "看看最近命中最高的规则和活跃连接流量分布",
         "抓包分析当前连接，找出广告和追踪域名并提议拦截",
         "自动化去广告：看 MITM 抓包，写模块并启用",
     ]
@@ -478,14 +476,7 @@ struct AIAssistantView: View {
                                     )
                             }
                         }
-                        if providerStore.hasAPIKey(for: p.id) {
-                            let sessionText = sessionUsage.totalTokens > 0
-                                ? "本轮 \(sessionUsage.totalTokens.formatted()) · 今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens"
-                                : "今日 \(p.usage.todayTokens.formatted()) · 本月 \(p.usage.monthTokens.formatted()) tokens · 工具 \(hub.aiEnabledToolCount) 个 · 记忆 \(memoryState.memories.count) 条"
-                            Text(sessionText)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Color.secondary)
-                        } else {
+                        if !providerStore.hasAPIKey(for: p.id) {
                             Text("缺少 API Key，点此配置")
                                 .font(.caption2)
                                 .foregroundStyle(Color.orange)
@@ -543,11 +534,8 @@ struct AIAssistantView: View {
 
     private var emptyWelcomeCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("梦屿 AI 诊断与配置助手")
+            Text("有什么要查的？")
                 .font(.headline)
-            Text("助手跑在主 App 内（不占隧道扩展内存），与 MCP 共用只读工具与受控写工具；所有修改必须经预检校验、Diff 预览和你手动确认后才会生效，并自动留存快照支持一键回滚。对话与长期记忆保存在本机，退出页面不会丢；说「记住…」即可让助手学习你的偏好。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
 
             if !isProviderReady {
                 Button {
@@ -749,16 +737,6 @@ struct AIAssistantView: View {
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
                 }
 
-                if let usage, usage.totalTokens > 0 {
-                    HStack(spacing: 6) {
-                        Image(systemName: "gauge.with.dots.needle.33percent")
-                            .font(.caption2)
-                        Text(usage.shortSummary)
-                            .font(.caption2.monospacedDigit())
-                    }
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 4)
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
