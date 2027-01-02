@@ -226,7 +226,7 @@ enum ModuleEngine {
                 guard parts.count >= 3 else {
                     errors.append("URL Rewrite 行无法解析：\(trimmed)"); continue
                 }
-                let pattern = parts[0]
+                let pattern = applyHeaderArgs(parts[0]) ?? parts[0]
                 if compiledRegex(pattern) == nil {
                     errors.append("URL Rewrite 正则无效：\(pattern)")
                 }
@@ -237,49 +237,54 @@ enum ModuleEngine {
                 } else if mode == "header" || mode == "header-replace" {
                     continue
                 } else {
+                    let repl = applyHeaderArgs(parts[1]) ?? parts[1]
                     urlRewrites.append(ModuleURLRewrite(
-                        pattern: pattern, action: "redirect", replacement: parts[1]))
+                        pattern: pattern, action: "redirect", replacement: repl))
                 }
             case "body rewrite":
                 let parts = splitRespectingQuotes(trimmed)
                 guard parts.count >= 3, parts[0] == "http-response" else {
                     errors.append("Body Rewrite 行无法解析：\(trimmed)"); continue
                 }
-                if compiledRegex(parts[1]) == nil {
-                    errors.append("Body Rewrite 正则无效：\(parts[1])")
+                let bPattern = applyHeaderArgs(parts[1]) ?? parts[1]
+                if compiledRegex(bPattern) == nil {
+                    errors.append("Body Rewrite 正则无效：\(bPattern)")
                 }
                 bodyRewrites.append(ModuleBodyRewrite(
-                    pattern: parts[1], operation: parts[2].lowercased(),
-                    arguments: Array(parts.dropFirst(3))))
+                    pattern: bPattern, operation: parts[2].lowercased(),
+                    arguments: Array(parts.dropFirst(3)).map { applyHeaderArgs($0) ?? $0 }))
             case "script":
                 if let parsed = parseScriptLine(trimmed) {
-                    if parsed.pattern.isEmpty {
+                    let resolvedPattern = applyHeaderArgs(parsed.pattern) ?? parsed.pattern
+                    if resolvedPattern.isEmpty {
                         errors.append("Script \(parsed.name) 缺少 pattern=")
-                    } else if compiledRegex(parsed.pattern) == nil {
-                        errors.append("Script \(parsed.name) 正则无效：\(parsed.pattern)")
+                    } else if compiledRegex(resolvedPattern) == nil {
+                        errors.append("Script \(parsed.name) 正则无效：\(resolvedPattern)")
                     }
                     declaredScripts.append(ModuleScript(
                         name: parsed.name,
                         type: parsed.type,
-                        pattern: parsed.pattern,
+                        pattern: resolvedPattern,
                         requiresBody: parsed.requiresBody,
                         code: "",
                         binaryBody: parsed.binaryBody,
-                        scriptPath: parsed.scriptPath,
+                        scriptPath: applyHeaderArgs(parsed.scriptPath),
                         argument: applyHeaderArgs(parsed.argument)))
                 } else {
                     errors.append("Script 行无法解析：\(trimmed)")
                 }
             case "map local":
-                if let pattern = splitRespectingQuotes(trimmed).first {
+                if let rawPat = splitRespectingQuotes(trimmed).first {
+                    let pattern = applyHeaderArgs(rawPat) ?? rawPat
                     urlRewrites.append(ModuleURLRewrite(
                         pattern: pattern, action: "reject-dict", replacement: nil))
                 }
             case "mitm":
                 let lower = trimmed.lowercased()
                 guard lower.hasPrefix("hostname") && !lower.hasPrefix("hostname-disabled") else { continue }
-                let value = trimmed.split(separator: "=", maxSplits: 1)
+                let rawVal = trimmed.split(separator: "=", maxSplits: 1)
                     .last.map(String.init) ?? ""
+                let value = applyHeaderArgs(rawVal) ?? rawVal
                 for host in value.split(separator: ",") {
                     var h = host.trimmingCharacters(in: .whitespaces)
                         .replacingOccurrences(of: "%APPEND%", with: "", options: .caseInsensitive)

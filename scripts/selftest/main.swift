@@ -1680,7 +1680,9 @@ do {
     check("0.8.1 熔断器成功后恢复", !cb.shouldBypass(host: "h.example.com", now: t1))
     let bigJSON = Data(repeating: UInt8(ascii: "a"), count: 70_000)
     let desc = CaptureSample.describe(body: bigJSON, contentType: "application/json")
-    check("0.8.1 CaptureSample >64KB文本不误判protobuf", desc.contains("text(") && !desc.contains("protobuf"))
+    check("0.8.1 CaptureSample >64KB文本不误判protobuf",
+          desc.contains("文本样本") && !desc.contains("proto字段") && !desc.contains("二进制样本"),
+          desc)
 }
 
 if failures > 0 {
