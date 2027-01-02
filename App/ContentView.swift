@@ -221,13 +221,7 @@ struct ContentView: View {
                     .background((store.messageIsError ? Color.red : Color.green).opacity(0.12),
                                 in: RoundedRectangle(cornerRadius: 10))
                 }
-                Picker("首页分页", selection: $homePage) {
-                    Text("状态").tag(0)
-                    Text("流量").tag(1)
-                    Text("工具").tag(2)
-                    Text("设置").tag(3)
-                }
-                .pickerStyle(.segmented)
+                // 分页只靠左右滑动 + 底部小圆点，不占首页版面（无分段条）
                 TabView(selection: $homePage) {
                     homeCardsPage(0).tag(0)
                     homeCardsPage(1).tag(1)
@@ -235,6 +229,16 @@ struct ContentView: View {
                     homeSettingsPage.tag(3)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
+                HStack(spacing: 6) {
+                    ForEach(0..<4, id: \.self) { i in
+                        Circle()
+                            .fill(i == homePage ? Color.accentColor : Color.secondary.opacity(0.35))
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 2)
+                .accessibilityLabel("第 \(homePage + 1) 页，共 4 页，左右滑动切换")
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
