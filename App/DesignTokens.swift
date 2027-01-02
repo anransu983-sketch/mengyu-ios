@@ -438,11 +438,10 @@ struct LiquidGlassIcon: View {
                     colors: [.white.opacity(0.75), .white.opacity(0.08)],
                     startPoint: .top, endPoint: .bottom), lineWidth: 1)
             Ellipse()
-                .fill(Color.white.opacity(0.35))
+                .fill(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0)],
+                                     startPoint: .top, endPoint: .bottom))
                 .frame(width: size * 0.9, height: size * 0.42)
-                .offset(x: sheen ? size * 0.22 : -size * 0.22, y: -size * 0.3)
-                .blur(radius: 6)
-                .clipped()
+                .offset(y: -size * 0.3)
             Image(systemName: systemName)
                 .font(.system(size: size * 0.44, weight: .semibold))
                 .foregroundStyle(active ? Color.white : Color.secondary)
@@ -450,13 +449,7 @@ struct LiquidGlassIcon: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-        .shadow(color: Color.accentColor.opacity(active ? 0.28 : 0), radius: 8, y: 4)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
-                sheen = true
-            }
-        }
+        .shadow(color: Color.accentColor.opacity(active ? 0.18 : 0), radius: 4, y: 2)
     }
 }
 
