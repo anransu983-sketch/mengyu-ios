@@ -119,11 +119,9 @@ struct ModulesView: View {
                         || $0.desc.lowercased().contains(search.lowercased())
                 }) { module in
                     HStack(spacing: 12) {
-                        Image(systemName: "puzzlepiece.extension.fill")
-                            .font(.title3)
-                            .foregroundStyle(store.enabledIDs.contains(module.id) ? Color.accentColor : Color.secondary)
-                            .frame(width: 42, height: 42)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        LiquidGlassIcon(systemName: "puzzlepiece.extension.fill",
+                                        size: 42,
+                                        active: store.enabledIDs.contains(module.id))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(module.name)
                                 .font(.body.weight(.semibold))
@@ -374,11 +372,9 @@ struct ModuleDetailView: View {
                     List {
                         Section {
                             VStack(spacing: 6) {
-                                Image(systemName: "puzzlepiece.extension.fill")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(Color.accentColor)
-                                    .frame(width: 64, height: 64)
-                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 16))
+                                LiquidGlassIcon(systemName: "puzzlepiece.extension.fill",
+                                                size: 64,
+                                                active: store.enabledIDs.contains(module.id))
                                 Text(module.name).font(.headline).multilineTextAlignment(.center)
                                 if !module.desc.isEmpty {
                                     Text(module.desc).font(.caption).foregroundStyle(.secondary)

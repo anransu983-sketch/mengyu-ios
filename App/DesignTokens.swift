@@ -414,3 +414,109 @@ extension View {
             removal: .opacity))
     }
 }
+
+// MARK: - UI 动效合集借鉴（Liquid Glass / NumberFlow / Easing）
+// 参照 Silva 提供的动效库演示：液态玻璃图标、数字滚动、刻度进度环、波形条。
+// 网页库不直搬，原生 SwiftUI 实现，全部尊重动效开关与减弱动态效果。
+
+struct LiquidGlassIcon: View {
+    let systemName: String
+    var size: CGFloat = 42
+    var active: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sheen = false
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .fill(LinearGradient(
+                    colors: active
+                        ? [Color.accentColor.opacity(0.85), Color.accentColor.opacity(0.45)]
+                        : [Color(.tertiarySystemFill), Color(.secondarySystemFill)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .strokeBorder(LinearGradient(
+                    colors: [.white.opacity(0.75), .white.opacity(0.08)],
+                    startPoint: .top, endPoint: .bottom), lineWidth: 1)
+            Ellipse()
+                .fill(Color.white.opacity(0.35))
+                .frame(width: size * 0.9, height: size * 0.42)
+                .offset(x: sheen ? size * 0.22 : -size * 0.22, y: -size * 0.3)
+                .blur(radius: 6)
+                .clipped()
+            Image(systemName: systemName)
+                .font(.system(size: size * 0.44, weight: .semibold))
+                .foregroundStyle(active ? Color.white : Color.secondary)
+                .shadow(color: .black.opacity(active ? 0.18 : 0), radius: 2, y: 1)
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+        .shadow(color: Color.accentColor.opacity(active ? 0.28 : 0), radius: 8, y: 4)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
+                sheen = true
+            }
+        }
+    }
+}
+
+struct NumberFlowText: View {
+    let value: Int
+    var font: Font = .title3.weight(.semibold)
+    var body: some View {
+        Text(value.formatted())
+            .font(font.monospacedDigit())
+            .contentTransition(.numericText(value: Double(value)))
+            .animation(.spring(response: 0.55, dampingFraction: 0.82), value: value)
+    }
+}
+
+struct EasingRing: View {
+    let fraction: Double
+    let centerText: String
+    var size: CGFloat = 64
+    var body: some View {
+        ZStack {
+            ForEach(0..<36, id: \.self) { i in
+                Capsule()
+                    .fill(Color.secondary.opacity(i % 9 == 0 ? 0.5 : 0.22))
+                    .frame(width: 1.5, height: i % 9 == 0 ? 5 : 3)
+                    .offset(y: -size / 2 + 3)
+                    .rotationEffect(.degrees(Double(i) * 10))
+            }
+            Circle()
+                .stroke(Color(.tertiarySystemFill), lineWidth: 5)
+                .padding(7)
+            Circle()
+                .trim(from: 0, to: max(0.01, min(fraction, 1)))
+                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                .padding(7)
+                .rotationEffect(.degrees(-90))
+                .animation(.spring(response: 0.7, dampingFraction: 0.85), value: fraction)
+            Text(centerText)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .contentTransition(.numericText())
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct WaveformBars: View {
+    let samples: [Int64]
+    var body: some View {
+        GeometryReader { geo in
+            let peak = max(samples.max() ?? 1, 1)
+            let shown = Array(samples.suffix(48))
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, v in
+                    Capsule()
+                        .fill(Color.green.opacity(0.75))
+                        .frame(width: max(2, geo.size.width / 56),
+                               height: max(3, geo.size.height * CGFloat(v) / CGFloat(peak)))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.spring(response: 0.4, dampingFraction: 0.8), value: samples.count)
+        }
+    }
+}

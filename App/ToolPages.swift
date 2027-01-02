@@ -185,8 +185,8 @@ struct RequestDetailSheet: View {
                 }
                 Section("网络") {
                     if rateSamples.count >= 2 {
-                        RateAreaChart(samples: rateSamples)
-                            .frame(height: 90)
+                        WaveformBars(samples: rateSamples)
+                            .frame(height: 72)
                     }
                     LabeledContent("总上传", value: ClashAPIClient.formatBytes(live.upload))
                     LabeledContent("总下载", value: ClashAPIClient.formatBytes(live.download))
@@ -697,13 +697,12 @@ struct TrafficStatsView: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading) {
                         Text("全部连接").font(.caption).foregroundStyle(.secondary)
-                        Text("\(stats.recentRequests.count)").font(.title3.weight(.semibold).monospacedDigit())
+                        NumberFlowText(value: stats.recentRequests.count)
                     }
                     Spacer()
                     VStack(alignment: .leading) {
                         Text("活跃连接").font(.caption).foregroundStyle(.secondary)
-                        Text("\(stats.recentRequests.filter { $0.isActive }.count)")
-                            .font(.title3.weight(.semibold).monospacedDigit())
+NumberFlowText(value: stats.recentRequests.filter { $0.isActive }.count)
                     }
                     Spacer()
                 }
@@ -738,15 +737,8 @@ struct TrafficStatsView: View {
                         HStack(spacing: 10) {
                             ForEach(rules.prefix(8), id: \.name) { r in
                                 VStack(spacing: 2) {
-                                    ZStack {
-                                        Circle().stroke(Color(.tertiarySystemFill), lineWidth: 5)
-                                        Circle()
-                                            .trim(from: 0, to: CGFloat(r.count) / CGFloat(max(stats.recentRequests.count, 1)))
-                                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                                            .rotationEffect(.degrees(-90))
-                                        Text("\(r.count)").font(.subheadline.weight(.semibold).monospacedDigit())
-                                    }
-                                    .frame(width: 56, height: 56)
+                                    EasingRing(fraction: Double(r.count) / Double(max(stats.recentRequests.count, 1)),
+                                               centerText: "\(r.count)", size: 64)
                                     Text(r.name).font(.caption2).lineLimit(1).frame(width: 72)
                                 }
                             }
