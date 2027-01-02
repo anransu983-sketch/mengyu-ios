@@ -1289,6 +1289,20 @@ do {
               && !out.contains(",Proxy") && !out.contains("[Proxy]")
               && out.contains("Main"))
         edited.type = "smart"
+    // 0.7.3 国旗节点名转义往返：双引号 \\U 转义解析为真实 emoji，写回保留 Unicode
+    let flagYAML = "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - \"\\\\U0001F1FA\\\\U0001F1F8 节点甲\"\n      - DIRECT\n"
+    let flagParsed = ProxyGroupEdit.parse(yaml: flagYAML, groupName: "Proxy")
+    check("国旗转义解析", flagParsed?.members.first == "\u{1F1FA}\u{1F1F8} 节点甲")
+    let flagOut = (try? ProxyGroupEdit.applying(flagParsed ?? ProxyGroupEdit.Group(),
+                                                originalName: "Proxy", to: flagYAML)) ?? ""
+    check("国旗写回保留Unicode", flagOut.contains("\u{1F1FA}\u{1F1F8} 节点甲")
+          && !flagOut.contains("\\\\U0001"))
+    // 已损坏配置自动修复（双反斜杠字面量）
+    let broken = "proxies:\n      - \"\\\\\\\\U0001F1FA\\\\\\\\U0001F1F8 节点甲\"\n"
+    let (fixedYAML, fixCount) = ProxyGroupEdit.repairEscapedUnicode(broken)
+    check("损坏配置自动修复", fixCount == 2 && fixedYAML.contains("\u{1F1FA}\u{1F1F8} 节点甲"))
+    check("外部IP纯文本解析", StatsLogic.extractIP(from: Data("203.0.113.7\n".utf8)) == "203.0.113.7")
+    check("外部IP非JSON容错", StatsLogic.extractIP(from: Data("<html>ip: 198.51.100.9</html>".utf8)) == "198.51.100.9")
         check("不支持类型拒绝", (try? ProxyGroupEdit.applying(
             edited, originalName: "Proxy", to: groupYAML)) == nil)
     } else {

@@ -35,6 +35,7 @@ struct ContentView: View {
     @State private var homeConnectionCount: Int = 0
     @State private var isHomeVisible = false
     @State private var homePage = 0
+    @State private var showConnectErrorDetail = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -190,8 +191,22 @@ struct ContentView: View {
             VStack(spacing: 10) {
                 connectionHeader
                 if let error = tunnel.lastError {
-                    Text(error).font(.footnote).foregroundStyle(.red)
+                    Button { showConnectErrorDetail = true } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text("连接失败，点按查看原因").font(.footnote.bold())
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }
+                        .foregroundStyle(.red)
+                        .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.10),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .sheet(isPresented: $showConnectErrorDetail) {
+                        ConnectErrorDetailSheet(detail: error)
+                    }
                 }
                 if let message = store.message {
                     HStack(spacing: 8) {
@@ -813,5 +828,34 @@ struct LogView: View {
     private func reload() {
         appText = AppLog.read()
         tunnelText = SharedState.readLog()
+    }
+}
+
+
+/// 连接失败详情：完整原始报错只在这里与日志出现，首页只显示简短中文状态。
+struct ConnectErrorDetailSheet: View {
+    let detail: String
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("完整报错").font(.headline)
+                    Text(detail).font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("若是配置解析问题，先到「配置」页检查当前配置，或重新导入订阅；原始报错已记入日志。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .padding()
+            }
+            .navigationTitle("连接失败原因")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

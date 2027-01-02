@@ -14,6 +14,24 @@ struct UsageDay: Codable, Equatable, Sendable {
 }
 
 enum StatsLogic {
+/// 从任意响应（JSON/纯文本/HTML）提取第一个 IPv4 或 IPv6。
+static func extractIP(from data: Data) -> String? {
+    guard let text = String(data: data, encoding: .utf8) else { return nil }
+    let patterns = [#"\b(?:\d{1,3}\.){3}\d{1,3}\b"#,
+                    #"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}"#]
+    for pattern in patterns {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range, in: text) else { continue }
+        let ip = String(text[r])
+        if ip.contains(".") {
+            if ip.split(separator: ".").allSatisfy({ (Int($0) ?? 999) <= 255 }) { return ip }
+        } else if ip.contains(":") {
+            return ip
+        }
+    }
+    return nil
+}
     static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
         let c = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)

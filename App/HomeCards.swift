@@ -268,8 +268,8 @@ struct ExternalIPCard: View {
     @ObservedObject var stats: LiveStatsStore
     var body: some View {
         HomeCardShell(title: "外部 IP", icon: "globe.asia.australia") {
-            if let error = stats.externalIP.error {
-                Text(error).font(.caption).foregroundStyle(.red)
+            if stats.externalIP.error != nil {
+                Text("出口 IP 查询失败").font(.caption).foregroundStyle(.red)
             }
             MaskedIPRow(label: "IPv4", value: stats.externalIP.ipv4)
             if !stats.externalIP.ipv6.isEmpty {

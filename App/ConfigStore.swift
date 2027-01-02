@@ -258,8 +258,19 @@ final class ConfigStore: ObservableObject {
         profiles = catalog.profiles
         activeProfileID = catalog.activeID ?? catalog.profiles.first?.id
         if let active = activeProfile,
-           let yaml = repository.readYAML(for: active),
+           var yaml = repository.readYAML(for: active),
            !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 0.7.3：自动修复被转义写坏的节点名（字面量 \U0001F1FA 等），落盘后直接可连
+            let (repaired, fixCount) = ProxyGroupEdit.repairEscapedUnicode(yaml)
+            if fixCount > 0 {
+                yaml = repaired
+                if let (_, updated) = try? repository.updateProfile(
+                    id: active.id, name: active.name, yaml: repaired,
+                    sourceURL: active.sourceURL) {
+                    profiles = updated.profiles
+                }
+                AppLog.log("[配置] 已自动修复 \(fixCount) 处被转义的节点名（如国旗 emoji），配置已落盘")
+            }
             configName = active.name
             hasConfig = true
             if syncMirror {
@@ -298,9 +309,12 @@ final class ConfigStore: ObservableObject {
            let active = catalog.profiles.first(where: { $0.id == activeID }),
            let text = repo.readYAML(for: active),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return text
+            return ProxyGroupEdit.repairEscapedUnicode(text).0
         }
-        return legacyRawYAML()
+        if let legacy = legacyRawYAML() {
+            return ProxyGroupEdit.repairEscapedUnicode(legacy).0
+        }
+        return nil
     }
 
     nonisolated private static func legacyRawYAML() -> String? {

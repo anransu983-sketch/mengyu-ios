@@ -268,26 +268,38 @@ final class LiveStatsStore: ObservableObject {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10
         let session = URLSession(configuration: config)
-        do {
-            let (data, _) = try await session.data(
-                from: URL(string: "https://ipapi.co/json/")!)
-            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                info.ipv4 = obj["ip"] as? String ?? info.ipv4
+        var got = false
+        // 主源 JSON（地区/运营商/ASN）；非 JSON 响应也容错提取 IP，不报错文
+        if let (data, _) = try? await session.data(
+            from: URL(string: "https://ipapi.co/json/")!) {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ip = obj["ip"] as? String, !ip.isEmpty {
+                info.ipv4 = ip; got = true
                 let city = obj["city"] as? String ?? ""
                 let country = obj["country_name"] as? String ?? ""
                 info.region = [country, city].filter { !$0.isEmpty }.joined(separator: " · ")
                 info.isp = obj["org"] as? String ?? ""
                 info.asn = obj["asn"] as? String ?? ""
+            } else if let ip = StatsLogic.extractIP(from: data) {
+                info.ipv4 = ip; got = true
             }
-            if let (data6, _) = try? await session.data(
-                from: URL(string: "https://api64.ipify.org?format=json")!),
-               let obj6 = try? JSONSerialization.jsonObject(with: data6) as? [String: Any],
-               let ip6 = obj6["ip"] as? String, ip6.contains(":") {
-                info.ipv6 = ip6
-            }
+        }
+        // 兜底纯文本 IP
+        if !got, let (data, _) = try? await session.data(
+            from: URL(string: "https://api.ipify.org")!),
+           let ip = StatsLogic.extractIP(from: data) {
+            info.ipv4 = ip; got = true
+        }
+        if let (data6, _) = try? await session.data(
+            from: URL(string: "https://api64.ipify.org")!),
+           let ip6 = StatsLogic.extractIP(from: data6), ip6.contains(":") {
+            info.ipv6 = ip6; got = true
+        }
+        if got {
             info.fetchedAt = Date()
-        } catch {
-            info.error = "查询失败：\(error.localizedDescription)"
+        } else {
+            info.error = "出口 IP 查询失败"
+            AppLog.log("[网络] 出口 IP 查询失败（主源与兜底均未返回可用 IP）")
         }
         externalIP = info
     }

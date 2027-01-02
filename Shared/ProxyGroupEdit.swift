@@ -68,15 +68,78 @@ enum ProxyGroupEdit {
     private static func unquote(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespaces)
         if s.count >= 2, s.hasPrefix("\""), s.hasSuffix("\"") {
-            s = String(s.dropFirst().dropLast())
-                .replacingOccurrences(of: "\\\"", with: "\"")
-                .replacingOccurrences(of: "\\\\", with: "\\")
+            s = decodeYAMLEscapes(String(s.dropFirst().dropLast()))
         } else if s.count >= 2, s.hasPrefix("'"), s.hasSuffix("'") {
             s = String(s.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
         }
         // 去掉行尾注释（未加引号时）
         if let hash = s.range(of: " #") { s = String(s[..<hash.lowerBound]) }
         return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// YAML 双引号转义解码（单遍）：\\UXXXXXXXX / \\uXXXX / \\xXX / \\n / \\\\ / \\" 等。
+    /// 0.7.3 修复：此前不解码，国旗节点名 "\\U0001F1FA..." 被当字面量，
+    /// 写回时反斜杠翻倍，内核报节点 not found。
+    static func decodeYAMLEscapes(_ s: String) -> String {
+        guard s.contains("\\") else { return s }
+        var out = ""
+        var i = s.startIndex
+        while i < s.endIndex {
+            let c = s[i]
+            guard c == "\\" else { out.append(c); i = s.index(after: i); continue }
+            let n = s.index(after: i)
+            guard n < s.endIndex else { out.append(c); break }
+            let e = s[n]
+            func hex(_ count: Int) -> (Unicode.Scalar, String.Index)? {
+                var idx = s.index(after: n); var digits = ""
+                for _ in 0..<count {
+                    guard idx < s.endIndex, s[idx].isHexDigit else { return nil }
+                    digits.append(s[idx]); idx = s.index(after: idx)
+                }
+                guard let v = UInt32(digits, radix: 16), let sc = Unicode.Scalar(v) else { return nil }
+                return (sc, idx)
+            }
+            switch e {
+            case "U": if let (sc, idx) = hex(8) { out.unicodeScalars.append(sc); i = idx; continue }
+            case "u": if let (sc, idx) = hex(4) { out.unicodeScalars.append(sc); i = idx; continue }
+            case "x": if let (sc, idx) = hex(2) { out.unicodeScalars.append(sc); i = idx; continue }
+            case "n": out.append("\n"); i = s.index(after: n); continue
+            case "t": out.append("\t"); i = s.index(after: n); continue
+            case "r": out.append("\r"); i = s.index(after: n); continue
+            case "0": out.append("\0"); i = s.index(after: n); continue
+            default: out.append(e); i = s.index(after: n); continue
+            }
+            out.append(c); i = n
+        }
+        return out
+    }
+
+    /// 自动修复已被写坏的配置：字面量 \\UXXXXXXXX / \\uXXXX（含双反斜杠形态）
+    /// 还原为真实字符。返回 (修复后文本, 还原处数)。
+    static func repairEscapedUnicode(_ yaml: String) -> (String, Int) {
+        guard yaml.contains("\\U") || yaml.contains("\\u") else { return (yaml, 0) }
+        var count = 0
+        var out = yaml
+        for (pattern, digits) in [(#"\\\\{1,2}U([0-9A-Fa-f]{8})"#, 8),
+                                  (#"\\\\{1,2}u([0-9A-Fa-f]{4})"#, 4)] {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            let ns = out as NSString
+            var result = ""; var last = 0
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)) {
+                let hexStr = ns.substring(with: m.range(at: 1))
+                guard hexStr.count == digits, let v = UInt32(hexStr, radix: 16),
+                      v >= 0x80, let sc = Unicode.Scalar(v) else { continue }
+                result += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+                result.unicodeScalars.append(sc)
+                last = m.range.location + m.range.length
+                count += 1
+            }
+            if count > 0 {
+                result += ns.substring(from: last)
+                out = result
+            }
+        }
+        return (out, count)
     }
 
     private static func flowList(_ raw: String) -> [String] {
@@ -242,7 +305,7 @@ enum ProxyGroupEdit {
         guard !members.isEmpty || group.includeAllProxies || !group.use.isEmpty else {
             throw EditError.emptyMembers
         }
-        var lines = yaml.components(separatedBy: "\n")
+        var lines = repairEscapedUnicode(yaml).0.components(separatedBy: "\n")
         let all = blocks(in: lines)
         guard let target = all.first(where: { $0.group.name == originalName }) else {
             throw EditError.groupNotFound(originalName)
