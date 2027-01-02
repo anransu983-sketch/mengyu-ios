@@ -82,7 +82,7 @@ private struct BounceInModifier: ViewModifier {
     @State private var shown = false
     func body(content: Content) -> some View {
         content
-            .opacity(shown ? 1 : 0)
+            .opacity(shown || !motion.active ? 1 : 0)
             .scaleEffect(shown || !motion.active ? 1 : 0.96)
             .offset(y: shown || !motion.active ? 0 : 10)
             .onAppear {
