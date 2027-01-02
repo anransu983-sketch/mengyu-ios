@@ -1,4 +1,5 @@
 import Foundation
+import Compression
 import Darwin
 import Security
 import JavaScriptCore
@@ -105,6 +106,8 @@ final class MITMProxy: @unchecked Sendable {
             shutdown(fd, SHUT_RDWR)
         }
         UpstreamFetcher.reset()
+        // 熔断状态随隧道停止清零，避免重启后旧 host 仍被透传/试探名额被占。
+        Self.circuitBreaker.reset()
         ScriptRunner.resetVM()
     }
 
@@ -241,6 +244,12 @@ final class MITMProxy: @unchecked Sendable {
         if !requestApplied.isEmpty {
             TunnelLog.log("[mitm] 请求脚本改写 \(SensitiveMasker.maskText(url)) [\(requestApplied.joined(separator: ","))]")
         }
+        // 与 MITM 改写路径一致：转发前删逐跳头，Content-Length 由 serialized 按实际 body 重算，
+        // 避免脚本改 body 后旧长度不一致、或 Connection/Transfer-Encoding 引发上游复用错位。
+        forwarded.headers.removeAll {
+            ["content-length", "transfer-encoding", "connection"]
+                .contains($0.name.lowercased())
+        }
         guard sendAll(upstream, forwarded.serialized(body: body, isResponse: false)) else { return }
         let upstreamReader = SocketReader(fd: upstream)
         guard let responseBlock = upstreamReader.readHeaderBlock(),
@@ -249,6 +258,13 @@ final class MITMProxy: @unchecked Sendable {
         let applied = rewriteResponse(
             url: url, requestMethod: request.method, requestHeaders: forwarded.headers,
             response: &response, body: &responseBody)
+        // 同上：删逐跳头后按实际 body 重算 Content-Length；本路径单请求后即关连接，
+        // 明示 Connection: close 防客户端误以为可复用。
+        response.headers.removeAll {
+            ["content-length", "transfer-encoding", "connection"]
+                .contains($0.name.lowercased())
+        }
+        response.headers.append(("Connection", "close"))
         _ = sendAll(clientFD, response.serialized(body: responseBody, isResponse: true))
         logCapture(method: request.method, url: url, status: response.statusCode,
                    bytes: responseBody.count, applied: applied, sampleBody: responseBody,
@@ -526,7 +542,10 @@ final class MITMProxy: @unchecked Sendable {
                         body = plain
                         headers.removeAll { $0.name.lowercased() == "content-encoding" }
                     } else {
-                        TunnelLog.log("[mitm] 请求体 gzip 解压失败 \(body.count)B")
+                        // 解压失败或超 8MB 上限：放弃本脚本改写，gzip 原文原样转发（fail-open），
+                        // 不拿压缩字节硬跑脚本以免改坏请求。
+                        TunnelLog.log("[mitm] 请求体 gzip 解压失败或超限 \(body.count)B，跳过脚本 \(script.name) 走原文")
+                        continue
                     }
                 }
                 if let result = ScriptRunner.runRequest(
@@ -545,7 +564,12 @@ final class MITMProxy: @unchecked Sendable {
         return applied
     }
 
-    /// 去掉 gzip 头尾后按 raw deflate 解压（不支持多成员）。
+    /// 解压/脚本输出上限 8MB（与 readBody 的 maxBodyBytes 一致），超限放弃改写走原文。
+    private static let maxDecodedBytes = 8 * 1024 * 1024
+
+    /// 去掉 gzip 头尾后按 raw deflate 流式解压（不支持多成员）。
+    /// 输出超 maxDecodedBytes 立即放弃返回 nil——不用 NSData.decompressed 全量分配，
+    /// 防高压缩比请求体（zip bomb）在检查大小前就冲爆扩展内存。
     private static func gunzip(_ data: Data) -> Data? {
         let b = [UInt8](data)
         guard b.count >= 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { return nil }
@@ -561,8 +585,53 @@ final class MITMProxy: @unchecked Sendable {
         }
         if flags & 0x02 != 0 { i += 2 }
         guard i <= b.count - 8 else { return nil }
-        let deflate = Data(b[i..<(b.count - 8)]) as NSData
-        return (try? deflate.decompressed(using: .zlib)) as Data?
+        let deflate = Array(b[i..<(b.count - 8)])
+        var stream = compression_stream(
+            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+            dst_size: 0,
+            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+            src_size: 0,
+            state: nil)
+        guard compression_stream_init(
+            &stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK
+        else { return nil }
+        defer { compression_stream_destroy(&stream) }
+        var output = Data()
+        var outBuffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var status = COMPRESSION_STATUS_OK
+        deflate.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else {
+                status = COMPRESSION_STATUS_ERROR
+                return
+            }
+            stream.src_ptr = srcBase
+            stream.src_size = src.count
+            while status == COMPRESSION_STATUS_OK {
+                let produced: Int = outBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return 0 }
+                    stream.dst_ptr = dstBase
+                    stream.dst_size = dst.count
+                    status = compression_stream_process(
+                        &stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    return dst.count - stream.dst_size
+                }
+                if produced > 0 {
+                    // 先查上限再 append，output 峰值不超过上限 + 一片输出缓冲。
+                    guard output.count + produced <= maxDecodedBytes else {
+                        TunnelLog.log("[mitm] gzip 解压输出超 \(maxDecodedBytes / 1024 / 1024)MB 上限，放弃改写走原文（压缩体 \(data.count)B）")
+                        status = COMPRESSION_STATUS_ERROR
+                        return
+                    }
+                    output.append(contentsOf: outBuffer[..<produced])
+                }
+                if status == COMPRESSION_STATUS_OK && produced == 0 {
+                    // 输入已喂完仍未 END 且无产出：数据截断/损坏，避免死循环。
+                    status = COMPRESSION_STATUS_ERROR
+                }
+            }
+        }
+        guard status == COMPRESSION_STATUS_END else { return nil }
+        return output
     }
 
     private func rewriteResponse(
@@ -803,10 +872,14 @@ final class MITMProxy: @unchecked Sendable {
     }
 
     /// 单线程 poll 双向转发，避免每条透传连接额外拉起 2 条系统线程和 64KB 缓冲。
+    /// 空闲超时 300 秒：双向均无数据活动达上限则关闭两端，防僵尸连接长期占用 slots 名额；
+    /// 任一方向有数据即刷新计时，长连接（WebSocket 等）不受影响。
     private func splice(_ a: Int32, _ b: Int32) {
+        let idleTimeoutSeconds: TimeInterval = 300
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         var aClosed = false
         var bClosed = false
+        var lastActivity = Date()
         while !aClosed || !bClosed {
             var pfds: [pollfd] = []
             if !aClosed { pfds.append(pollfd(fd: a, events: Int16(POLLIN), revents: 0)) }
@@ -819,7 +892,14 @@ final class MITMProxy: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
-            if rc == 0 { break }
+            if rc == 0 {
+                if Date().timeIntervalSince(lastActivity) >= idleTimeoutSeconds {
+                    shutdown(a, SHUT_RDWR)
+                    shutdown(b, SHUT_RDWR)
+                    return
+                }
+                continue
+            }
             for pfd in pfds {
                 if pfd.revents == 0 { continue }
                 let from = pfd.fd
@@ -830,6 +910,7 @@ final class MITMProxy: @unchecked Sendable {
                     shutdown(to, SHUT_WR)
                     continue
                 }
+                lastActivity = Date()
                 var sent = 0
                 let ok = buffer.withUnsafeBytes { raw -> Bool in
                     guard let base = raw.baseAddress else { return false }
@@ -982,13 +1063,18 @@ extension ByteReader {
     }
 
     func readLine() -> String? {
+        // chunk-size / trailer 行上限 8KB：超限视为协议异常返回 nil 断开，
+        // 防止对端不发 CRLF 无限灌数据把 buffered 撑爆扩展内存。
+        let maxLineBytes = 8 * 1024
         let delimiter = Data("\r\n".utf8)
         while true {
             if let range = buffered.range(of: delimiter) {
                 let line = buffered[..<range.lowerBound]
+                guard line.count <= maxLineBytes else { return nil }
                 buffered = Data(buffered[range.upperBound...])
                 return String(data: line, encoding: .utf8) ?? String(data: line, encoding: .isoLatin1)
             }
+            if buffered.count > maxLineBytes { return nil }
             if !readMore() { return nil }
         }
     }
@@ -1009,13 +1095,25 @@ extension ByteReader {
                     while let trailer = readLine(), !trailer.isEmpty {}
                     break
                 }
-                let chunk = readExact(size)
-                if body.count < maxBodyBytes {
-                    let allow = min(chunk.count, maxBodyBytes - body.count)
-                    body.append(chunk.prefix(allow))
+                // 分段读单个 chunk：size 由对端声明、不可信，整块 readExact(size)
+                // 会把任意大的 chunk 全量缓冲进内存。32KB 一片消费，
+                // body 达上限后只丢弃不保存（仍读完保流对齐）。
+                var remaining = size
+                var chunkComplete = true
+                while remaining > 0 {
+                    let piece = readExact(min(remaining, 32 * 1024))
+                    if piece.isEmpty {
+                        chunkComplete = false
+                        break
+                    }
+                    remaining -= piece.count
+                    if body.count < maxBodyBytes {
+                        let allow = min(piece.count, maxBodyBytes - body.count)
+                        body.append(piece.prefix(allow))
+                    }
                 }
                 _ = readExact(2) // CRLF
-                if chunk.count < size { break }
+                if !chunkComplete { break }
             }
             return body
         }
@@ -1705,6 +1803,8 @@ enum ScriptRunner {
     private static var gcAnchorContext: JSContext?
     private static var runCount: Int = 0
     private static var persistentStore: [String: String] = [:]
+    /// 脚本输出 body 上限 8MB：超限放弃改写保留原文（fail-open），防脚本产出巨型 body 冲爆内存。
+    private static let maxScriptOutputBytes = 8 * 1024 * 1024
     private static let maxStoreKeys = 64
     private static let maxStoreValueBytes = 16 * 1024
     private static let maxStoreTotalBytes = 256 * 1024
@@ -1714,7 +1814,13 @@ enum ScriptRunner {
     private static let hardSkipThresholdMiB: Double = 41.0
 
     static func resetVM() {
-        executionLock.lock()
+        // stop() 路径调用：脚本可能正持锁执行，绝不阻塞等待。
+        // 拿不到锁直接跳过——VM 由 withManagedContext 的内存水位/累计次数回收逻辑兜底，
+        // persistentStore 留到下次成功 reset 清理，不影响隧道停止。
+        guard executionLock.try() else {
+            TunnelLog.log("[mitm] resetVM 跳过：脚本执行中未拿到锁，不阻塞 stop")
+            return
+        }
         autoreleasepool {
             gcAnchorContext = nil
             sharedVM = nil
@@ -2060,12 +2166,21 @@ enum ScriptRunner {
         if taType == kJSTypedArrayTypeArrayBuffer {
             let len = JSObjectGetArrayBufferByteLength(ctxRef, objRef, &ex)
             guard ex == nil, len >= 0 else { return nil }
+            // 拷贝前按声明长度拦截超限输出，不先把巨型 buffer 复制进 Swift Data。
+            guard len <= maxScriptOutputBytes else {
+                TunnelLog.log("[mitm] 脚本输出 \(len)B 超 \(maxScriptOutputBytes / 1024 / 1024)MB 上限，放弃改写保留原文")
+                return nil
+            }
             if len == 0 { return Data() }
             guard let ptr = JSObjectGetArrayBufferBytesPtr(ctxRef, objRef, &ex), ex == nil else { return nil }
             return Data(bytes: ptr, count: len)
         }
         let byteLen = JSObjectGetTypedArrayByteLength(ctxRef, objRef, &ex)
         guard ex == nil, byteLen >= 0 else { return nil }
+        guard byteLen <= maxScriptOutputBytes else {
+            TunnelLog.log("[mitm] 脚本输出 \(byteLen)B 超 \(maxScriptOutputBytes / 1024 / 1024)MB 上限，放弃改写保留原文")
+            return nil
+        }
         if byteLen == 0 { return Data() }
         let byteOffset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, &ex)
         guard ex == nil, byteOffset >= 0,
@@ -2088,13 +2203,25 @@ enum ScriptRunner {
            let b64 = value.objectForKeyedSubscript("bodyBase64"),
            b64.isString, let text = b64.toString() {
             let orig = bodyBase64WasAccessed ? originalBase64() : nil
-            if orig == nil || text != orig, let decoded = Data(base64Encoded: text) {
-                return decoded
+            if orig == nil || text != orig {
+                // 解码前按 base64 长度估算拦截，避免先分配超限 Data。
+                guard text.utf8.count <= (maxScriptOutputBytes / 3 + 1) * 4 else {
+                    TunnelLog.log("[mitm] 脚本输出 bodyBase64 超 \(maxScriptOutputBytes / 1024 / 1024)MB 上限，放弃改写保留原文")
+                    return nil
+                }
+                if let decoded = Data(base64Encoded: text) {
+                    return decoded
+                }
             }
         }
         guard let body = value.objectForKeyedSubscript("body"),
               !body.isUndefined, !body.isNull else { return nil }
         if body.isString, let text = body.toString() {
+            // 每字符至少产出 1 字节：字符数已超限则不必再转 Data（精确上限由出口兜底校验）。
+            guard text.count <= maxScriptOutputBytes else {
+                TunnelLog.log("[mitm] 脚本输出字符串超 \(maxScriptOutputBytes / 1024 / 1024)MB 上限，放弃改写保留原文")
+                return nil
+            }
             return textInput ? Data(text.utf8) : dataFromJSString(text)
         }
         if let rawBytes = extractRawTypedBytes(body, context: context) {
@@ -2140,6 +2267,10 @@ enum ScriptRunner {
             originalBase64: originalBase64,
             bodyBase64WasAccessed: bodyBase64WasAccessed,
             textInput: textInput)
+        if let outBody = outcome.body, outBody.count > maxScriptOutputBytes {
+            TunnelLog.log("[mitm] 脚本输出 \(outBody.count)B 超 \(maxScriptOutputBytes / 1024 / 1024)MB 上限，放弃改写保留原文")
+            outcome.body = nil
+        }
         if let statusVal = target.objectForKeyedSubscript("status"),
            !statusVal.isUndefined && !statusVal.isNull {
             if statusVal.isNumber {
@@ -2395,7 +2526,11 @@ enum ScriptRunner {
                     originalBase64: { cachedBase64 ?? body.base64EncodedString() },
                     bodyBase64WasAccessed: b64Accessed,
                     textInput: textBody != nil) {
-                    resultBody = data
+                    if data.count > maxScriptOutputBytes {
+                        TunnelLog.log("[mitm] 请求脚本 \(script.name) 输出 \(data.count)B 超 \(maxScriptOutputBytes / 1024 / 1024)MB 上限，放弃改写保留原文")
+                    } else {
+                        resultBody = data
+                    }
                 }
             }
             return (resultURL, resultHeaders, resultBody)
