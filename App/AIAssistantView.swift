@@ -1116,7 +1116,7 @@ struct AIAssistantView: View {
 
     /// 工具结果回喂模型时封顶：日志/抓包整份塞历史是 token 爆炸主因。
     /// 保留头尾（最新状态多在尾部），中间省略并明说省略了多少。
-    static func cappedToolResult(_ text: String, limit: Int = 12000) -> String {
+    static func cappedToolResult(_ text: String, limit: Int = 30000) -> String {
         guard text.count > limit else { return text }
         let head = String(text.prefix(limit / 3))
         let tail = String(text.suffix(limit * 2 / 3))
@@ -1245,17 +1245,10 @@ struct AIAssistantView: View {
             // 同一工具+同一参数在本轮只真执行一次：重复调用直接回短提示，
             // 不再把整份日志/抓包结果反复塞进历史烧 token（曾一轮 get_logs 连调 4 次）。
             var executedCallKeys: Set<String> = []
-            var nudgedToWrapUp = false
 
             for _ in 0..<maxRounds {
                 if Task.isCancelled { return }
                 if stepCount >= AgentLoopPolicy.maxSteps { break }
-                if stepCount >= AgentLoopPolicy.targetSteps && !nudgedToWrapUp {
-                    nudgedToWrapUp = true
-                    history.append(OpenAIChatMessage(
-                        role: .system,
-                        content: "已用 \(stepCount) 步，超过目标步数。立即收敛：不要再重复查已查过的信息，用已有证据完成剩余关键动作或直接给出结论与待验证项。"))
-                }
                 agentProgress = AgentLoopPolicy.progressText(
                     step: stepCount + 1, action: "思考并规划下一步",
                     skillName: activeSkillName)
@@ -1286,7 +1279,8 @@ struct AIAssistantView: View {
                     history.append(OpenAIChatMessage(
                         role: .assistant,
                         content: reply.content.isEmpty ? nil : reply.content,
-                        toolCalls: reply.toolCalls
+                        toolCalls: reply.toolCalls,
+                        reasoningContent: reply.reasoning.isEmpty ? nil : reply.reasoning
                     ))
 
                     if reply.toolCalls.isEmpty {

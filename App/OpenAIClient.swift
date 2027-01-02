@@ -81,6 +81,9 @@ struct OpenAIChatMessage: Sendable {
     var toolCalls: [OpenAIToolCall] = []
     var toolCallID: String?
     var toolName: String?
+    /// 思考模型（DeepSeek 等）的 reasoning_content 必须原样回传下一轮，
+    /// 丢弃会让多步工具推理断链、越跑越笨甚至接口报错。
+    var reasoningContent: String?
     /// 图片/视频帧 data URL（多模态视觉模型）；为空时走纯文本 content。
     var imageDataURLs: [String] = []
 
@@ -119,6 +122,9 @@ struct OpenAIChatMessage: Sendable {
         }
         if let toolName {
             obj["name"] = toolName
+        }
+        if let reasoningContent, !reasoningContent.isEmpty {
+            obj["reasoning_content"] = reasoningContent
         }
         return obj
     }
