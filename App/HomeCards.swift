@@ -1,0 +1,456 @@
+import SwiftUI
+
+/// 0.7.0 首页卡片流（借鉴录屏卡片组织，数据全部真实采样）。
+enum HomeCardID: String, CaseIterable, Identifiable {
+    case activity, network, externalIP, bandwidthDNS, usage, ranking, policyDelay, events
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .activity: return "活动"
+        case .network: return "网络"
+        case .externalIP: return "外部 IP"
+        case .bandwidthDNS: return "带宽与 DNS"
+        case .usage: return "流量用量"
+        case .ranking: return "流量排行"
+        case .policyDelay: return "策略延迟"
+        case .events: return "事件"
+        }
+    }
+}
+
+@MainActor
+final class HomeCardPrefs: ObservableObject {
+    static let shared = HomeCardPrefs()
+    @Published var order: [HomeCardID] = HomeCardID.allCases
+    @Published var hidden: Set<HomeCardID> = []
+    private let orderKey = "mengyu.homeCardOrder.v1"
+    private let hiddenKey = "mengyu.homeCardHidden.v1"
+
+    init() {
+        let saved = UserDefaults.standard.stringArray(forKey: orderKey) ?? []
+        order = StatsLogic.mergedCardOrder(
+            saved: saved, all: HomeCardID.allCases.map(\.rawValue))
+            .compactMap(HomeCardID.init(rawValue:))
+        hidden = Set((UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
+            .compactMap(HomeCardID.init(rawValue:)))
+    }
+
+    var visible: [HomeCardID] { order.filter { !hidden.contains($0) } }
+
+    func save() {
+        UserDefaults.standard.set(order.map(\.rawValue), forKey: orderKey)
+        UserDefaults.standard.set(hidden.map(\.rawValue), forKey: hiddenKey)
+    }
+}
+
+struct HomeCardShell<Content: View>: View {
+    let title: String
+    let icon: String
+    @ViewBuilder var content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.caption.weight(.semibold))
+                Text(title).font(.subheadline.weight(.semibold))
+                Spacer()
+            }
+            .foregroundStyle(.secondary)
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+/// 60 秒点阵速率图：每列一秒，高度按峰值归一。
+struct DotRateChart: View {
+    let samples: [RateSample]
+    let theme: MengYuTheme
+    var body: some View {
+        Canvas { ctx, size in
+            let peak = max(samples.map { max($0.down, $0.up) }.max() ?? 1, 1)
+            let cols = 60
+            let colW = size.width / CGFloat(cols)
+            let rows = 10
+            let rowH = size.height / CGFloat(rows)
+            for i in 0..<cols {
+                let sample = i < samples.count ? samples[samples.count - 1 - i] : nil
+                let x = size.width - CGFloat(i + 1) * colW
+                for (value, color) in [(sample?.down ?? 0, theme.derived(0)),
+                                       (sample?.up ?? 0, theme.derived(2))] {
+                    let lit = Int((Double(value) / Double(peak) * Double(rows)).rounded())
+                    for r in 0..<max(lit, value > 0 ? 1 : 0) {
+                        let rect = CGRect(x: x + 1, y: size.height - CGFloat(r + 1) * rowH + 1,
+                                          width: max(colW - 2, 2), height: max(rowH - 2, 2))
+                        ctx.fill(Path(roundedRect: rect, cornerRadius: 1),
+                                 with: .color(color.opacity(0.85)))
+                    }
+                }
+            }
+        }
+        .frame(height: 64)
+    }
+}
+
+struct ActivityCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    let theme: MengYuTheme
+    var body: some View {
+        HomeCardShell(title: "活动", icon: "waveform.path.ecg") {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("下载", systemImage: "arrow.down")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(ClashAPIClient.formatSpeed(stats.traffic?.down ?? 0))
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(theme.derived(0))
+                    Text("峰值 \(ClashAPIClient.formatSpeed(stats.peakDown))")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("上传", systemImage: "arrow.up")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(ClashAPIClient.formatSpeed(stats.traffic?.up ?? 0))
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(theme.derived(2))
+                    Text("峰值 \(ClashAPIClient.formatSpeed(stats.peakUp))")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("请求 \(stats.requestTotal)").font(.caption.monospacedDigit())
+                    Text("连接 \(stats.connections.count)").font(.caption.monospacedDigit())
+                    Text("流量 \(ClashAPIClient.formatBytes((stats.traffic?.downTotal ?? 0) + (stats.traffic?.upTotal ?? 0)))")
+                        .font(.caption.monospacedDigit())
+                }
+                .foregroundStyle(.secondary)
+            }
+            DotRateChart(samples: stats.rateHistory, theme: theme)
+            Text("最近 60 秒速率点阵（下载/上传）")
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+    }
+}
+
+struct NetworkCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    let connected: Bool
+    let onModeChange: (ProxyMode) -> Void
+    var body: some View {
+        HomeCardShell(title: "网络", icon: "antenna.radiowaves.left.and.right") {
+            HStack {
+                Label(stats.networkKind,
+                      systemImage: stats.networkKind == "Wi-Fi" ? "wifi" : "antenna.radiowaves.left.and.right")
+                    .font(.body.weight(.medium))
+                Spacer()
+                Menu {
+                    ForEach(ProxyMode.allCases) { m in
+                        Button {
+                            onModeChange(m)
+                        } label: {
+                            if m == stats.mode {
+                                Label(m.title, systemImage: "checkmark")
+                            } else { Text(m.title) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("出站：\(stats.mode.title)").font(.subheadline)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                .disabled(!connected)
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "iphone").foregroundStyle(.secondary)
+                Rectangle().fill(Color.secondary.opacity(0.4)).frame(height: 2)
+                Image(systemName: connected ? "shield.lefthalf.filled" : "shield.slash")
+                    .foregroundStyle(connected ? .green : .secondary)
+                Rectangle().fill(Color.secondary.opacity(0.4)).frame(height: 2)
+                Image(systemName: "globe").foregroundStyle(.secondary)
+            }
+            .font(.footnote)
+            HStack {
+                Text("本地 IP：\(stats.localIP.isEmpty ? "—" : stats.localIP)")
+                Spacer()
+                Text(connected ? "经梦屿隧道" : "直连")
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct ExternalIPCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    var body: some View {
+        HomeCardShell(title: "外部 IP", icon: "globe.asia.australia") {
+            if let error = stats.externalIP.error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+            LabeledContent("IPv4", value: stats.externalIP.ipv4.isEmpty ? "未查询" : stats.externalIP.ipv4)
+                .font(.subheadline.monospacedDigit())
+            if !stats.externalIP.ipv6.isEmpty {
+                LabeledContent("IPv6", value: stats.externalIP.ipv6)
+                    .font(.caption.monospacedDigit())
+            }
+            if !stats.externalIP.region.isEmpty {
+                LabeledContent("地区", value: stats.externalIP.region).font(.subheadline)
+            }
+            if !stats.externalIP.isp.isEmpty {
+                LabeledContent("运营商", value: stats.externalIP.isp).font(.subheadline)
+            }
+            if !stats.externalIP.asn.isEmpty {
+                LabeledContent("ASN", value: stats.externalIP.asn).font(.subheadline)
+            }
+            Button {
+                Task { await stats.refreshExternalIP() }
+            } label: {
+                Label("刷新出口 IP", systemImage: "arrow.clockwise").font(.caption)
+            }
+        }
+        .task {
+            if stats.externalIP.fetchedAt == nil { await stats.refreshExternalIP() }
+        }
+    }
+}
+
+struct BandwidthDNSCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    let theme: MengYuTheme
+    let onMeasureDNS: () -> Void
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            HomeCardShell(title: "带宽", icon: "speedometer") {
+                Text("↓ \(ClashAPIClient.formatSpeed(stats.peakDown))")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                Text("↑ \(ClashAPIClient.formatSpeed(stats.peakUp))")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                Text("本会话峰值速率").font(.caption2).foregroundStyle(.tertiary)
+            }
+            HomeCardShell(title: "DNS", icon: "magnifyingglass.circle") {
+                if let avg = stats.dnsAverageLatency {
+                    Text("平均 \(avg) ms")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    HStack(alignment: .bottom, spacing: 2) {
+                        let peak = max(stats.dnsLatencySamples.max() ?? 1, 1)
+                        ForEach(Array(stats.dnsLatencySamples.enumerated()), id: \.offset) { _, v in
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(theme.derived(1))
+                                .frame(width: 5, height: max(3, 28 * CGFloat(v) / CGFloat(peak)))
+                        }
+                    }
+                    .frame(height: 28, alignment: .bottom)
+                } else {
+                    Text("尚未测速").font(.subheadline).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 12) {
+                    Button("测速") { onMeasureDNS() }.font(.caption)
+                    Button("清空") { stats.clearDNSCache() }.font(.caption)
+                }
+            }
+        }
+    }
+}
+
+struct UsageCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    let theme: MengYuTheme
+    @State private var period = 0
+    var body: some View {
+        let usage = stats.usage(period: period)
+        HomeCardShell(title: "流量用量", icon: "chart.bar.fill") {
+            Picker("周期", selection: $period) {
+                Text("今天").tag(0); Text("本月").tag(1); Text("上月").tag(2)
+            }
+            .pickerStyle(.segmented)
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("下载").font(.caption2).foregroundStyle(.secondary)
+                    Text(ClashAPIClient.formatBytes(usage.download))
+                        .font(.headline.monospacedDigit())
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("上传").font(.caption2).foregroundStyle(.secondary)
+                    Text(ClashAPIClient.formatBytes(usage.upload))
+                        .font(.headline.monospacedDigit())
+                }
+                Spacer()
+                Text("合计 \(ClashAPIClient.formatBytes(usage.total))")
+                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            let splitTotal = usage.proxyBytes + usage.directBytes
+            if splitTotal > 0 {
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        Rectangle().fill(theme.primary)
+                            .frame(width: geo.size.width * StatsLogic.share(part: usage.proxyBytes, total: splitTotal))
+                        Rectangle().fill(Color.secondary.opacity(0.35))
+                    }
+                }
+                .frame(height: 8)
+                .clipShape(Capsule())
+                HStack {
+                    Text("代理 \(Int(StatsLogic.share(part: usage.proxyBytes, total: splitTotal) * 100))%")
+                    Spacer()
+                    Text("直连 \(Int(StatsLogic.share(part: usage.directBytes, total: splitTotal) * 100))%")
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Text("连接后开始统计代理/直连占比").font(.caption2).foregroundStyle(.tertiary)
+            }
+            if period == 0 {
+                HStack(alignment: .bottom, spacing: 2) {
+                    let peak = max(usage.hourly.max() ?? 1, 1)
+                    ForEach(0..<24, id: \.self) { h in
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(theme.derived(0).opacity(usage.hourly[h] > 0 ? 0.9 : 0.15))
+                            .frame(maxWidth: .infinity,
+                                   height: max(3, 36 * CGFloat(usage.hourly[h]) / CGFloat(peak)))
+                    }
+                }
+                .frame(height: 36, alignment: .bottom)
+                Text("24 小时用量点阵柱图").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+}
+
+struct RankingCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    let theme: MengYuTheme
+    @State private var segment = 0
+    var body: some View {
+        let entries = segment == 0 ? stats.hostRanking() : stats.policyRanking()
+        let total = entries.reduce(Int64(0)) { $0 + $1.bytes }
+        HomeCardShell(title: "流量排行", icon: "list.number") {
+            Picker("排行", selection: $segment) {
+                Text("域名").tag(0); Text("策略").tag(1)
+            }
+            .pickerStyle(.segmented)
+            if entries.isEmpty {
+                Text("暂无连接数据，连接后自动统计").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(entries.prefix(5)) { entry in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Image(systemName: segment == 0 ? "globe" : "arrow.triangle.branch")
+                                .font(.caption).foregroundStyle(theme.primary)
+                            Text(entry.name).font(.caption).lineLimit(1)
+                            Spacer()
+                            Text(ClashAPIClient.formatBytes(entry.bytes))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("\(Int(StatsLogic.share(part: entry.bytes, total: total) * 100))%")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        GeometryReader { geo in
+                            Capsule().fill(theme.primary.opacity(0.7))
+                                .frame(width: max(4, geo.size.width * StatsLogic.share(part: entry.bytes, total: total)))
+                        }
+                        .frame(height: 5)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PolicyDelayCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    var body: some View {
+        HomeCardShell(title: "策略延迟", icon: "bolt.horizontal") {
+            if let groups = stats.proxies?.groups, !groups.isEmpty {
+                ForEach(groups.prefix(6)) { group in
+                    HStack(spacing: 8) {
+                        Text(group.name).font(.subheadline).lineLimit(1)
+                        Text(group.now).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                        if let delay = stats.proxies?.nodesByName[group.now]?.latestDelay {
+                            Text("\(delay) ms")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 2)
+                                .background(DelayTier.color(delay).opacity(0.15), in: Capsule())
+                                .foregroundStyle(DelayTier.color(delay))
+                        } else {
+                            Text("未测速").font(.caption).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            } else {
+                Text("连接后显示各策略组当前节点延迟").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct EventsCard: View {
+    @State private var segment = 0
+    @State private var events: [StatsLogic.LogEvent] = []
+    var body: some View {
+        let shown = segment == 0 ? events : events.filter(\.isWarning)
+        HomeCardShell(title: "事件", icon: "bell.badge") {
+            Picker("事件", selection: $segment) {
+                Text("全部").tag(0); Text("警告").tag(1)
+            }
+            .pickerStyle(.segmented)
+            if shown.isEmpty {
+                Text("暂无事件").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(shown.prefix(6)) { event in
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: event.isWarning
+                              ? "exclamationmark.triangle.fill" : "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(event.isWarning ? .orange : .secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(event.text).font(.caption).lineLimit(2)
+                            if !event.stamp.isEmpty {
+                                Text(event.stamp).font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear { events = StatsLogic.parseEvents(logText: AppLog.read()) }
+    }
+}
+
+struct CustomizeHomeSheet: View {
+    @ObservedObject var prefs: HomeCardPrefs
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(prefs.order) { card in
+                    HStack {
+                        Text(card.title)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { !prefs.hidden.contains(card) },
+                            set: { on in
+                                if on { prefs.hidden.remove(card) } else { prefs.hidden.insert(card) }
+                                prefs.save()
+                            }))
+                        .labelsHidden()
+                    }
+                }
+                .onMove { from, to in
+                    prefs.order.move(fromOffsets: from, toOffset: to)
+                    prefs.save()
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("自定义首页")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}

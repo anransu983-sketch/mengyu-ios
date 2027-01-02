@@ -9,6 +9,11 @@ struct ContentView: View {
     @StateObject private var pinnedTools = PinnedToolsStore()
     @StateObject private var toolHub = AppToolHub()
     @StateObject private var aiStore = AIProviderStore()
+    @StateObject private var liveStats = LiveStatsStore.shared
+    @StateObject private var homePrefs = HomeCardPrefs.shared
+    @State private var showingCustomizeHome = false
+    @AppStorage("mengyu.floatingMonitor") private var floatingMonitor = false
+    @AppStorage("mengyu.cellularCapGB") private var cellularCapGB = 0.0
     @State private var selectedTab = 0
     @State private var loopback = SharedState.loopbackEnabled
     @State private var showingImport = false
@@ -50,7 +55,7 @@ struct ContentView: View {
                 }
                 .tag(2)
 
-            ProfilesView(store: store, showingImport: $showingImport)
+            ProfilesView(store: store, showingImport: $showingImport, tunnel: tunnel, hub: toolHub, aiStore: aiStore)
                 .tabItem {
                     Label("配置", systemImage: "slider.horizontal.3")
                 }
@@ -59,6 +64,19 @@ struct ContentView: View {
         .tint(theme.primary)
         .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom) { customTabBar }
+        .overlay(alignment: .bottom) {
+            if floatingMonitor && tunnel.status == .connected {
+                HStack(spacing: 12) {
+                    Text("↓ \(ClashAPIClient.formatSpeed(liveStats.traffic?.down ?? 0))")
+                    Text("↑ \(ClashAPIClient.formatSpeed(liveStats.traffic?.up ?? 0))")
+                    Text("连接 \(liveStats.connections.count)")
+                }
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.bottom, 64)
+            }
+        }
         .overlay(alignment: .top) {
             if let notice = toolHub.latestNotice {
                 ChangeNoticeBanner(
@@ -105,6 +123,10 @@ struct ContentView: View {
         .onAppear {
             store.refresh()
             toolHub.attach(tunnel: tunnel, store: store)
+            liveStats.start(tunnel: tunnel)
+        }
+        .sheet(isPresented: $showingCustomizeHome) {
+            CustomizeHomeSheet(prefs: homePrefs)
         }
         .task {
             // 冷启动自动拉起 MCP（开关开着时），不依赖进 MCP 页或连 VPN
@@ -258,57 +280,19 @@ struct ContentView: View {
                     }
                 }
 
-                if tunnel.status == .connected {
-                    Section("实时流量与内核") {
-                        NavigationLink {
-                            ConnectionsAnalyticsView(tunnel: tunnel)
-                        } label: {
-                            VStack(spacing: 10) {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("下载")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Text(ClashAPIClient.formatSpeed(homeTraffic?.down ?? 0))
-                                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(theme.derived(0))
-                                        Text("累计 \(ClashAPIClient.formatBytes(homeTraffic?.downTotal ?? 0))")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("上传")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Text(ClashAPIClient.formatSpeed(homeTraffic?.up ?? 0))
-                                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(theme.derived(2))
-                                        Text("累计 \(ClashAPIClient.formatBytes(homeTraffic?.upTotal ?? 0))")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        Text("连接 / 内存")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Text("\(homeConnectionCount) 条")
-                                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                                        if let mem = homeMemory {
-                                            Text(ClashAPIClient.formatBytes(Int64(mem.displayBytes)))
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        } else {
-                                            Text("—")
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
+                Section {
+                    ForEach(homePrefs.visible) { card in
+                        homeCardView(card)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                } header: {
+                    HStack {
+                        Text("首页卡片")
+                        Spacer()
+                        Button("自定义") { showingCustomizeHome = true }
+                            .font(.caption).textCase(nil)
                     }
                 }
 
@@ -439,6 +423,24 @@ struct ContentView: View {
 
                 Section("界面") {
                     Toggle("界面动效", isOn: $motionEnabled)
+                    Toggle("实时浮窗（应用内速率条）", isOn: $floatingMonitor)
+                    HStack {
+                        Text("本月流量上限提醒")
+                        Spacer()
+                        TextField("GB，0 为关", value: $cellularCapGB, format: .number)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 90)
+                        Text("GB").foregroundStyle(.secondary)
+                    }
+                    if cellularCapGB > 0 {
+                        let usedGB = Double(liveStats.usage(period: 1).total) / 1_000_000_000
+                        Text(usedGB >= cellularCapGB
+                             ? "已超上限：本月已用 \(String(format: "%.2f", usedGB)) GB"
+                             : "本月已用 \(String(format: "%.2f", usedGB)) / \(cellularCapGB) GB")
+                            .font(.caption)
+                            .foregroundStyle(usedGB >= cellularCapGB ? .red : .secondary)
+                    }
                     Picker("主题色", selection: $themeID) {
                         ForEach(MengYuTheme.allCases) { item in
                             HStack(spacing: 8) {
@@ -475,6 +477,34 @@ struct ContentView: View {
                     await pollHomeLiveStats(includeMode: false)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func homeCardView(_ card: HomeCardID) -> some View {
+        switch card {
+        case .activity:
+            ActivityCard(stats: liveStats, theme: theme)
+        case .network:
+            NetworkCard(stats: liveStats, connected: tunnel.status == .connected) { newMode in
+                Task { await setHomeMode(newMode); liveStats.mode = homeMode }
+            }
+        case .externalIP:
+            ExternalIPCard(stats: liveStats)
+        case .bandwidthDNS:
+            BandwidthDNSCard(stats: liveStats, theme: theme) {
+                if let endpoint = tunnel.controllerEndpoint {
+                    Task { await liveStats.measureDNSLatency(endpoint: endpoint) }
+                }
+            }
+        case .usage:
+            UsageCard(stats: liveStats, theme: theme)
+        case .ranking:
+            RankingCard(stats: liveStats, theme: theme)
+        case .policyDelay:
+            PolicyDelayCard(stats: liveStats)
+        case .events:
+            EventsCard()
         }
     }
 

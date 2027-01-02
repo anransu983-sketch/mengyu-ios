@@ -52,6 +52,10 @@ struct YAMLTextEditor: UIViewRepresentable {
 struct ProfilesView: View {
     @ObservedObject var store: ConfigStore
     @Binding var showingImport: Bool
+    @ObservedObject var tunnel: TunnelManager
+    @ObservedObject var hub: AppToolHub
+    @ObservedObject var aiStore: AIProviderStore
+    @State private var segment = 0  // 0 通用 1 捕获 2 修改
 
     @State private var editingTarget: EditorTarget?
     @State private var pendingDelete: ConfigProfile?
@@ -72,6 +76,68 @@ struct ProfilesView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker("配置段", selection: $segment) {
+                        Text("通用").tag(0); Text("捕获").tag(1); Text("修改").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                }
+                if segment == 1 {
+                    Section("捕获") {
+                        NavigationLink {
+                            ModulesView()
+                        } label: {
+                            Label("MitM 与模块改包", systemImage: "puzzlepiece.extension")
+                        }
+                        NavigationLink {
+                            RecentRequestsView()
+                        } label: {
+                            Label("HTTP 捕获会话（最近请求）", systemImage: "list.bullet.rectangle.portrait")
+                        }
+                        NavigationLink {
+                            LogView(tunnel: tunnel)
+                        } label: {
+                            Label("捕获与隧道日志", systemImage: "doc.text")
+                        }
+                        Text("数据包 pcap 捕获无数据源，未提供入口。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if segment == 2 {
+                    Section("修改") {
+                        NavigationLink {
+                            ModulesView()
+                        } label: {
+                            Label("HTTP 重写 / 脚本 / 模块", systemImage: "wand.and.stars")
+                        }
+                        NavigationLink {
+                            TempRulesView()
+                        } label: {
+                            Label("临时规则", systemImage: "list.bullet.rectangle")
+                        }
+                        NavigationLink {
+                            RulesView(tunnel: tunnel)
+                        } label: {
+                            Label("分流规则与命中", systemImage: "arrow.triangle.branch")
+                        }
+                    }
+                }
+                if segment == 0 {
+                Section("通用") {
+                    NavigationLink {
+                        DNSToolView(tunnel: tunnel)
+                    } label: {
+                        Label("DNS 服务器与查询追踪", systemImage: "magnifyingglass.circle")
+                    }
+                    NavigationLink {
+                        DNSCacheView(tunnel: tunnel)
+                    } label: {
+                        Label("DNS 缓存", systemImage: "tray.full")
+                    }
+                    LabeledContent("出站模式", value: "在首页网络卡或代理页切换")
+                        .font(.subheadline)
+                }
                 if let message = store.message {
                     Section {
                         HStack(alignment: .top, spacing: 8) {
@@ -130,6 +196,7 @@ struct ProfilesView: View {
                             profileRow(profile).mengyuEntrance()
                         }
                     }
+                }
                 }
             }
             .mengyuAnimated(store.profiles.count)

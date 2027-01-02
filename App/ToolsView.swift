@@ -6,10 +6,9 @@ import UIKit
 
 enum MengYuToolCategory: String, CaseIterable, Identifiable {
     case all = "全部"
+    case current = "当前状态"
+    case saved = "已保存数据"
     case aiLink = "AI 与联动"
-    case diagnostics = "诊断"
-    case analytics = "统计"
-    case logs = "日志"
 
     var id: String { rawValue }
 }
@@ -23,6 +22,17 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
     case ruleMatch
     case dns
     case logs
+    case recentRequests
+    case dnsCache
+    case diagnostics
+    case tempRules
+    case trafficStats
+    case logBook
+    case leakCheck
+    case performance
+    case scenes
+    case probe
+    case help
 
     var id: String { rawValue }
 
@@ -36,6 +46,17 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
         case .ruleMatch: return "规则诊断"
         case .dns: return "DNS 查询与追踪"
         case .logs: return "运行日志"
+        case .recentRequests: return "最近请求"
+        case .dnsCache: return "DNS 缓存"
+        case .diagnostics: return "网络诊断"
+        case .tempRules: return "临时规则"
+        case .trafficStats: return "流量统计"
+        case .logBook: return "日志簿"
+        case .leakCheck: return "泄漏检测"
+        case .performance: return "性能记录"
+        case .scenes: return "网络场景"
+        case .probe: return "实用探测"
+        case .help: return "帮助与关于"
         }
     }
 
@@ -49,6 +70,17 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
         case .ruleMatch: return "测试域名/IP 会命中哪条规则与出口"
         case .dns: return "实时 DNS 查询、命中上游与缓存状态"
         case .logs: return "查看与导出 App 日志和隧道内核日志"
+        case .recentRequests: return "内核连接记录，带状态/流量/策略/协议过滤"
+        case .dnsCache: return "查询记录与 TTL 过期倒计时"
+        case .diagnostics: return "接口、DNS、直连/代理、UDP 与吞吐量测试"
+        case .tempRules: return "连接时优先匹配的临时分流规则"
+        case .trafficStats: return "按主机/策略汇总，排序导出清空"
+        case .logBook: return "按日分组的事件与警告"
+        case .leakCheck: return "出口 IP 与 STUN 拦截真实检查"
+        case .performance: return "内存/峰值速率快照记录"
+        case .scenes: return "配置+出站模式一键切换"
+        case .probe: return "端口扫描与 WHOIS 查询"
+        case .help: return "常见问题与配置参数速查"
         }
     }
 
@@ -62,15 +94,27 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
         case .ruleMatch: return "point.3.connected.trianglepath.dotted"
         case .dns: return "magnifyingglass.circle"
         case .logs: return "doc.text"
+        case .recentRequests: return "list.bullet.rectangle.portrait"
+        case .dnsCache: return "tray.full"
+        case .diagnostics: return "stethoscope"
+        case .tempRules: return "list.bullet.rectangle"
+        case .trafficStats: return "chart.pie"
+        case .logBook: return "book"
+        case .leakCheck: return "shield.lefthalf.filled"
+        case .performance: return "gauge.with.dots.needle.67percent"
+        case .scenes: return "rectangle.stack"
+        case .probe: return "dot.radiowaves.left.and.right"
+        case .help: return "questionmark.circle"
         }
     }
 
     var category: MengYuToolCategory {
         switch self {
         case .aiAssistant, .modules, .mcp: return .aiLink
-        case .analytics: return .analytics
-        case .rules, .ruleMatch, .dns: return .diagnostics
-        case .logs: return .logs
+        case .analytics, .rules, .ruleMatch, .dns, .recentRequests, .dnsCache,
+             .diagnostics, .tempRules: return .current
+        case .logs, .trafficStats, .logBook, .performance: return .saved
+        case .leakCheck, .scenes, .probe, .help: return .current
         }
     }
 
@@ -84,6 +128,17 @@ enum MengYuTool: String, CaseIterable, Identifiable, Hashable {
         case .ruleMatch: return .teal
         case .dns: return .orange
         case .logs: return .gray
+        case .recentRequests: return .blue
+        case .dnsCache: return .teal
+        case .diagnostics: return .red
+        case .tempRules: return .orange
+        case .trafficStats: return .indigo
+        case .logBook: return .brown
+        case .leakCheck: return .green
+        case .performance: return .purple
+        case .scenes: return .cyan
+        case .probe: return .pink
+        case .help: return .gray
         }
     }
 }
@@ -106,6 +161,11 @@ final class PinnedToolsStore: ObservableObject {
 
     func isPinned(_ tool: MengYuTool) -> Bool {
         pinned.contains(tool)
+    }
+
+    func restoreDefault() {
+        pinned = Self.defaultTools
+        UserDefaults.standard.set(pinned.map(\.rawValue), forKey: Self.key)
     }
 
     func toggle(_ tool: MengYuTool) {
@@ -143,6 +203,28 @@ struct ToolDestinationView: View {
             DNSToolView(tunnel: tunnel)
         case .logs:
             LogView(tunnel: tunnel)
+        case .recentRequests:
+            RecentRequestsView()
+        case .dnsCache:
+            DNSCacheView(tunnel: tunnel)
+        case .diagnostics:
+            NetworkDiagnosticsView(tunnel: tunnel)
+        case .tempRules:
+            TempRulesView()
+        case .trafficStats:
+            TrafficStatsView()
+        case .logBook:
+            LogBookView()
+        case .leakCheck:
+            LeakCheckView(tunnel: tunnel)
+        case .performance:
+            PerformanceView()
+        case .scenes:
+            NetworkScenesView(tunnel: tunnel)
+        case .probe:
+            ProbeToolsView()
+        case .help:
+            HelpView()
         }
     }
 }
@@ -155,6 +237,8 @@ struct ToolsView: View {
     @ObservedObject var hub: AppToolHub
     @ObservedObject var aiStore: AIProviderStore
 
+    @ObservedObject private var liveStats = LiveStatsStore.shared
+    @ObservedObject private var moduleStore = ModuleStore.shared
     @State private var searchText = ""
     @State private var selectedCategory: MengYuToolCategory = .all
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -175,8 +259,28 @@ struct ToolsView: View {
         }
     }
 
+    private func toolBadge(_ tool: MengYuTool) -> String? {
+        switch tool {
+        case .analytics:
+            guard let proxies = liveStats.proxies else { return nil }
+            return "\(proxies.groups.count) 组 \(proxies.nodesByName.count) 节点"
+        case .modules:
+            return moduleStore.modules.isEmpty ? nil
+                : "\(moduleStore.enabledModules.count)/\(moduleStore.modules.count)"
+        case .recentRequests:
+            return liveStats.requestTotal > 0 ? "\(liveStats.requestTotal)" : nil
+        case .dnsCache:
+            return liveStats.dnsCache.isEmpty ? nil : "\(liveStats.dnsCache.count)"
+        case .tempRules:
+            let n = TempRuleStore.shared.rules.filter(\.enabled).count
+            return n > 0 ? "\(n) 条" : nil
+        default:
+            return nil
+        }
+    }
+
     private var groupedCategories: [MengYuToolCategory] {
-        let order: [MengYuToolCategory] = [.aiLink, .diagnostics, .analytics, .logs]
+        let order: [MengYuToolCategory] = [.current, .saved, .aiLink]
         return order.filter { cat in visibleTools.contains { $0.category == cat } }
     }
 
@@ -236,6 +340,14 @@ struct ToolsView: View {
                                                 Text(tool.title)
                                                     .font(.body.weight(.medium))
                                                     .foregroundStyle(.primary)
+                                                if let badge = toolBadge(tool) {
+                                                    Text(badge)
+                                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                        .foregroundStyle(Color.accentColor)
+                                                }
                                                 if tool == .mcp && hub.isServerRunning {
                                                     Text("运行中")
                                                         .font(.caption2.weight(.semibold))
@@ -278,6 +390,13 @@ struct ToolsView: View {
                     }
                 }
             }
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button("恢复默认快捷入口") { pinnedStore.restoreDefault() }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
+            }
             .searchable(text: $searchText, prompt: "搜索工具")
             .navigationTitle("工具")
         }
@@ -290,6 +409,8 @@ struct ConnectionsAnalyticsView: View {
     @ObservedObject var tunnel: TunnelManager
 
     @State private var segment = 0
+    @ObservedObject private var liveStats = LiveStatsStore.shared
+    @ObservedObject private var moduleStore = ModuleStore.shared
     @State private var searchText = ""
     @State private var traffic: TrafficSnapshot?
     @State private var memory: MemorySnapshot?
@@ -596,6 +717,8 @@ struct RulesView: View {
     @ObservedObject var tunnel: TunnelManager
 
     @State private var segment = 0
+    @ObservedObject private var liveStats = LiveStatsStore.shared
+    @ObservedObject private var moduleStore = ModuleStore.shared
     @State private var searchText = ""
     @State private var hitRules: [RuleItem] = []
     @State private var totalRulesCount = 0

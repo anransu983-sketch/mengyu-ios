@@ -1208,6 +1208,44 @@ do {
         tailnetTokenlessEnabled: false, bindScope: .lanAndTailscale))
 }
 
+
+// 0.7.0 统计纯逻辑
+do {
+    check("计数差分回退为0", StatsLogic.counterDelta(previous: 100, current: 50) == 0
+          && StatsLogic.counterDelta(previous: 100, current: 160) == 60
+          && StatsLogic.counterDelta(previous: nil, current: 160) == 0)
+    var day = UsageDay(dayKey: "2027-01-02")
+    StatsLogic.applyUsage(to: &day, downloadDelta: 1000, uploadDelta: 500,
+                          proxyDelta: 1200, directDelta: 300, hour: 9)
+    check("用量累计与逐小时", day.total == 1500 && day.hourly[9] == 1500
+          && StatsLogic.share(part: day.proxyBytes, total: day.proxyBytes + day.directBytes) == 0.8)
+    let rank = StatsLogic.ranking([(name: "a.com", bytes: 10), (name: "a.com", bytes: 5),
+                                   (name: "b.com", bytes: 20)])
+    check("排行聚合降序", rank.first?.name == "b.com" && rank.last?.bytes == 15 && rank.last?.count == 2)
+    let yaml = "proxies: []\nrules:\n    - MATCH,DIRECT\n"
+    let injected = StatsLogic.injectTempRules(yaml: yaml, rules: [
+        StatsLogic.TempRule(id: "1", type: "DOMAIN-SUFFIX", content: "example.com",
+                            policy: "DIRECT", comment: "", enabled: true),
+        StatsLogic.TempRule(id: "2", type: "DOMAIN", content: "off.com",
+                            policy: "REJECT", comment: "", enabled: false)])
+    check("临时规则注入跟随缩进", injected.contains("    - DOMAIN-SUFFIX,example.com,DIRECT\n    - MATCH")
+          && !injected.contains("off.com"))
+    let noRules = StatsLogic.injectTempRules(yaml: "proxies: []\n", rules: [
+        StatsLogic.TempRule(id: "1", type: "GEOIP", content: "CN",
+                            policy: "DIRECT", comment: "", enabled: true)])
+    check("无rules新建", noRules.contains("rules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT"))
+    let events = StatsLogic.parseEvents(
+        logText: "[2027-01-02T01:00:00Z] [连接] 开始连接\n[2027-01-02T02:00:00Z] [代理] 测速失败")
+    check("事件解析警告标记", events.count == 2 && events.first?.isWarning == true)
+    check("事件分类", StatsLogic.eventCategory("[代理] 节点测速") == "策略组"
+          && StatsLogic.eventCategory("[模块] 脚本报错") == "脚本"
+          && StatsLogic.eventCategory("[连接] 隧道断开") == "网络"
+          && StatsLogic.eventCategory("其他事") == "其他")
+    check("卡片顺序合并", StatsLogic.mergedCardOrder(
+        saved: ["usage", "gone"], all: ["activity", "usage", "events"])
+        == ["usage", "activity", "events"])
+}
+
 if failures > 0 {
     fatalError("自测失败 \(failures) 项")
 }

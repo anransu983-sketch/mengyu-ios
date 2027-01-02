@@ -173,6 +173,12 @@ final class TunnelManager: ObservableObject {
             alertMessage = lastError
             return
         }
+        // 临时规则注入 rules 头部优先匹配（真实生效，日志只记条数）
+        let configYAML = StatsLogic.injectTempRules(
+            yaml: configYAML, rules: TempRuleStore.shared.rules)
+        if TempRuleStore.shared.rules.contains(where: { $0.enabled }) {
+            AppLog.log("[临时规则] 已注入 \(TempRuleStore.shared.rules.filter(\.enabled).count) 条")
+        }
         // 连接前预检：格式不对/没节点直接弹窗，不让内核静默死
         let report = ConfigInspect.inspect(configYAML)
         AppLog.log("[连接] 配置预检：\(report.summary)")

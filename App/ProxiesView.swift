@@ -330,9 +330,14 @@ struct ProxiesView: View {
                     if let delay {
                         Text("\(delay) ms")
                             .font(.caption2.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Self.delayColor(delay).opacity(0.15), in: Capsule())
                             .foregroundStyle(Self.delayColor(delay))
-                    } else if isTimedOut {
-                        Text("超时").font(.caption2.weight(.medium)).foregroundStyle(.red)
+                    } else if isTimedOut || node?.alive == false {
+                        Text("失败").font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color.red.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.red)
                     } else {
                         Text("—").font(.caption2).foregroundStyle(.tertiary)
                     }
