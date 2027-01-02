@@ -166,6 +166,7 @@ struct ProxiesView: View {
     private var groupsArea: some View {
                 // 策略组卡片双列（借鉴录屏）：组图标+组名+当前节点+延迟点，点卡展开
                 Section {
+                    Group {
                     if cardStyle.viewMode == .list {
                         VStack(spacing: 8) {
                             ForEach(filteredGroups) { group in
@@ -181,6 +182,7 @@ struct ProxiesView: View {
                                 groupCard(group)
                             }
                         }
+                    }
                     }
                     .padding(.vertical, 4)
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
