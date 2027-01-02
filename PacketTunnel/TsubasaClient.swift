@@ -387,9 +387,9 @@ struct TsubasaPacketMask: Sendable {
                 CCCryptorUpdate(
                     cryptor,
                     inPtr.baseAddress,
-                    data.count,
+                    inPtr.count,
                     outPtr.baseAddress,
-                    out.count,
+                    outPtr.count,
                     &moved
                 )
             }
