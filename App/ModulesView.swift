@@ -16,6 +16,8 @@ struct ModulesView: View {
     @State private var confirmRegenerateCA = false
     @State private var importURLText = ""
     @State private var importing = false
+    @State private var search = ""
+    @State private var detailModule: MengYuModule?
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -112,33 +114,42 @@ struct ModulesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(store.modules) { module in
-                    HStack(spacing: 10) {
+                ForEach(store.modules.filter {
+                    search.isEmpty || $0.name.lowercased().contains(search.lowercased())
+                        || $0.desc.lowercased().contains(search.lowercased())
+                }) { module in
+                    HStack(spacing: 12) {
+                        Image(systemName: "puzzlepiece.extension.fill")
+                            .font(.title3)
+                            .foregroundStyle(store.enabledIDs.contains(module.id) ? Color.accentColor : Color.secondary)
+                            .frame(width: 42, height: 42)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(module.name)
-                                .font(.body.weight(.medium))
-                            Text(moduleSummary(module))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                            if !module.parseErrors.isEmpty {
-                                Text(module.parseErrors.joined(separator: "；"))
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.orange)
+                                .font(.body.weight(.semibold))
+                                .lineLimit(1)
+                            if !module.desc.isEmpty {
+                                Text(module.desc)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            HStack(spacing: 5) {
+                                if !module.scripts.isEmpty { moduleChip("脚本 \(module.scripts.count)") }
+                                if !module.rules.isEmpty { moduleChip("规则 \(module.rules.count)") }
+                                if !module.urlRewrites.isEmpty || !module.bodyRewrites.isEmpty {
+                                    moduleChip("重写 \(module.urlRewrites.count + module.bodyRewrites.count)")
+                                }
+                                if !module.mitmHostnames.isEmpty { moduleChip("MITM \(module.mitmHostnames.count)") }
+                                if store.remoteMeta[module.id] != nil { moduleChip("远程") }
+                                if !module.parseErrors.isEmpty {
+                                    Text("有解析问题").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                                }
                             }
                             if let meta = store.remoteMeta[module.id] {
-                                Text("远程 · \(meta.sourceURL)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
                                 Text("上次更新 \(meta.updatedAt.formatted(date: .abbreviated, time: .shortened))\(meta.lastError.map { " · 更新失败：\($0)" } ?? "")")
                                     .font(.caption2)
                                     .foregroundStyle(meta.lastError == nil ? Color.secondary : Color.orange)
-                                Button(store.updatingIDs.contains(module.id) ? "更新中" : "更新远程模块") {
-                                    Task { notice = await store.updateRemoteModule(module.id) }
-                                }
-                                .font(.caption)
-                                .disabled(store.updatingIDs.contains(module.id))
                             }
                         }
                         Spacer()
@@ -147,9 +158,10 @@ struct ModulesView: View {
                             set: { store.setEnabled(module.id, enabled: $0) }))
                             .labelsHidden()
                     }
+                    .padding(.vertical, 4)
                     .contentShape(Rectangle())
                     .mengyuEntrance()
-                    .onTapGesture { editingModule = module }
+                    .onTapGesture { detailModule = module }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             store.deleteModule(module.id)
@@ -215,6 +227,10 @@ struct ModulesView: View {
             for: .NEVPNStatusDidChange)) { _ in
             store.reload()
         }
+        .searchable(text: $search, prompt: "搜索模块")
+        .sheet(item: $detailModule) { module in
+            ModuleDetailView(store: store, moduleID: module.id) { notice = $0 }
+        }
         .sheet(item: $editingModule) { module in
             ModuleEditorView(store: store, existing: module)
         }
@@ -235,6 +251,14 @@ struct ModulesView: View {
             }
             Button("取消", role: .cancel) {}
         }
+    }
+
+    private func moduleChip(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+            .foregroundStyle(.secondary)
     }
 
     private func moduleSummary(_ module: MengYuModule) -> String {
@@ -313,6 +337,193 @@ struct ModuleEditorView: View {
                 if text.isEmpty {
                     text = existing?.rawText ?? ModuleStore.exampleModule
                 }
+            }
+        }
+    }
+}
+
+
+/// Egern 式模块详情：头部、开关、参数、内容分段、远程更新、编辑删除。
+struct ModuleDetailView: View {
+    @ObservedObject var store: ModuleStore
+    let moduleID: String
+    var onNotice: (String) -> Void = { _ in }
+    @Environment(\.dismiss) private var dismiss
+    @State private var editing = false
+    @State private var confirmDelete = false
+
+    private var module: MengYuModule? { store.modules.first { $0.id == moduleID } }
+    private var parameters: [(String, String)] {
+        guard let module else { return [] }
+        var seen = Set<String>()
+        var out: [(String, String)] = []
+        for script in module.scripts {
+            guard let arg = script.argument else { continue }
+            for pair in arg.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
+                guard kv.count == 2, seen.insert(kv[0]).inserted else { continue }
+                out.append((kv[0], kv[1]))
+            }
+        }
+        return out
+    }
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let module {
+                    List {
+                        Section {
+                            VStack(spacing: 6) {
+                                Image(systemName: "puzzlepiece.extension.fill")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 64, height: 64)
+                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 16))
+                                Text(module.name).font(.headline).multilineTextAlignment(.center)
+                                if !module.desc.isEmpty {
+                                    Text(module.desc).font(.caption).foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            Toggle("启用模块", isOn: Binding(
+                                get: { store.enabledIDs.contains(module.id) },
+                                set: { store.setEnabled(module.id, enabled: $0) }))
+                            if !module.parseErrors.isEmpty {
+                                Text(module.parseErrors.joined(separator: "；"))
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                        if let meta = store.remoteMeta[module.id] {
+                            Section("远程来源") {
+                                Text(meta.sourceURL).font(.caption).lineLimit(2)
+                                LabeledContent("上次更新",
+                                               value: meta.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                                if let err = meta.lastError {
+                                    Text("更新失败：\(err)").font(.caption).foregroundStyle(.orange)
+                                }
+                                Button(store.updatingIDs.contains(module.id) ? "更新中…" : "更新远程模块") {
+                                    Task { onNotice(await store.updateRemoteModule(module.id)) }
+                                }
+                                .disabled(store.updatingIDs.contains(module.id))
+                            }
+                        }
+                        if !parameters.isEmpty {
+                            Section("模块参数") {
+                                ForEach(parameters, id: \.0) { key, value in
+                                    LabeledContent(key, value: value)
+                                        .font(.subheadline.monospacedDigit())
+                                }
+                            }
+                        }
+                        Section("模块内容") {
+                            if !module.scripts.isEmpty {
+                                NavigationLink {
+                                    List(module.scripts, id: \.name) { script in
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack {
+                                                Text(script.name).font(.subheadline.weight(.medium))
+                                                Spacer()
+                                                Text(script.type).font(.caption2)
+                                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                            }
+                                            Text(script.pattern).font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary).lineLimit(2)
+                                            Text("代码 \(script.code.utf8.count) B\(script.binaryBody ? " · 二进制" : "")\(script.requiresBody ? " · 需 body" : "")")
+                                                .font(.caption2).foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    .navigationTitle("脚本")
+                                } label: {
+                                    Label("脚本", systemImage: "curlybraces")
+                                    Spacer()
+                                    Text("\(module.scripts.count)").foregroundStyle(.secondary)
+                                }
+                            }
+                            if !module.rules.isEmpty {
+                                NavigationLink {
+                                    List(module.rules, id: \.self) { Text($0).font(.caption.monospacedDigit()) }
+                                        .navigationTitle("规则")
+                                } label: {
+                                    Label("规则", systemImage: "list.bullet")
+                                    Spacer()
+                                    Text("\(module.rules.count)").foregroundStyle(.secondary)
+                                }
+                            }
+                            if !module.urlRewrites.isEmpty || !module.bodyRewrites.isEmpty {
+                                NavigationLink {
+                                    List {
+                                        ForEach(module.urlRewrites, id: \.pattern) { rw in
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(rw.pattern).font(.caption.monospacedDigit()).lineLimit(2)
+                                                Text(rw.action).font(.caption2).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        ForEach(module.bodyRewrites, id: \.pattern) { rw in
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(rw.pattern).font(.caption.monospacedDigit()).lineLimit(2)
+                                                Text(rw.operation).font(.caption2).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .navigationTitle("重写")
+                                } label: {
+                                    Label("重写", systemImage: "arrow.triangle.swap")
+                                    Spacer()
+                                    Text("\(module.urlRewrites.count + module.bodyRewrites.count)")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !module.mitmHostnames.isEmpty {
+                                NavigationLink {
+                                    List(module.mitmHostnames, id: \.self) {
+                                        Text($0).font(.subheadline.monospacedDigit())
+                                    }
+                                    .navigationTitle("MITM 主机名")
+                                } label: {
+                                    Label("MITM 主机名", systemImage: "lock.open")
+                                    Spacer()
+                                    Text("\(module.mitmHostnames.count)").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Section {
+                            Button { editing = true } label: {
+                                Label("编辑全文", systemImage: "pencil")
+                            }
+                            Button {
+                                UIPasteboard.general.string = module.rawText
+                                onNotice("模块全文已复制。")
+                            } label: {
+                                Label("复制全文", systemImage: "doc.on.doc")
+                            }
+                            Button(role: .destructive) { confirmDelete = true } label: {
+                                Label("删除模块", systemImage: "trash")
+                            }
+                        }
+                    }
+                } else {
+                    Text("模块已删除").foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("模块详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $editing) {
+                if let module { ModuleEditorView(store: store, existing: module) }
+            }
+            .confirmationDialog("删除这个模块？", isPresented: $confirmDelete,
+                                titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    store.deleteModule(moduleID)
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
             }
         }
     }
