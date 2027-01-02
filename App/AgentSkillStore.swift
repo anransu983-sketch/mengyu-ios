@@ -81,6 +81,7 @@ enum AgentSkillEngine {
             4. 加规则用 propose_add_rules（预览确认后生效，自动留回滚快照）；改完回读 get_rules 或 match_rule 验证命中，并提示重连后复测实际流量。
             5. 域名级去广告用 analyze_ad_traffic 找广告域名再 propose_add_rules 加 REJECT；与内容同域混排的广告域名级拦不掉，转 MITM 去广告 skill，不要硬加规则。
             """,
+            isBuiltin: true),
         AgentSkill(
             id: "surge-manual",
             name: "Surge 手册要点",
