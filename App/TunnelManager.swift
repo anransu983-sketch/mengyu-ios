@@ -118,6 +118,7 @@ final class TunnelManager: ObservableObject {
                     .providerBundleIdentifier == SharedState.tunnelBundleID
             }
             status = manager?.connection.status ?? .invalid
+            ModuleStore.shared.noteVPNStatusChanged(status: status)
             connectedDate = status == .connected ? manager?.connection.connectedDate : nil
             syncIPCConfigFromManager()
             let existing = managers.map {
@@ -322,7 +323,7 @@ final class TunnelManager: ObservableObject {
             return
         }
         status = connection.status
-        ModuleStore.shared.noteVPNStatusChanged(connected: connection.status == .connected)
+        ModuleStore.shared.noteVPNStatusChanged(status: connection.status)
         connectedDate = connection.status == .connected ? (connection.connectedDate ?? Date()) : nil
         AppLog.log("[连接] 状态变化：\(Self.statusName(connection.status))")
         WidgetCenter.shared.reloadAllTimelines()

@@ -141,16 +141,27 @@ final class ModuleStore: ObservableObject {
         reload()
     }
 
-    /// VPN 状态变化时刷新：断开则当前连接未生效；连上且无待重连则视为已生效。
-    func noteVPNStatusChanged(connected: Bool) {
-        if !connected {
+    /// VPN 状态变化时刷新改包状态。
+    /// connecting/reasserting 是连接途中，不能当断开处理：旧版把它们
+    /// 算作未连接，连接前刚标记的「载荷已下发」被 connecting 事件清掉，
+    /// 连上后待重连永远清不掉，状态行一直停在「待重连生效」。
+    func noteVPNStatusChanged(status: NEVPNStatus) {
+        switch status {
+        case .connected:
+            if activeInCurrentConnection {
+                pendingReconnect = false
+                remoteNotice = nil
+            } else if !pendingReconnect, payloadMissingReason == nil {
+                // App 重启时 VPN 已在连：无待重连变更则视为已生效。
+                activeInCurrentConnection = true
+                remoteNotice = nil
+            }
+        case .disconnected, .invalid:
             activeInCurrentConnection = false
-        } else if activeInCurrentConnection {
-            pendingReconnect = false
-            remoteNotice = nil
-        } else if !pendingReconnect, payloadMissingReason == nil {
-            activeInCurrentConnection = true
-            remoteNotice = nil
+        case .connecting, .reasserting, .disconnecting:
+            break
+        @unknown default:
+            break
         }
         reload()
     }
