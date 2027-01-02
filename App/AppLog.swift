@@ -22,8 +22,18 @@ enum AppLog {
         } else {
             try? Data(entry.utf8).write(to: fileURL)
         }
-        if let data = try? Data(contentsOf: fileURL), data.count > maxBytes {
-            try? data.suffix(maxBytes / 2).write(to: fileURL)
+        // 判大小只看文件属性，不读全文；确需截断时才读
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        if size > maxBytes, let data = try? Data(contentsOf: fileURL) {
+            var tail = data.suffix(maxBytes / 2)
+            // 丢弃截断点后的不完整首行，避免切碎 UTF-8 多字节字符
+            if let newline = tail.firstIndex(of: 0x0A) {
+                tail = tail[tail.index(after: newline)...]
+            } else {
+                while let first = tail.first, first & 0xC0 == 0x80 { tail = tail.dropFirst() }
+            }
+            try? Data(tail).write(to: fileURL)
         }
         // App Group 可用时同步一份到共享日志，隧道页能看到全貌
         if SharedState.appGroupAvailable {
