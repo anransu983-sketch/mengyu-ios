@@ -453,7 +453,7 @@ struct AIAssistantView: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             if p.lastQuota?.remainingBalance == nil {
-                                Text("额度未查询")
+                                Text(p.lastQuota == nil ? "额度未查询" : "余额未知")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
@@ -1134,14 +1134,38 @@ struct AIAssistantView: View {
     }
 
     private func quickRefreshQuota() async {
-        guard let provider = activeProvider else { return }
+        guard let provider = activeProvider else {
+            appendBubble(AIChatBubble(kind: .error("余额刷新失败：尚未配置接口档案。")))
+            return
+        }
         let key = providerStore.apiKey(for: provider.id)
-        guard !key.isEmpty else { return }
+        guard !key.isEmpty else {
+            appendBubble(AIChatBubble(kind: .error("余额刷新失败：接口档案缺少 API Key。")))
+            return
+        }
         refreshingBalance = true
         defer { refreshingBalance = false }
-        if let quota = try? await OpenAIClient.fetchServerQuota(baseURL: provider.baseURL, apiKey: key) {
+        do {
+            let quota = try await OpenAIClient.fetchServerQuota(baseURL: provider.baseURL, apiKey: key)
             providerStore.updateQuota(profileID: provider.id, quota: quota)
+        } catch {
+            // 快速刷新失败必须让用户看见，不要静默吞掉让人以为余额没变。
+            appendBubble(AIChatBubble(kind: .error(
+                "余额刷新失败：\(Self.friendlyNetworkError(error))")))
         }
+    }
+
+    /// 工具去重键规范化：参数 JSON 解析后按键排序再序列化，
+    /// 键序/空白不同视为同一调用；解析失败回退原字符串。
+    static func normalizedArgumentsKey(_ json: String) -> String {
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: [.allowFragments]),
+              JSONSerialization.isValidJSONObject(obj),
+              let normalized = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let text = String(data: normalized, encoding: .utf8) else {
+            return json
+        }
+        return text
     }
 
     /// 工具结果回喂模型时封顶：日志/抓包整份塞历史是 token 爆炸主因。
@@ -1163,12 +1187,18 @@ struct AIAssistantView: View {
             }
         }
         if let apiError = error as? OpenAIClientError,
-           case .httpError(let code, _) = apiError {
+           case .httpError(let code, let detail) = apiError {
             switch code {
             case 402: return "接口余额不足（HTTP 402）：先充值或换接口档案，任务进度已保存，充值后点「继续」续跑，不用重来。"
             case 401, 403: return "接口鉴权失败（HTTP \(code)）：检查接口档案的 API Key 是否填对、是否过期。"
             case 429: return "接口限流（HTTP 429）：等一会儿再点「继续」，或换模型/接口档案。"
-            case 400: return "接口拒绝请求（HTTP 400）：多为模型名或参数不兼容，检查模型名是否填对。"
+            case 400:
+                let lowered = detail.lowercased()
+                if lowered.contains("context") || lowered.contains("length")
+                    || detail.contains("上下文") {
+                    return "上下文超限（HTTP 400）：对话历史或本次输入超过模型上下文上限。建议新开对话（长期记忆会保留），或缩短输入、减少附件后再发。"
+                }
+                return "接口拒绝请求（HTTP 400）：多为模型名或参数不兼容，检查模型名是否填对。"
             default: break
             }
         }
@@ -1275,6 +1305,7 @@ struct AIAssistantView: View {
             // 同一工具+同一参数在本轮只真执行一次：重复调用直接回短提示，
             // 不再把整份日志/抓包结果反复塞进历史烧 token（曾一轮 get_logs 连调 4 次）。
             var executedCallKeys: Set<String> = []
+            var skippedToolCalls = 0
 
             for _ in 0..<maxRounds {
                 if Task.isCancelled { return }
@@ -1341,8 +1372,14 @@ struct AIAssistantView: View {
                         collectedReasoning.removeAll()
                     }
 
-                    for call in reply.toolCalls {
+                    for (callIndex, call) in reply.toolCalls.enumerated() {
                         if Task.isCancelled { return }
+                        // 步数上限轮内也查：一轮多个 tool call 时逐个检查，
+                        // 超限立即停执行剩余（外层轮首检查随即结束并提示），不等下一轮。
+                        if stepCount >= AgentLoopPolicy.maxSteps {
+                            skippedToolCalls = reply.toolCalls.count - callIndex
+                            break
+                        }
                         stepCount += 1
                         if call.name == "load_skill" {
                             let key = (call.parsedArguments()["id"] as? String) ?? ""
@@ -1355,7 +1392,7 @@ struct AIAssistantView: View {
                             step: stepCount, action: "调用 \(call.name)",
                             skillName: activeSkillName)
                         let parsedArgs = call.parsedArguments()
-                        let callKey = call.name + "|" + call.argumentsJSON
+                        let callKey = call.name + "|" + Self.normalizedArgumentsKey(call.argumentsJSON)
                         let result: AgentToolCallResult
                         if executedCallKeys.contains(callKey) {
                             result = AgentToolCallResult(
@@ -1449,7 +1486,7 @@ struct AIAssistantView: View {
                 memoryState.agentTask = task
                 persistMemory()
             }
-            appendBubble(AIChatBubble(kind: .error("已达到单轮最大步数（\(AgentLoopPolicy.maxSteps) 步）。任务状态已落盘，说「继续」接着做，不会重复已完成步骤。")))
+            appendBubble(AIChatBubble(kind: .error("已达到单轮最大步数（\(AgentLoopPolicy.maxSteps) 步）\(skippedToolCalls > 0 ? "，本轮剩余 \(skippedToolCalls) 个工具调用未执行" : "")。任务状态已落盘，说「继续」接着做，不会重复已完成步骤。")))
         }
     }
 }
@@ -1647,7 +1684,7 @@ struct AIProviderListSheet: View {
                                                             && rem <= profile.thresholds.lowBalanceThreshold
                                                             ? Color.red : Color.green)
                                             } else {
-                                                Text("剩余额度未查询")
+                                                Text(profile.lastQuota == nil ? "剩余额度未查询" : "剩余额度未知")
                                                     .font(.caption2)
                                                     .foregroundStyle(Color.orange)
                                             }
@@ -1742,7 +1779,7 @@ struct AIProviderListSheet: View {
                                 .font(.title2.weight(.bold).monospacedDigit())
                                 .foregroundStyle(lowBalance ? Color.red : Color.green)
                         } else {
-                            Text("未查询")
+                            Text(quota == nil ? "未查询" : "未知")
                                 .font(.title2.weight(.bold))
                                 .foregroundStyle(Color.orange)
                         }
