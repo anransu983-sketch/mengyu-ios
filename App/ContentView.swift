@@ -30,9 +30,6 @@ struct ContentView: View {
     private var motion: MotionEnv { MotionEnv(enabled: motionEnabled, reduceMotion: reduceMotion) }
 
     @State private var homeMode: ProxyMode = .rule
-    @State private var homeTraffic: TrafficSnapshot?
-    @State private var homeMemory: MemorySnapshot?
-    @State private var homeConnectionCount: Int = 0
     @State private var isHomeVisible = false
     @State private var homePage = 0
     @State private var showConnectErrorDetail = false
@@ -250,20 +247,12 @@ struct ContentView: View {
             .onAppear { isHomeVisible = true }
             .onDisappear { isHomeVisible = false }
             .task(id: "\(tunnel.status.rawValue)-\(isHomeVisible)-\(selectedTab)") {
-                guard tunnel.status == .connected, isHomeVisible, selectedTab == 0 else {
-                    if tunnel.status != .connected {
-                        homeTraffic = nil
-                        homeMemory = nil
-                        homeConnectionCount = 0
-                    }
-                    return
-                }
-                await pollHomeLiveStats(includeMode: true)
-                while !Task.isCancelled && isHomeVisible && selectedTab == 0 && tunnel.status == .connected {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard !Task.isCancelled, isHomeVisible, selectedTab == 0, tunnel.status == .connected else { break }
-                    await pollHomeLiveStats(includeMode: false)
-                }
+                // 流量/连接等实时数据由 LiveStatsStore 统一轮询，首页只在进入时同步一次出站模式
+                guard tunnel.status == .connected, isHomeVisible, selectedTab == 0,
+                      let endpoint = tunnel.controllerEndpoint,
+                      let mode = try? await ClashAPIClient.fetchMode(endpoint: endpoint)
+                else { return }
+                homeMode = mode
             }
         }
     }
@@ -581,20 +570,6 @@ struct ContentView: View {
         }
     }
 
-    private func pollHomeLiveStats(includeMode: Bool) async {
-        guard let endpoint = tunnel.controllerEndpoint else { return }
-        if includeMode, let mode = try? await ClashAPIClient.fetchMode(endpoint: endpoint) {
-            homeMode = mode
-        }
-        async let t = try? ClashAPIClient.fetchTraffic(endpoint: endpoint)
-        async let m = try? ClashAPIClient.fetchMemory(endpoint: endpoint)
-        async let c = try? ClashAPIClient.fetchConnections(endpoint: endpoint)
-        let (tv, mv, cv) = await (t, m, c)
-        if let tv { homeTraffic = tv }
-        if let mv { homeMemory = mv }
-        if let cv { homeConnectionCount = cv.connections.count }
-    }
-
     private func setHomeMode(_ newMode: ProxyMode) async {
         guard let endpoint = tunnel.controllerEndpoint else { return }
         let old = homeMode
@@ -772,10 +747,17 @@ struct ImportView: View {
 struct LogView: View {
     @ObservedObject var tunnel: TunnelManager
     @State private var segment = 0
-    @State private var appText = ""
-    @State private var tunnelText = ""
+    // 只存尾部行，全文不进 @State；复制/导出时后台现读
+    @State private var appLines: [String] = []
+    @State private var tunnelLines: [String] = []
+    @State private var shareItem: LogShareItem?
 
-    private var currentText: String { segment == 0 ? appText : tunnelText }
+    struct LogShareItem: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
+    private var currentLines: [String] { segment == 0 ? appLines : tunnelLines }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -786,13 +768,13 @@ struct LogView: View {
             .pickerStyle(.segmented)
             .padding()
             ScrollView {
-                if currentText.isEmpty {
+                if currentLines.isEmpty {
                     MengyuEmptyState(title: "暂无日志", systemImage: "doc.text")
                         .padding()
                 } else {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(currentText.split(separator: "\n").suffix(400).enumerated()), id: \.offset) { _, line in
-                            Text(String(line))
+                        ForEach(Array(currentLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
                                 .font(.system(.caption, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
@@ -823,13 +805,23 @@ struct LogView: View {
                         Label("刷新", systemImage: "arrow.clockwise")
                     }
                     Button {
-                        UIPasteboard.general.string = currentText
+                        let seg = segment
+                        Task.detached(priority: .userInitiated) {
+                            let text = seg == 0 ? AppLog.read() : SharedState.readLog()
+                            await MainActor.run { UIPasteboard.general.string = text }
+                        }
                     } label: {
                         Label("复制当前日志", systemImage: "doc.on.doc")
                     }
-                    .disabled(currentText.isEmpty)
-                    if !currentText.isEmpty {
-                        ShareLink(item: currentText) {
+                    .disabled(currentLines.isEmpty)
+                    if !currentLines.isEmpty {
+                        Button {
+                            let seg = segment
+                            Task.detached(priority: .userInitiated) {
+                                let text = seg == 0 ? AppLog.read() : SharedState.readLog()
+                                await MainActor.run { shareItem = LogShareItem(text: text) }
+                            }
+                        } label: {
                             Label("导出日志", systemImage: "square.and.arrow.up")
                         }
                     }
@@ -845,12 +837,25 @@ struct LogView: View {
                 }
             }
         }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: [item.text])
+        }
         .onAppear { reload() }
     }
 
     private func reload() {
-        appText = AppLog.read()
-        tunnelText = SharedState.readLog()
+        Task.detached(priority: .userInitiated) {
+            let app = Self.tailLines(AppLog.read())
+            let tunnelLog = Self.tailLines(SharedState.readLog())
+            await MainActor.run {
+                appLines = app
+                tunnelLines = tunnelLog
+            }
+        }
+    }
+
+    private nonisolated static func tailLines(_ text: String) -> [String] {
+        text.split(separator: "\n").suffix(400).map(String.init)
     }
 }
 
