@@ -423,13 +423,30 @@ enum MCPClient {
             throw MCPClientError.httpStatus(http.statusCode, "SSE 连接失败")
         }
 
-        var iterator = bytes.lines.makeAsyncIterator()
+        var byteIterator = bytes.makeAsyncIterator()
+
+        // URLSession.AsyncBytes.lines 会跳过空行导致无法识别 SSE 事件分隔符（\n\n），
+        // 改为逐字节切分换行符以确保空行立即触发事件投递。
+        func nextLine() async throws -> String? {
+            var lineBytes: [UInt8] = []
+            while let byte = try await byteIterator.next() {
+                if byte == 0x0A { // '\n'
+                    if lineBytes.last == 0x0D { _ = lineBytes.popLast() }
+                    return String(decoding: lineBytes, as: UTF8.self)
+                }
+                lineBytes.append(byte)
+            }
+            if !lineBytes.isEmpty {
+                if lineBytes.last == 0x0D { _ = lineBytes.popLast() }
+                return String(decoding: lineBytes, as: UTF8.self)
+            }
+            return nil
+        }
 
         func nextEvent() async throws -> (event: String, data: String)? {
             var currentEvent = "message"
             var dataLines: [String] = []
-            while let rawLine = try await iterator.next() {
-                let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            while let line = try await nextLine() {
                 if line.isEmpty {
                     if !dataLines.isEmpty {
                         return (currentEvent, dataLines.joined(separator: "\n"))

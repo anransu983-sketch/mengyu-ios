@@ -811,7 +811,7 @@ final class MCPServer: @unchecked Sendable {
         header += "\r\n"
 
         let conn = SSEConnection(id: sessionID, fd: fd)
-        guard conn.sendRaw(Data(header.utf8)), onOpen(conn) else { return }
+        guard conn.sendRaw(Data(header.utf8)) else { return }
 
         stateLock.lock()
         sseClients[sessionID] = conn
@@ -823,6 +823,8 @@ final class MCPServer: @unchecked Sendable {
             }
             stateLock.unlock()
         }
+
+        guard onOpen(conn) else { return }
 
         // 用 poll 检测对端断开，每 15 秒发送 SSE 心跳注释保持链路活跃
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
