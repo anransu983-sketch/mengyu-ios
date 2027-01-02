@@ -685,11 +685,35 @@ struct AddTempRuleSheet: View {
 }
 
 struct TrafficStatsView: View {
-    @ObservedObject var stats: LiveStatsStore = .shared
+    // 快照刷新：不直接观察 LiveStatsStore，否则每轮轮询整页重排；
+    // 进入取一次，之后每 2 秒节流更新快照
+    private struct Snapshot {
+        var requestTotal = 0
+        var activeCount = 0
+        var hostEntries: [StatsLogic.RankEntry] = []
+        var policyEntries: [StatsLogic.RankEntry] = []
+        var ruleCounts: [(name: String, count: Int)] = []
+        var requestCount = 0
+    }
+    @State private var snapshot = Snapshot()
     @State private var groupBy = 0  // 0 主机 1 策略
     @State private var ascending = false
+
+    @MainActor private func refreshSnapshot() {
+        let stats = LiveStatsStore.shared
+        snapshot = Snapshot(
+            requestTotal: stats.requestTotal,
+            activeCount: stats.recentRequests.filter { $0.isActive }.count,
+            hostEntries: stats.hostRanking(),
+            policyEntries: stats.policyRanking(),
+            ruleCounts: Dictionary(grouping: stats.recentRequests, by: { $0.rule })
+                .map { (name: $0.key, count: $0.value.count) }
+                .sorted { $0.count > $1.count },
+            requestCount: stats.recentRequests.count)
+    }
+
     var body: some View {
-        var entries = groupBy == 0 ? stats.hostRanking() : stats.policyRanking()
+        var entries = groupBy == 0 ? snapshot.hostEntries : snapshot.policyEntries
         if ascending { entries.reverse() }
         let total = entries.reduce(Int64(0)) { $0 + $1.bytes }
         return List {
@@ -697,25 +721,25 @@ struct TrafficStatsView: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading) {
                         Text("全部连接").font(.caption).foregroundStyle(.secondary)
-                        NumberFlowText(value: stats.requestTotal)
+                        NumberFlowText(value: snapshot.requestTotal)
                     }
                     Spacer()
                     VStack(alignment: .leading) {
                         Text("活跃连接").font(.caption).foregroundStyle(.secondary)
-NumberFlowText(value: stats.recentRequests.filter { $0.isActive }.count)
+                        NumberFlowText(value: snapshot.activeCount)
                     }
                     Spacer()
                 }
-                let policies = stats.policyRanking()
+                let policies = snapshot.policyEntries
                 let pTotal = max(policies.reduce(Int64(0)) { $0 + $1.bytes }, 1)
                 if !policies.isEmpty {
-                    GeometryReader { geo in
-                        HStack(spacing: 1) {
-                            ForEach(Array(policies.enumerated()), id: \.offset) { idx, entry in
-                                Rectangle()
-                                    .fill([Color.orange, .green, .blue, .purple, .pink, .teal][idx % 6])
-                                    .frame(width: max(2, geo.size.width * CGFloat(entry.bytes) / CGFloat(pTotal)))
-                            }
+                    // 比例条不用 GeometryReader：HStack 按 flex 权重分配
+                    HStack(spacing: 1) {
+                        ForEach(Array(policies.enumerated()), id: \.offset) { idx, entry in
+                            Rectangle()
+                                .fill([Color.orange, .green, .blue, .purple, .pink, .teal][idx % 6])
+                                .frame(maxWidth: .infinity)
+                                .layoutPriority(Double(entry.bytes) / Double(pTotal))
                         }
                     }
                     .frame(height: 10)
@@ -729,15 +753,12 @@ NumberFlowText(value: stats.recentRequests.filter { $0.isActive }.count)
                         }.font(.caption)
                     }
                 }
-                let rules = Dictionary(grouping: stats.recentRequests, by: { $0.rule })
-                    .map { (name: $0.key, count: $0.value.count) }
-                    .sorted { $0.count > $1.count }
-                if !rules.isEmpty {
+                if !snapshot.ruleCounts.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
-                            ForEach(rules.prefix(8), id: \.name) { r in
+                            ForEach(snapshot.ruleCounts.prefix(8), id: \.name) { r in
                                 VStack(spacing: 2) {
-                                    EasingRing(fraction: Double(r.count) / Double(max(stats.recentRequests.count, 1)),
+                                    EasingRing(fraction: Double(r.count) / Double(max(snapshot.requestCount, 1)),
                                                centerText: "\(r.count)", size: 64)
                                     Text(r.name).font(.caption2).lineLimit(1).frame(width: 72)
                                 }
@@ -760,7 +781,10 @@ NumberFlowText(value: stats.recentRequests.filter { $0.isActive }.count)
                             Label("导出", systemImage: "square.and.arrow.up").font(.caption)
                         }
                     }
-                    Button(role: .destructive) { stats.clearSessionStats() } label: {
+                    Button(role: .destructive) {
+                        LiveStatsStore.shared.clearSessionStats()
+                        refreshSnapshot()
+                    } label: {
                         Label("清空会话统计", systemImage: "trash").font(.caption)
                     }
                 }
@@ -787,6 +811,14 @@ NumberFlowText(value: stats.recentRequests.filter { $0.isActive }.count)
         }
         .navigationTitle("流量统计")
         .mengyuEntrance().mengyuTint()
+        .task {
+            refreshSnapshot()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { break }
+                refreshSnapshot()
+            }
+        }
     }
 
     private func exportText(_ entries: [StatsLogic.RankEntry]) -> String {
@@ -838,14 +870,19 @@ struct LogBookView: View {
         }
         .navigationTitle("日志簿")
         .mengyuEntrance().mengyuTint()
-        .onAppear {
-            let events = StatsLogic.parseEvents(logText: AppLog.read(), limit: 300)
-            var map: [String: [StatsLogic.LogEvent]] = [:]
-            for e in events {
-                let day = String(e.stamp.prefix(10))
-                map[day.isEmpty ? "未知日期" : day, default: []].append(e)
-            }
-            groups = map.sorted { $0.key > $1.key }.map { (day: $0.key, events: $0.value) }
+        .task {
+            // 后台读日志+解析，不在主线程同步读 512KB
+            let loaded = await Task.detached(priority: .utility) {
+                let events = StatsLogic.parseEvents(logText: AppLog.read(), limit: 300)
+                var map: [String: [StatsLogic.LogEvent]] = [:]
+                for e in events {
+                    let day = String(e.stamp.prefix(10))
+                    map[day.isEmpty ? "未知日期" : day, default: []].append(e)
+                }
+                return map.sorted { $0.key > $1.key }
+                    .map { (day: $0.key, events: $0.value) }
+            }.value
+            groups = loaded
         }
     }
 }
