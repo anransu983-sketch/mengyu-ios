@@ -1245,6 +1245,54 @@ do {
           && StatsLogic.maskedIP("2001:db8:1:2:3:4:5:6") == "2001:••••:6"
           && StatsLogic.maskedIP("") == ""
           && StatsLogic.maskedIP("not-an-ip") == "••••")
+    // 策略组编辑解析/写回（占位数据）
+    let groupYAML = """
+    proxies:
+      - name: NodeA
+        type: ss
+    proxy-providers:
+      provider1:
+        type: http
+    proxy-groups:
+      - name: Proxy
+        type: select
+        proxies:
+          - NodeA
+          - DIRECT
+        url: http://example.com/generate_204
+        interval: 300
+      - name: Auto
+        type: url-test
+        proxies: [Proxy]
+    rules:
+      - DOMAIN-SUFFIX,example.com,Proxy
+      - MATCH,Auto
+    """
+    let parsedGroup = ProxyGroupEdit.parse(yaml: groupYAML, groupName: "Proxy")
+    check("组解析", parsedGroup?.type == "select"
+          && parsedGroup?.members == ["NodeA", "DIRECT"]
+          && (parsedGroup?.extraLines.contains { $0.contains("interval: 300") } ?? false))
+    check("provider解析", ProxyGroupEdit.providerNames(yaml: groupYAML) == ["provider1"])
+    if var edited = parsedGroup {
+        edited.name = "Main"
+        edited.type = "url-test"
+        edited.members = ["DIRECT", "NodeA"]
+        edited.includeAllProxies = true
+        edited.hidden = true
+        edited.dialerProxy = "Auto"
+        let out = (try? ProxyGroupEdit.applying(edited, originalName: "Proxy", to: groupYAML)) ?? ""
+        check("组写回保留字段", out.contains("interval: 300")
+              && out.contains("include-all-proxies: true")
+              && out.contains("hidden: true")
+              && out.contains("dialer-proxy:"))
+        check("改名同步引用", out.contains("DOMAIN-SUFFIX,example.com,Main")
+              && !out.contains(",Proxy") && out.contains("- \"Main\""))
+        edited.type = "smart"
+        check("不支持类型拒绝", (try? ProxyGroupEdit.applying(
+            edited, originalName: "Proxy", to: groupYAML)) == nil)
+    } else {
+        check("组解析前置", false)
+    }
     check("卡片顺序合并", StatsLogic.mergedCardOrder(
         saved: ["usage", "gone"], all: ["activity", "usage", "events"])
         == ["usage", "activity", "events"])

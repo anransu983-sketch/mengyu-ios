@@ -12,7 +12,7 @@ jobs:
 
       - name: 解析自测（占位数据）
         run: |
-          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift App/AppLog.swift App/ClashAPIClient.swift Shared/SensitiveMasker.swift App/ConfigYAMLTools.swift App/WriteProposalStore.swift App/AgentToolRegistry.swift App/MCPServer.swift App/OpenAIClient.swift App/AIMemoryStore.swift App/AgentSkillStore.swift App/AdTrafficAnalyzer.swift Shared/SharedState.swift Shared/ModuleEngine.swift Shared/ModulePayloadCodec.swift Shared/ConnectResponse.swift Shared/MITMResilience.swift Shared/ConfigInspect.swift Shared/StatsLogic.swift PacketTunnel/ConfigInjector.swift PacketTunnel/LocalIPCServer.swift scripts/selftest/main.swift
+          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift App/AppLog.swift App/ClashAPIClient.swift Shared/SensitiveMasker.swift App/ConfigYAMLTools.swift App/WriteProposalStore.swift App/AgentToolRegistry.swift App/MCPServer.swift App/OpenAIClient.swift App/AIMemoryStore.swift App/AgentSkillStore.swift App/AdTrafficAnalyzer.swift Shared/SharedState.swift Shared/ModuleEngine.swift Shared/ModulePayloadCodec.swift Shared/ConnectResponse.swift Shared/MITMResilience.swift Shared/ConfigInspect.swift Shared/StatsLogic.swift Shared/ProxyGroupEdit.swift PacketTunnel/ConfigInjector.swift PacketTunnel/LocalIPCServer.swift scripts/selftest/main.swift
           /tmp/mengyu-selftest
 
       - name: 下载并校验 mihomo 内核 SDK

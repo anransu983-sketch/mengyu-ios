@@ -43,7 +43,7 @@ struct ContentView: View {
                 }
                 .tag(0)
 
-            ProxiesView(tunnel: tunnel, onGoHome: { selectedTab = 0 })
+            ProxiesView(tunnel: tunnel, store: store, onGoHome: { selectedTab = 0 })
                 .tabItem {
                     Label("代理", systemImage: "square.grid.2x2")
                 }

@@ -5,6 +5,7 @@ import UIKit
 /// 「代理」页：展示真实运行的 mihomo 策略组、节点列表、模式切换、手动选节点与单节点/整组延迟测速。
 struct ProxiesView: View {
     @ObservedObject var tunnel: TunnelManager
+    @ObservedObject var store: ConfigStore
     var onGoHome: () -> Void
 
     @State private var mode: ProxyMode = .rule
@@ -24,6 +25,10 @@ struct ProxiesView: View {
     @State private var testingAll = false
     @State private var testAllMessage: String?
     @State private var recentlyTested: Set<String> = []
+    @State private var editingGroup: String?
+    @State private var customizingGroup: String?
+    @ObservedObject private var cardStyle = GroupCardStyle.shared
+    @State private var savedMessage: String?
 
     private var filteredGroups: [ProxyGroupInfo] {
         let base = snapshot.groups.filter { group in
@@ -64,6 +69,23 @@ struct ProxiesView: View {
                             }
                         }
                         .disabled(testingAll || loading)
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Picker("视图", selection: $cardStyle.viewMode) {
+                                ForEach(GroupCardStyle.ViewMode.allCases, id: \.self) { mode in
+                                    Label(mode.title, systemImage: mode == .card
+                                          ? "square.grid.2x2" : "list.bullet").tag(mode)
+                                }
+                            }
+                            Picker("卡片布局", selection: $cardStyle.layout) {
+                                ForEach(GroupCardStyle.Layout.allCases, id: \.self) { layout in
+                                    Text("布局：\(layout.title)").tag(layout)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
                     }
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -150,7 +172,39 @@ struct ProxiesView: View {
                     }
                 }
             } else {
-                ForEach(filteredGroups) { group in
+                // 策略组卡片双列（借鉴录屏）：组图标+组名+当前节点+延迟点，点卡展开
+                Section {
+                    if cardStyle.viewMode == .list {
+                        VStack(spacing: 8) {
+                            ForEach(filteredGroups) { group in
+                                groupCard(group)
+                            }
+                        }
+                    } else {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            spacing: 10
+                        ) {
+                            ForEach(filteredGroups) { group in
+                                groupCard(group)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+                if let savedMessage {
+                    Section {
+                        Label(savedMessage, systemImage: "checkmark.circle.fill")
+                            .font(.footnote).foregroundStyle(.green)
+                    }
+                }
+                ForEach(filteredGroups.filter {
+                    expandedGroups.contains($0.name)
+                        || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+                }) { group in
                     groupSection(group).mengyuEntrance()
                 }
             }
@@ -175,6 +229,35 @@ struct ProxiesView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: testingAll)
         .animation(.easeInOut(duration: 0.25), value: testAllMessage)
+        .sheet(item: Binding(
+            get: { editingGroup.map { EditingGroupRef(name: $0) } },
+            set: { editingGroup = $0?.name }
+        )) { ref in
+            ProxyGroupEditSheet(
+                originalName: ref.name,
+                candidates: Array(Set(snapshot.nodesByName.keys))
+                    .sorted() + snapshot.groups.map(\.name).filter { $0 != ref.name }
+                    + ["DIRECT", "REJECT"],
+                otherGroups: snapshot.groups.map(\.name).filter { $0 != ref.name },
+                store: store
+            ) {
+                savedMessage = "策略组已保存，断开重连后生效"
+                Task { await refreshAll() }
+            }
+            .presentationDetents([.large])
+        }
+        .sheet(item: Binding(
+            get: { customizingGroup.map { EditingGroupRef(name: $0) } },
+            set: { customizingGroup = $0?.name }
+        )) { ref in
+            let group = snapshot.groups.first { $0.name == ref.name }
+            GroupCustomizeSheet(
+                groupName: ref.name,
+                subtitle: group?.now ?? "",
+                typeTitle: group?.typeDisplayName ?? "",
+                delay: group.flatMap { delayForNode($0.now) })
+            .presentationDetents([.large])
+        }
         .sheet(item: $detailSelection) { selection in
             NodeDetailSheet(
                 groupName: selection.groupName,
@@ -188,6 +271,39 @@ struct ProxiesView: View {
                 onTest: { Task { await runSingleNodeDelayTest(selection.nodeName) } }
             )
             .presentationDetents([.medium, .large])
+        }
+    }
+
+    /// 策略组卡（双列/列表）：大图标在上+组名+当前节点副标题；点卡展开，长按两项菜单。
+    @ViewBuilder
+    private func groupCard(_ group: ProxyGroupInfo) -> some View {
+        let isExpanded = expandedGroups.contains(group.name)
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if isExpanded { expandedGroups.remove(group.name) }
+                else { expandedGroups.insert(group.name) }
+            }
+        } label: {
+            GroupCardFace(
+                name: group.name,
+                subtitle: group.now,
+                typeTitle: group.typeDisplayName,
+                delay: delayForNode(group.now),
+                iconValue: nodeIcons.icon(for: "group:" + group.name),
+                expanded: isExpanded)
+        }
+        .buttonStyle(PressBounceStyle())
+        .contextMenu {
+            Button {
+                editingGroup = group.name
+            } label: {
+                Label("编辑策略组…", systemImage: "pencil")
+            }
+            Button {
+                customizingGroup = group.name
+            } label: {
+                Label("自定义…", systemImage: "paintpalette")
+            }
         }
     }
 
@@ -250,6 +366,15 @@ struct ProxiesView: View {
                 Spacer()
 
                 Button {
+                    editingGroup = group.name
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
                     Task { await runGroupDelayTest(group.name) }
                 } label: {
                     if isTesting {
@@ -298,15 +423,16 @@ struct ProxiesView: View {
                         NodeIconView(value: nodeIcons.icon(for: nodeName))
                         Text(nodeName)
                             .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
                     Text(node?.type ?? "节点")
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                        .background(isSelected ? Color.white.opacity(0.25)
+                                               : Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(isSelected ? Color.white : Color.accentColor)
                         .lineLimit(1)
                     if isTestingNode {
                         Text("测速中…").font(.caption2).foregroundStyle(.secondary)
@@ -325,7 +451,7 @@ struct ProxiesView: View {
                     } else if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.footnote)
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(Color.white)
                     }
                     if let delay {
                         Text("\(delay) ms")
@@ -350,7 +476,7 @@ struct ProxiesView: View {
             .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(isSelected ? Color.accentColor.opacity(0.12) : Color(.secondarySystemGroupedBackground))
+                    .fill(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
@@ -359,6 +485,11 @@ struct ProxiesView: View {
         }
         .buttonStyle(PressBounceStyle())
         .contextMenu {
+            Button {
+                editingGroup = group.name
+            } label: {
+                Label("编辑策略", systemImage: "pencil")
+            }
             Button {
                 detailSelection = NodeDetailSelection(groupName: group.name, nodeName: nodeName)
             } label: {
@@ -511,6 +642,11 @@ struct ProxiesView: View {
         try? await Task.sleep(nanoseconds: 3_000_000_000)
         if !testingAll { testAllMessage = nil }
     }
+}
+
+struct EditingGroupRef: Identifiable {
+    let name: String
+    var id: String { name }
 }
 
 struct NodeDetailSelection: Identifiable {
