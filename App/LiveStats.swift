@@ -105,10 +105,11 @@ final class LiveStatsStore: ObservableObject {
     }
 
     private func poll(endpoint: ClashControllerEndpoint) async {
+        sampleSeq += 1 // 独立计数：每次采样 tick 都递增，不依赖 traffic 请求成功
         async let t = try? ClashAPIClient.fetchTraffic(endpoint: endpoint)
         async let c = try? ClashAPIClient.fetchConnections(endpoint: endpoint)
         let (tv, cv) = await (t, c)
-        if sampleSeq % 5 == 0 {
+        if (sampleSeq - 1) % 5 == 0 {
             if let m = try? await ClashAPIClient.fetchMode(endpoint: endpoint) { mode = m }
             if let mem = try? await ClashAPIClient.fetchMemory(endpoint: endpoint) { memory = mem }
             if let p = try? await ClashAPIClient.fetchProxies(endpoint: endpoint) { proxies = p }
@@ -118,7 +119,6 @@ final class LiveStatsStore: ObservableObject {
         }
         if let tv {
             traffic = tv
-            sampleSeq += 1
             rateHistory.append(RateSample(id: sampleSeq, down: tv.down, up: tv.up))
             if rateHistory.count > 3600 { rateHistory.removeFirst(rateHistory.count - 3600) }
             peakDown = max(peakDown, tv.down)
@@ -182,21 +182,37 @@ final class LiveStatsStore: ObservableObject {
 
     private func trackRequests(_ active: [ActiveConnection]) {
         let activeIDs = Set(active.map(\.id))
+        // id 字典定位已有请求，避免逐条线性查找；新请求先收集、最后整批插到头部
+        // （逆序插入以保持原逐条 insert(at: 0) 的顺序）
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(recentRequests.count)
+        for (idx, req) in recentRequests.enumerated() where indexByID[req.id] == nil {
+            indexByID[req.id] = idx
+        }
+        var newRequests: [RecentRequest] = []
+        var newIndexByID: [String: Int] = [:]
         for conn in active {
-            if let idx = recentRequests.firstIndex(where: { $0.id == conn.id }) {
+            if let idx = indexByID[conn.id] {
                 recentRequests[idx].upload = conn.upload
                 recentRequests[idx].download = conn.download
                 recentRequests[idx].closedAt = nil
+            } else if let idx = newIndexByID[conn.id] {
+                newRequests[idx].upload = conn.upload
+                newRequests[idx].download = conn.download
             } else {
                 requestTotal += 1
-                recentRequests.insert(RecentRequest(
+                newIndexByID[conn.id] = newRequests.count
+                newRequests.append(RecentRequest(
                     id: conn.id, host: conn.endpointText, network: conn.network,
                     rule: conn.rulePayload.isEmpty ? conn.rule : "\(conn.rule),\(conn.rulePayload)",
                     policy: conn.chainText, upload: conn.upload, download: conn.download,
                     start: conn.start, destIP: conn.destinationIP, destPort: conn.destinationPort,
                     sourcePort: conn.sourcePort, inboundType: conn.inboundType,
-                    chains: conn.chains, closedAt: nil), at: 0)
+                    chains: conn.chains, closedAt: nil))
             }
+        }
+        if !newRequests.isEmpty {
+            recentRequests.insert(contentsOf: newRequests.reversed(), at: 0)
         }
         for idx in recentRequests.indices
         where recentRequests[idx].closedAt == nil && !activeIDs.contains(recentRequests[idx].id) {
