@@ -96,7 +96,7 @@ struct ProfilesView: View {
     /// 子页入口行：玻璃图标 + 标题 + 副信息，融合借鉴不硬搬。
     private func entryRow(icon: String, title: String, subtitle: String) -> some View {
         HStack(spacing: 12) {
-            LiquidGlassIcon(systemName: icon, size: 38, active: true)
+            Image(systemName: icon).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white).frame(width: 30, height: 30).background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -109,93 +109,6 @@ struct ProfilesView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Picker("配置段", selection: $segment) {
-                        Text("通用").tag(0); Text("捕获").tag(1); Text("修改").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowBackground(Color.clear)
-                }
-                if segment == 1 {
-                    Section("捕获") {
-                        NavigationLink {
-                            ModulesView()
-                        } label: {
-                            entryRow(icon: "puzzlepiece.extension.fill", title: "MitM 与模块改包",
-                                     subtitle: "模块开关、证书与改包状态")
-                        }
-                        NavigationLink {
-                            RecentRequestsView()
-                        } label: {
-                            entryRow(icon: "list.bullet.rectangle.portrait.fill", title: "HTTP 捕获会话",
-                                     subtitle: "最近请求、过滤与连接详情")
-                        }
-                        NavigationLink {
-                            LogView(tunnel: tunnel)
-                        } label: {
-                            entryRow(icon: "doc.text.fill", title: "捕获与隧道日志",
-                                     subtitle: "运行日志与抓包样本")
-                        }
-                        Text("数据包 pcap 捕获无数据源，未提供入口。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if segment == 2 {
-                    Section("修改") {
-                        NavigationLink {
-                            ModulesView()
-                        } label: {
-                            entryRow(icon: "wand.and.stars", title: "HTTP 重写 / 脚本 / 模块",
-                                     subtitle: "改包模块与脚本")
-                        }
-                        NavigationLink {
-                            TempRulesView()
-                        } label: {
-                            entryRow(icon: "list.bullet.rectangle.fill", title: "临时规则",
-                                     subtitle: "重连注入的优先规则")
-                        }
-                        NavigationLink {
-                            RulesView(tunnel: tunnel)
-                        } label: {
-                            entryRow(icon: "arrow.triangle.branch", title: "分流规则与命中",
-                                     subtitle: "规则列表与命中统计")
-                        }
-                    }
-                }
-                if segment == 0 {
-                Section {
-                    HStack(spacing: 12) {
-                        LiquidGlassIcon(systemName: "doc.on.doc.fill", size: 40, active: true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("已保存配置").font(.caption).foregroundStyle(.secondary)
-                            NumberFlowText(value: store.profiles.count, font: .title3.weight(.semibold))
-                        }
-                        Spacer()
-                        if let active = store.profiles.first(where: { $0.id == store.activeProfileID }) {
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("当前").font(.caption).foregroundStyle(.secondary)
-                                Text(active.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                Section("通用") {
-                    NavigationLink {
-                        DNSToolView(tunnel: tunnel)
-                    } label: {
-                        entryRow(icon: "magnifyingglass.circle.fill", title: "DNS 服务器与查询追踪",
-                                 subtitle: "上游与解析路径")
-                    }
-                    NavigationLink {
-                        DNSCacheView(tunnel: tunnel)
-                    } label: {
-                        entryRow(icon: "tray.full.fill", title: "DNS 缓存",
-                                 subtitle: "已缓存域名与剩余 TTL")
-                    }
-                    LabeledContent("出站模式", value: "在首页网络卡或代理页切换")
-                        .font(.subheadline)
-                }
                 if let message = store.message {
                     Section {
                         HStack(alignment: .top, spacing: 8) {
@@ -236,7 +149,7 @@ struct ProfilesView: View {
                     Button {
                         editingTarget = .create
                     } label: {
-                        entryRow(icon: "doc.badge.plus.fill", title: "新建配置",
+                        entryRow(icon: "doc.badge.plus", title: "新建配置",
                                  subtitle: "手动编写 YAML 并保存")
                     }
                 }
@@ -253,7 +166,6 @@ struct ProfilesView: View {
                             profileRow(profile).mengyuEntrance()
                         }
                     }
-                }
                 }
             }
             .mengyuAnimated(store.profiles.count)
