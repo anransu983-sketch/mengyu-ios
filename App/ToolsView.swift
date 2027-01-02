@@ -340,114 +340,50 @@ struct ToolsView: View {
         return order.filter { cat in visibleTools.contains { $0.category == cat } }
     }
 
+    private func toolRow(_ tool: MengYuTool) -> some View {
+        NavigationLink {
+            ToolDestinationView(tool: tool, tunnel: tunnel, hub: hub, aiStore: aiStore)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: tool.icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(tool.accentColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tool.title).font(.body)
+                    Text(tool.subtitle)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                if tool == .mcp && hub.isServerRunning {
+                    Text("运行中").font(.caption).foregroundStyle(.green)
+                } else if let badge = toolBadge(tool) {
+                    Text(badge).font(.caption).foregroundStyle(.secondary)
+                }
+                if pinnedStore.isPinned(tool) {
+                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .contextMenu {
+            Button { pinnedStore.toggle(tool) } label: {
+                Label(pinnedStore.isPinned(tool) ? "从首屏移除" : "放到首屏",
+                      systemImage: pinnedStore.isPinned(tool) ? "pin.slash" : "pin")
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    HStack(alignment: .top, spacing: 12) {
-                        MengyuOverviewMetric(icon: "wrench.and.screwdriver.fill",
-                                             title: "可用工具", value: visibleTools.count)
-                        MengyuOverviewMetric(icon: "pin.fill",
-                                             title: "已放首屏", value: pinnedStore.pinned.count)
-                        MengyuOverviewMetric(icon: "waveform.path.ecg",
-                                             title: "活跃连接", value: liveStats.connections.count,
-                                             active: tunnel.status == .connected)
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 2, trailing: 4))
-                }
-                Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(MengYuToolCategory.allCases) { category in
-                                Button {
-                                    withAnimation(motion.anim(MotionToken.snappy)) {
-                                        selectedCategory = category
-                                    }
-                                } label: {
-                                    Text(category.rawValue)
-                                        .font(.subheadline.weight(.medium))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 6)
-                                        .background {
-                                            if selectedCategory == category {
-                                                Capsule().fill(theme.primary)
-                                                    .matchedGeometryEffect(
-                                                        id: "chipIndicator", in: chipIndicator)
-                                            } else {
-                                                Capsule().fill(Color(.secondarySystemGroupedBackground))
-                                            }
-                                        }
-                                        .foregroundStyle(
-                                            selectedCategory == category ? .white : .primary
-                                        )
-                                }
-                                .buttonStyle(SpringPressStyle(motion: motion))
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                    .listRowBackground(Color.clear)
-                }
-
                 if visibleTools.isEmpty {
-                    Section {
-                        MengyuEmptyState(title: "没有匹配的工具", systemImage: "magnifyingglass",
-                                         description: "换个关键词，或切回「全部」分类看看。")
-                    }
+                    MengyuEmptyState(title: "没有匹配的工具", systemImage: "magnifyingglass")
                 }
                 ForEach(groupedCategories) { category in
                     Section(category.rawValue) {
                         ForEach(visibleTools.filter { $0.category == category }) { tool in
-                            HStack(spacing: 12) {
-                                NavigationLink {
-                                    ToolDestinationView(
-                                        tool: tool, tunnel: tunnel, hub: hub, aiStore: aiStore)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        LiquidGlassIcon(systemName: tool.icon, size: 38)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text(tool.title)
-                                                    .font(.body.weight(.medium))
-                                                    .foregroundStyle(.primary)
-                                                if let badge = toolBadge(tool) {
-                                                    MengyuCapsule(text: badge)
-                                                }
-                                                if tool == .mcp && hub.isServerRunning {
-                                                    MengyuCapsule(text: "运行中", color: .green)
-                                                }
-                                            }
-                                            Text(tool.subtitle)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                }
-
-                                Button {
-                                    pinnedStore.toggle(tool)
-                                } label: {
-                                    Text(pinnedStore.isPinned(tool) ? "已放首屏" : "+ 首屏")
-                                        .font(.caption.weight(.medium))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            pinnedStore.isPinned(tool)
-                                                ? Color.accentColor.opacity(0.14)
-                                                : Color(.tertiarySystemFill),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(
-                                            pinnedStore.isPinned(tool) ? Color.accentColor : .secondary
-                                        )
-                                }
-                                .buttonStyle(PressBounceStyle())
-                            }
-                            .padding(.vertical, 2)
-                            .mengyuEntrance()
+                            toolRow(tool)
                         }
                     }
                 }
