@@ -35,8 +35,8 @@ struct MCPView: View {
                             hub.presentingProposal = item
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.shield.fill")
-                                    .foregroundStyle(.orange)
+                                LiquidGlassIcon(systemName: "exclamationmark.shield.fill",
+                                                size: 36)
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Text(item.caller.rawValue)
@@ -68,22 +68,28 @@ struct MCPView: View {
 
             Section {
                 HStack(spacing: 12) {
+                    LiquidGlassIcon(systemName: "server.rack", size: 44,
+                                    active: hub.isServerRunning)
                     if hub.isServerRunning {
                         PulseDot(color: .green)
-                    } else {
-                        Circle().fill(Color.secondary.opacity(0.45))
-                            .frame(width: 10, height: 10)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         Text(hub.isServerRunning ? "MCP 服务运行中" : "MCP 服务未启动")
                             .font(.headline)
-                        Text(
-                            hub.isServerRunning
-                                ? "监听 \(hub.bindScope.bindAddress):\(hub.activePort) · 只读 \(hub.enabledReadToolCount) / 受控写 \(hub.enabledWriteToolCount)"
-                                : "运行在主 App 内，不占隧道扩展内存"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        if hub.isServerRunning {
+                            HStack(spacing: 4) {
+                                Text("监听 \(hub.bindScope.bindAddress):\(hub.activePort) · 只读")
+                                NumberFlowText(value: hub.enabledReadToolCount, font: .caption)
+                                Text("/ 受控写")
+                                NumberFlowText(value: hub.enabledWriteToolCount, font: .caption)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        } else {
+                            Text("运行在主 App 内，不占隧道扩展内存")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     Toggle("", isOn: Binding(
@@ -266,7 +272,9 @@ struct MCPView: View {
                 } else {
                     ForEach(hub.externalMCPServers) { srv in
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
+                            HStack(spacing: 10) {
+                                LiquidGlassIcon(systemName: "puzzlepiece.extension.fill",
+                                                size: 34, active: srv.enabled)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(srv.name)
                                         .font(.subheadline.weight(.semibold))
@@ -282,9 +290,13 @@ struct MCPView: View {
                                 .labelsHidden()
                             }
                             HStack(spacing: 8) {
-                                Text("\(srv.transport.title) · \(srv.cachedTools.count) 工具")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 3) {
+                                    Text("\(srv.transport.title) ·")
+                                    NumberFlowText(value: srv.cachedTools.count, font: .caption2)
+                                    Text("工具")
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                                 Spacer()
                                 Button {
                                     Task {
@@ -401,6 +413,7 @@ struct MCPView: View {
                 } else {
                     ForEach(hub.snapshots.prefix(15)) { snap in
                         HStack(spacing: 10) {
+                            LiquidGlassIcon(systemName: "clock.arrow.circlepath", size: 34)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(snap.profileName)
                                     .font(.subheadline.weight(.medium))
@@ -523,12 +536,16 @@ struct MCPView: View {
                 }
             }
         )) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(scope.title)
-                    .font(.subheadline)
-                Text(scope.description)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                LiquidGlassIcon(systemName: scope.isWriteScope ? "pencil.and.list.clipboard" : "eye",
+                                size: 30, active: hub.policy.allows(scope))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(scope.title)
+                        .font(.subheadline)
+                    Text(scope.description)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -569,17 +586,25 @@ struct MCPView: View {
         }
     }
 
+    private func badge(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+
     @ViewBuilder
     private func outcomeBadge(_ outcome: ToolActivityOutcome) -> some View {
         switch outcome {
         case .ok:
-            Text("成功").font(.caption2.weight(.semibold)).foregroundStyle(.green)
+            badge("成功", .green)
         case .pending:
-            Text("待确认").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+            badge("待确认", .orange)
         case .denied:
-            Text("拒绝").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+            badge("拒绝", .orange)
         case .error:
-            Text("报错").font(.caption2.weight(.semibold)).foregroundStyle(.red)
+            badge("报错", .red)
         }
     }
 }

@@ -60,6 +60,7 @@ struct ProfilesView: View {
     @State private var editingTarget: EditorTarget?
     @State private var pendingDelete: ConfigProfile?
     @State private var copiedToast: String?
+    @State private var searchText = ""
 
     enum EditorTarget: Identifiable {
         case create
@@ -71,6 +72,38 @@ struct ProfilesView: View {
             case .edit(let profile): return "edit-\(profile.id)"
             }
         }
+    }
+
+
+    private var filteredProfiles: [ConfigProfile] {
+        let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return store.profiles }
+        return store.profiles.filter {
+            $0.name.lowercased().contains(q)
+                || ($0.sourceHost?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    private func countChip(_ text: String, tint: Color = .secondary) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium).monospacedDigit())
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
+            .foregroundStyle(tint)
+            .fixedSize()
+    }
+
+    /// 子页入口行：玻璃图标 + 标题 + 副信息，融合借鉴不硬搬。
+    private func entryRow(icon: String, title: String, subtitle: String) -> some View {
+        HStack(spacing: 12) {
+            LiquidGlassIcon(systemName: icon, size: 38, active: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 2)
+        }
+        .padding(.vertical, 2)
     }
 
     var body: some View {
@@ -88,17 +121,20 @@ struct ProfilesView: View {
                         NavigationLink {
                             ModulesView()
                         } label: {
-                            Label("MitM 与模块改包", systemImage: "puzzlepiece.extension")
+                            entryRow(icon: "puzzlepiece.extension.fill", title: "MitM 与模块改包",
+                                     subtitle: "模块开关、证书与改包状态")
                         }
                         NavigationLink {
                             RecentRequestsView()
                         } label: {
-                            Label("HTTP 捕获会话（最近请求）", systemImage: "list.bullet.rectangle.portrait")
+                            entryRow(icon: "list.bullet.rectangle.portrait.fill", title: "HTTP 捕获会话",
+                                     subtitle: "最近请求、过滤与连接详情")
                         }
                         NavigationLink {
                             LogView(tunnel: tunnel)
                         } label: {
-                            Label("捕获与隧道日志", systemImage: "doc.text")
+                            entryRow(icon: "doc.text.fill", title: "捕获与隧道日志",
+                                     subtitle: "运行日志与抓包样本")
                         }
                         Text("数据包 pcap 捕获无数据源，未提供入口。")
                             .font(.caption).foregroundStyle(.secondary)
@@ -109,31 +145,53 @@ struct ProfilesView: View {
                         NavigationLink {
                             ModulesView()
                         } label: {
-                            Label("HTTP 重写 / 脚本 / 模块", systemImage: "wand.and.stars")
+                            entryRow(icon: "wand.and.stars", title: "HTTP 重写 / 脚本 / 模块",
+                                     subtitle: "改包模块与脚本")
                         }
                         NavigationLink {
                             TempRulesView()
                         } label: {
-                            Label("临时规则", systemImage: "list.bullet.rectangle")
+                            entryRow(icon: "list.bullet.rectangle.fill", title: "临时规则",
+                                     subtitle: "重连注入的优先规则")
                         }
                         NavigationLink {
                             RulesView(tunnel: tunnel)
                         } label: {
-                            Label("分流规则与命中", systemImage: "arrow.triangle.branch")
+                            entryRow(icon: "arrow.triangle.branch", title: "分流规则与命中",
+                                     subtitle: "规则列表与命中统计")
                         }
                     }
                 }
                 if segment == 0 {
+                Section {
+                    HStack(spacing: 12) {
+                        LiquidGlassIcon(systemName: "doc.on.doc.fill", size: 40, active: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("已保存配置").font(.caption).foregroundStyle(.secondary)
+                            NumberFlowText(value: store.profiles.count, font: .title3.weight(.semibold))
+                        }
+                        Spacer()
+                        if let active = store.profiles.first(where: { $0.id == store.activeProfileID }) {
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("当前").font(.caption).foregroundStyle(.secondary)
+                                Text(active.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
                 Section("通用") {
                     NavigationLink {
                         DNSToolView(tunnel: tunnel)
                     } label: {
-                        Label("DNS 服务器与查询追踪", systemImage: "magnifyingglass.circle")
+                        entryRow(icon: "magnifyingglass.circle.fill", title: "DNS 服务器与查询追踪",
+                                 subtitle: "上游与解析路径")
                     }
                     NavigationLink {
                         DNSCacheView(tunnel: tunnel)
                     } label: {
-                        Label("DNS 缓存", systemImage: "tray.full")
+                        entryRow(icon: "tray.full.fill", title: "DNS 缓存",
+                                 subtitle: "已缓存域名与剩余 TTL")
                     }
                     LabeledContent("出站模式", value: "在首页网络卡或代理页切换")
                         .font(.subheadline)
@@ -172,27 +230,26 @@ struct ProfilesView: View {
                     Button {
                         showingImport = true
                     } label: {
-                        Label("导入配置（订阅 URL / 文件 / 粘贴）", systemImage: "square.and.arrow.down")
+                        entryRow(icon: "square.and.arrow.down.fill", title: "导入配置",
+                                 subtitle: "订阅 URL / 文件 / 粘贴")
                     }
                     Button {
                         editingTarget = .create
                     } label: {
-                        Label("新建配置（手动编写并保存）", systemImage: "doc.badge.plus")
+                        entryRow(icon: "doc.badge.plus.fill", title: "新建配置",
+                                 subtitle: "手动编写 YAML 并保存")
                     }
                 }
 
-                Section("已保存的配置（\(store.profiles.count)）") {
+                Section("已保存的配置（\(filteredProfiles.count)）") {
                     if store.profiles.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("还没有已保存的配置")
-                                .font(.subheadline.weight(.medium))
-                            Text("点上方「导入配置」或「新建配置」，导入的每份配置都会独立保存，可随时切换和编辑。")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 6)
+                        MengyuEmptyState(title: "还没有已保存的配置", systemImage: "doc.on.doc",
+                                         description: "点上方「导入配置」或「新建配置」，每份配置独立保存，可随时切换和编辑。")
+                    } else if filteredProfiles.isEmpty {
+                        MengyuEmptyState(title: "没有匹配的配置", systemImage: "magnifyingglass",
+                                         description: "换个关键词，或清空搜索看全部配置。")
                     } else {
-                        ForEach(store.profiles) { profile in
+                        ForEach(filteredProfiles) { profile in
                             profileRow(profile).mengyuEntrance()
                         }
                     }
@@ -200,6 +257,7 @@ struct ProfilesView: View {
                 }
             }
             .mengyuAnimated(store.profiles.count)
+            .searchable(text: $searchText, prompt: "搜索配置或订阅域名")
             .navigationTitle("配置")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -260,29 +318,32 @@ struct ProfilesView: View {
                     store.selectProfile(profile)
                 }
             } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(isActive ? .blue : .secondary)
+                HStack(spacing: 12) {
+                    LiquidGlassIcon(systemName: isActive ? "checkmark.seal.fill" : "doc.text.fill",
+                                    size: 42, active: isActive)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(profile.name)
                                 .font(.body.weight(isActive ? .semibold : .regular))
                                 .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if isActive {
-                                Text("当前")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.blue.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(.blue)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            if isActive { countChip("当前", tint: .accentColor) }
+                        }
+                        HStack(spacing: 5) {
+                            countChip("\(profile.nodeCount) 节点")
+                            if profile.groupCount > 0 {
+                                countChip("\(profile.groupCount) 策略组")
+                            }
+                            countChip(Self.formatBytes(profile.byteCount))
+                            if profile.sourceHost != nil {
+                                countChip("订阅", tint: .accentColor)
                             }
                         }
                         Text(metaLine(for: profile))
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                 }
@@ -293,12 +354,16 @@ struct ProfilesView: View {
             if isUpdating {
                 ProgressView()
             } else {
-                Button("编辑") {
+                Button {
                     editingTarget = .edit(profile)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 30, height: 30)
+                        .background(Color(.tertiarySystemFill), in: Circle())
                 }
-                .font(.subheadline.weight(.medium))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(PressBounceStyle())
+                .accessibilityLabel("编辑配置")
             }
         }
         .padding(.vertical, 2)
@@ -357,15 +422,10 @@ struct ProfilesView: View {
 
     private func metaLine(for profile: ConfigProfile) -> String {
         var parts: [String] = []
-        parts.append("\(profile.nodeCount) 节点")
-        if profile.groupCount > 0 {
-            parts.append("\(profile.groupCount) 策略组")
-        }
-        parts.append(Self.formatBytes(profile.byteCount))
         if let host = profile.sourceHost {
-            parts.append("订阅 \(host)")
+            parts.append(host)
         }
-        parts.append(Self.timeFormatter.string(from: profile.updatedAt))
+        parts.append("更新于 " + Self.timeFormatter.string(from: profile.updatedAt))
         return parts.joined(separator: " · ")
     }
 
@@ -404,6 +464,27 @@ struct ProfileEditorView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 Form {
+                    Section {
+                        HStack(spacing: 12) {
+                            LiquidGlassIcon(systemName: isCreating ? "doc.badge.plus.fill" : "pencil.circle.fill",
+                                            size: 44, active: true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(name.isEmpty ? (isCreating ? "新建配置" : "编辑配置") : name)
+                                    .font(.headline).lineLimit(2)
+                                Text(liveReport.summary)
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Spacer(minLength: 2)
+                            if liveReport.connectBlocker == nil {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .foregroundStyle(.green)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
                     Section("基本信息") {
                         TextField("配置名称（必填）", text: $name)
                         TextField("订阅 URL（可选，用于后续一键更新）", text: $sourceURL)

@@ -229,6 +229,62 @@ struct ToolDestinationView: View {
     }
 }
 
+
+// MARK: - 工具页融合组件（梦屿自己的玻璃/胶囊语言，借结构不搬页面）
+
+struct MengyuCapsule: View {
+    let text: String
+    var color: Color = .accentColor
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.13), in: Capsule())
+            .foregroundStyle(color)
+    }
+}
+
+struct MengyuOverviewMetric: View {
+    let icon: String
+    let title: String
+    var value: Int? = nil
+    var textValue: String? = nil
+    var active: Bool = true
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LiquidGlassIcon(systemName: icon, size: 34, active: active)
+            if let value {
+                NumberFlowText(value: value, font: .title2.weight(.bold))
+            } else if let textValue {
+                Text(textValue)
+                    .font(.headline.monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .contentTransition(.numericText())
+            }
+            Text(title).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+}
+
+struct MengyuGlassRow<Content: View>: View {
+    let icon: String
+    var active: Bool = true
+    @ViewBuilder var content: Content
+    var body: some View {
+        HStack(spacing: 12) {
+            LiquidGlassIcon(systemName: icon, size: 38, active: active)
+            content
+        }
+        .padding(.vertical, 3)
+        .mengyuEntrance()
+    }
+}
+
 // MARK: - 「工具」总览页
 
 struct ToolsView: View {
@@ -288,6 +344,19 @@ struct ToolsView: View {
         NavigationStack {
             List {
                 Section {
+                    HStack(alignment: .top, spacing: 12) {
+                        MengyuOverviewMetric(icon: "wrench.and.screwdriver.fill",
+                                             title: "可用工具", value: visibleTools.count)
+                        MengyuOverviewMetric(icon: "pin.fill",
+                                             title: "已放首屏", value: pinnedStore.pinned.count)
+                        MengyuOverviewMetric(icon: "waveform.path.ecg",
+                                             title: "活跃连接", value: liveStats.connections.count,
+                                             active: tunnel.status == .connected)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 2, trailing: 4))
+                }
+                Section {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(MengYuToolCategory.allCases) { category in
@@ -322,6 +391,12 @@ struct ToolsView: View {
                     .listRowBackground(Color.clear)
                 }
 
+                if visibleTools.isEmpty {
+                    Section {
+                        MengyuEmptyState(title: "没有匹配的工具", systemImage: "magnifyingglass",
+                                         description: "换个关键词，或切回「全部」分类看看。")
+                    }
+                }
                 ForEach(groupedCategories) { category in
                     Section(category.rawValue) {
                         ForEach(visibleTools.filter { $0.category == category }) { tool in
@@ -331,30 +406,17 @@ struct ToolsView: View {
                                         tool: tool, tunnel: tunnel, hub: hub, aiStore: aiStore)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Image(systemName: tool.icon)
-                                            .font(.title3)
-                                            .foregroundStyle(tool.accentColor)
-                                            .frame(width: 28)
+                                        LiquidGlassIcon(systemName: tool.icon, size: 38)
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 6) {
                                                 Text(tool.title)
                                                     .font(.body.weight(.medium))
                                                     .foregroundStyle(.primary)
                                                 if let badge = toolBadge(tool) {
-                                                    Text(badge)
-                                                        .font(.caption2.weight(.semibold).monospacedDigit())
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 1)
-                                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                                        .foregroundStyle(Color.accentColor)
+                                                    MengyuCapsule(text: badge)
                                                 }
                                                 if tool == .mcp && hub.isServerRunning {
-                                                    Text("运行中")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 1)
-                                                        .background(Color.green.opacity(0.15), in: Capsule())
-                                                        .foregroundStyle(.green)
+                                                    MengyuCapsule(text: "运行中", color: .green)
                                                 }
                                             }
                                             Text(tool.subtitle)
@@ -469,43 +531,43 @@ struct ConnectionsAnalyticsView: View {
             } else {
                 List {
                     Section("实时概览") {
-                        HStack {
-                            metricBox(
-                                title: "下载速率",
-                                value: ClashAPIClient.formatSpeed(traffic?.down ?? 0),
-                                color: .accentColor
-                            )
-                            Divider()
-                            metricBox(
-                                title: "上传速率",
-                                value: ClashAPIClient.formatSpeed(traffic?.up ?? 0),
-                                color: .blue
-                            )
+                        HStack(alignment: .top, spacing: 12) {
+                            MengyuOverviewMetric(icon: "arrow.down.circle.fill", title: "下载速率",
+                                                 textValue: ClashAPIClient.formatSpeed(traffic?.down ?? 0))
+                            MengyuOverviewMetric(icon: "arrow.up.circle.fill", title: "上传速率",
+                                                 textValue: ClashAPIClient.formatSpeed(traffic?.up ?? 0))
+                            MengyuOverviewMetric(icon: "waveform.path.ecg", title: "活跃连接",
+                                                 value: snapshot.connections.count)
                         }
-                        HStack {
-                            metricBox(
-                                title: "累计下载",
-                                value: ClashAPIClient.formatBytes(traffic?.downTotal ?? snapshot.downloadTotal),
-                                color: .primary
-                            )
-                            Divider()
-                            metricBox(
-                                title: "累计上传",
-                                value: ClashAPIClient.formatBytes(traffic?.upTotal ?? snapshot.uploadTotal),
-                                color: .primary
-                            )
-                        }
-                        HStack {
-                            LabeledContent("活跃连接", value: "\(snapshot.connections.count)")
-                            Spacer(minLength: 16)
-                            if let mem = memory {
-                                LabeledContent(
-                                    "扩展内存",
-                                    value: ClashAPIClient.formatBytes(Int64(mem.displayBytes))
-                                )
+                        if liveStats.rateHistory.count >= 2 {
+                            VStack(alignment: .leading, spacing: 4) {
+                                WaveformBars(samples: liveStats.rateHistory.map(\.down))
+                                    .frame(height: 54)
+                                Text("近期下载速率波形").font(.caption2).foregroundStyle(.tertiary)
                             }
                         }
-                        .font(.footnote)
+                        HStack(spacing: 16) {
+                            let direct = snapshot.connections.filter {
+                                $0.chains.contains("DIRECT") || $0.primaryOutbound == "DIRECT"
+                            }.count
+                            EasingRing(fraction: snapshot.connections.isEmpty ? 0
+                                       : Double(direct) / Double(snapshot.connections.count),
+                                       centerText: "\(direct)", size: 62)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("直连连接占比").font(.subheadline.weight(.medium))
+                                HStack(spacing: 6) {
+                                    MengyuCapsule(text: "直连 \(direct)", color: .green)
+                                    MengyuCapsule(text: "代理 \(snapshot.connections.count - direct)")
+                                }
+                                Text("累计 ↓\(ClashAPIClient.formatBytes(traffic?.downTotal ?? snapshot.downloadTotal)) · ↑\(ClashAPIClient.formatBytes(traffic?.upTotal ?? snapshot.uploadTotal))")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                if let mem = memory {
+                                    Text("扩展内存 \(ClashAPIClient.formatBytes(Int64(mem.displayBytes)))")
+                                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                        }
                     }
 
                     if let errorMessage {
@@ -536,38 +598,34 @@ struct ConnectionsAnalyticsView: View {
                         } else {
                             Section("连接列表（左滑可单条断开）") {
                                 ForEach(filteredConnections) { conn in
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Text(conn.endpointText)
-                                                .font(.subheadline.weight(.medium))
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text(conn.network.isEmpty ? "TCP" : conn.network)
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                                .foregroundStyle(Color.accentColor)
-                                        }
-                                        Text(conn.chainText)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                        HStack {
-                                            let ruleDesc = conn.rulePayload.isEmpty
-                                                ? conn.rule
-                                                : "\(conn.rule)(\(conn.rulePayload))"
-                                            Text(ruleDesc.isEmpty ? "—" : ruleDesc)
-                                                .font(.caption2)
+                                    MengyuGlassRow(icon: conn.network.uppercased() == "UDP"
+                                                   ? "dot.radiowaves.left.and.right" : "arrow.left.arrow.right") {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(conn.endpointText)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                MengyuCapsule(text: conn.network.isEmpty ? "TCP" : conn.network)
+                                            }
+                                            Text(conn.chainText)
+                                                .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
-                                            Spacer()
-                                            Text("↓\(ClashAPIClient.formatBytes(conn.download)) ↑\(ClashAPIClient.formatBytes(conn.upload))")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
+                                            HStack(spacing: 6) {
+                                                let ruleDesc = conn.rulePayload.isEmpty
+                                                    ? conn.rule
+                                                    : "\(conn.rule)(\(conn.rulePayload))"
+                                                if !ruleDesc.isEmpty {
+                                                    MengyuCapsule(text: ruleDesc, color: .indigo)
+                                                }
+                                                Spacer()
+                                                Text("↓\(ClashAPIClient.formatBytes(conn.download)) ↑\(ClashAPIClient.formatBytes(conn.upload))")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
                                         }
                                     }
-                                    .padding(.vertical, 2)
                                     .swipeActions(edge: .trailing) {
                                         Button(role: .destructive) {
                                             Task { await closeOne(conn.id) }
@@ -583,19 +641,21 @@ struct ConnectionsAnalyticsView: View {
                             if outboundStats.isEmpty {
                                 MengyuEmptyState(title: "暂无活跃连接数据", systemImage: "chart.pie")
                             } else {
+                                let outboundTotal = max(outboundStats.reduce(Int64(0)) { $0 + $1.bytes }, 1)
                                 ForEach(outboundStats) { item in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.name).font(.subheadline.weight(.medium))
-                                            Text("\(item.count) 条活跃连接")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                    HStack(spacing: 12) {
+                                        EasingRing(fraction: Double(item.bytes) / Double(outboundTotal),
+                                                   centerText: "\(item.count)", size: 52)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                                            MengyuCapsule(text: "\(item.count) 条连接")
                                         }
                                         Spacer()
                                         Text(ClashAPIClient.formatBytes(item.bytes))
                                             .font(.subheadline.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }
@@ -604,21 +664,23 @@ struct ConnectionsAnalyticsView: View {
                             if hostStats.isEmpty {
                                 MengyuEmptyState(title: "暂无活跃连接数据", systemImage: "chart.pie")
                             } else {
+                                let hostTotal = max(hostStats.reduce(Int64(0)) { $0 + $1.bytes }, 1)
                                 ForEach(hostStats) { item in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 12) {
+                                        EasingRing(fraction: Double(item.bytes) / Double(hostTotal),
+                                                   centerText: "\(item.count)", size: 52)
+                                        VStack(alignment: .leading, spacing: 3) {
                                             Text(item.name)
                                                 .font(.subheadline)
                                                 .lineLimit(1)
-                                            Text("\(item.count) 连接")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                            MengyuCapsule(text: "\(item.count) 连接", color: .teal)
                                         }
                                         Spacer()
                                         Text(ClashAPIClient.formatBytes(item.bytes))
                                             .font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }
@@ -662,17 +724,6 @@ struct ConnectionsAnalyticsView: View {
         }
     }
 
-    private func metricBox(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.headline.monospacedDigit())
-                .foregroundStyle(color)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
 
     private func pollOnce() async {
         guard let endpoint = tunnel.controllerEndpoint else { return }
@@ -744,6 +795,27 @@ struct RulesView: View {
                                  description: "连接 VPN 后可查看当前内核生效的分流规则与真实命中次数。")
             } else {
                 List {
+                    Section("规则概览") {
+                        HStack(alignment: .top, spacing: 12) {
+                            MengyuOverviewMetric(icon: "list.bullet.rectangle.fill", title: "全部规则",
+                                                 value: max(totalRulesCount, allRules.count))
+                            MengyuOverviewMetric(icon: "target", title: "已命中规则",
+                                                 value: hitRules.count)
+                            MengyuOverviewMetric(icon: "bolt.fill", title: "总命中次数",
+                                                 value: hitRules.reduce(0) { $0 + $1.hitCount })
+                        }
+                        HStack(spacing: 16) {
+                            EasingRing(fraction: allRules.isEmpty ? 0
+                                       : Double(hitRules.count) / Double(max(allRules.count, 1)),
+                                       centerText: "\(hitRules.count)", size: 62)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("规则命中覆盖").font(.subheadline.weight(.medium))
+                                Text("已命中规则占全部加载规则的比例，浏览后下拉刷新更新。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
                     Section {
                         Picker("视图", selection: $segment) {
                             Text("命中排行 (\(hitRules.count))").tag(0)
@@ -777,35 +849,30 @@ struct RulesView: View {
                     } else {
                         Section {
                             ForEach(currentRules.prefix(500)) { rule in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(rule.type)
-                                            .font(.caption.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.indigo.opacity(0.12), in: Capsule())
-                                            .foregroundStyle(.indigo)
-                                        Text(rule.proxy)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        Spacer()
-                                        if rule.hitCount > 0 {
-                                            Text("命中 \(rule.hitCount)")
-                                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                                .foregroundStyle(.green)
+                                MengyuGlassRow(icon: "arrow.triangle.branch",
+                                               active: rule.hitCount > 0) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            MengyuCapsule(text: rule.type, color: .indigo)
+                                            Text(rule.proxy)
+                                                .font(.caption.weight(.medium))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if rule.hitCount > 0 {
+                                                MengyuCapsule(text: "命中 \(rule.hitCount)", color: .green)
+                                            }
+                                            Text("#\(rule.index + 1)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.tertiary)
                                         }
-                                        Text("#\(rule.index + 1)")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    if !rule.payload.isEmpty {
-                                        Text(rule.payload)
-                                            .font(.footnote.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
+                                        if !rule.payload.isEmpty {
+                                            Text(rule.payload)
+                                                .font(.footnote.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
                                     }
                                 }
-                                .padding(.vertical, 2)
                             }
                         } footer: {
                             if currentRules.count > 500 {
@@ -875,6 +942,21 @@ struct RuleMatchToolView: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 12) {
+                    LiquidGlassIcon(systemName: "point.3.connected.trianglepath.dotted", size: 44,
+                                    active: tunnel.status == .connected)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("规则诊断").font(.headline)
+                        Text("输入域名或 IP，看它会命中哪条规则、走哪个出口。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    MengyuCapsule(text: tunnel.status == .connected ? "已连接" : "未连接",
+                                  color: tunnel.status == .connected ? .green : .orange)
+                }
+                .padding(.vertical, 2)
+            }
             if tunnel.status != .connected {
                 Section {
                     Label("需要先连接 VPN 才能向内核发起规则诊断。", systemImage: "bolt.slash")
@@ -941,7 +1023,20 @@ struct RuleMatchToolView: View {
                         LabeledContent("目标策略", value: result.proxy)
                     }
                     if !result.chain.isEmpty {
-                        LabeledContent("出站链路", value: result.chain.joined(separator: " → "))
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("出站链路").font(.caption).foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(result.chain.enumerated()), id: \.offset) { idx, hop in
+                                        if idx > 0 {
+                                            Image(systemName: "arrow.right")
+                                                .font(.caption2).foregroundStyle(.tertiary)
+                                        }
+                                        MengyuCapsule(text: hop)
+                                    }
+                                }
+                            }
+                        }
                     }
                     if !result.resolvedIP.isEmpty {
                         LabeledContent("解析 IP", value: result.resolvedIP + (result.fakeIP ? " (FakeIP)" : ""))
@@ -1000,6 +1095,36 @@ struct DNSToolView: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 12) {
+                    LiquidGlassIcon(systemName: "magnifyingglass.circle.fill", size: 44,
+                                    active: tunnel.status == .connected)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("DNS 查询与追踪").font(.headline)
+                        Text("看域名由哪个上游应答、是否命中缓存。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    MengyuCapsule(text: recordType, color: .orange)
+                }
+                .padding(.vertical, 2)
+                if explain != nil || rawQuery != nil {
+                    HStack(alignment: .top, spacing: 12) {
+                        MengyuOverviewMetric(icon: "list.bullet.rectangle.fill", title: "应答记录",
+                                             value: rawQuery?.answers.count ?? explain?.answer.count ?? 0)
+                        MengyuOverviewMetric(icon: "tray.full.fill", title: "候选上游",
+                                             value: explain?.candidates.count ?? 0)
+                        if let hit = explain?.cacheHit {
+                            VStack(alignment: .leading, spacing: 6) {
+                                EasingRing(fraction: hit ? 1 : 0,
+                                           centerText: hit ? "命中" : "未中", size: 52)
+                                Text("缓存").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
             if tunnel.status != .connected {
                 Section {
                     Label("需要先连接 VPN 才能查询内核 DNS 解析器。", systemImage: "bolt.slash")
@@ -1080,9 +1205,13 @@ struct DNSToolView: View {
                 if !explain.answer.isEmpty {
                     Section("解析应答") {
                         ForEach(explain.answer, id: \.self) { ans in
-                            Text(ans)
-                                .font(.subheadline.monospaced())
-                                .textSelection(.enabled)
+                            MengyuGlassRow(icon: "network") {
+                                Text(ans)
+                                    .font(.subheadline.monospaced())
+                                    .textSelection(.enabled)
+                                Spacer()
+                                MengyuCapsule(text: recordType, color: .orange)
+                            }
                         }
                     }
                 }
@@ -1091,13 +1220,18 @@ struct DNSToolView: View {
             if let rawQuery, !rawQuery.answers.isEmpty {
                 Section("DNS 记录详情（Status=\(rawQuery.status)）") {
                     ForEach(rawQuery.answers) { rec in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(rec.data)
-                                .font(.subheadline.monospaced())
-                                .textSelection(.enabled)
-                            Text("\(rec.name) · TTL \(rec.ttl)s")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                        MengyuGlassRow(icon: "doc.text.magnifyingglass") {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(rec.data)
+                                    .font(.subheadline.monospaced())
+                                    .textSelection(.enabled)
+                                Text(rec.name)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            MengyuCapsule(text: "TTL \(rec.ttl)s", color: .teal)
                         }
                     }
                 }

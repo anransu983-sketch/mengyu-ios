@@ -51,6 +51,49 @@ struct ProxiesView: View {
         }
     }
 
+    /// 组名语义图标：按常见用途选 SF Symbol，未知组用分流图标，不再全是文件夹。
+    private static func groupSymbol(for name: String) -> String {
+        let n = name.lowercased()
+        if n.contains("steam") || n.contains("game") || n.contains("游戏") { return "gamecontroller.fill" }
+        if n.contains("emby") || n.contains("jellyfin") || n.contains("plex")
+            || n.contains("影视") || n.contains("媒体") || n.contains("netflix") { return "play.tv.fill" }
+        if n.contains("youtube") || n.contains("油管") || n.contains("视频") { return "play.rectangle.fill" }
+        if n.contains("telegram") || n.contains("电报") { return "paperplane.fill" }
+        if n.contains("ai") || n.contains("gpt") || n.contains("claude") || n.contains("智能") { return "cpu.fill" }
+        if n.contains("漏网") || n.contains("final") || n.contains("兜底") { return "fish.fill" }
+        if n.contains("auto") || n.contains("自动") || n.contains("测速") { return "bolt.horizontal.fill" }
+        if n.contains("proxy") || n.contains("代理") || n.contains("global") { return "globe" }
+        if n.contains("direct") || n.contains("直连") { return "arrow.right.circle.fill" }
+        if n.contains("reject") || n.contains("拦截") || n.contains("广告") { return "hand.raised.fill" }
+        if n.contains("apple") || n.contains("苹果") { return "apple.logo" }
+        if n.contains("microsoft") || n.contains("微软") { return "window.casement" }
+        if n.contains("github") { return "chevron.left.forwardslash.chevron.right" }
+        if n.contains("下载") || n.contains("download") { return "arrow.down.circle.fill" }
+        return "arrow.triangle.branch"
+    }
+
+    private func countChip(_ text: String, tint: Color = .secondary) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium).monospacedDigit())
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
+            .foregroundStyle(tint)
+            .fixedSize()
+    }
+
+    /// 延迟胶囊：数字滚动，颜色按分档。
+    @ViewBuilder
+    private func delayCapsule(_ delay: Int) -> some View {
+        HStack(spacing: 2) {
+            NumberFlowText(value: delay, font: .caption2.weight(.semibold))
+            Text("ms").font(.caption2.weight(.semibold))
+        }
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(Self.delayColor(delay).opacity(0.15), in: Capsule())
+        .foregroundStyle(Self.delayColor(delay))
+        .fixedSize()
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -162,45 +205,26 @@ struct ProxiesView: View {
 
     }
 
+    /// 单一流：每组一张卡，点开在原地展开节点，不再上卡下卡两截。
     @ViewBuilder
     private var groupsArea: some View {
-                // 策略组卡片双列（借鉴录屏）：组图标+组名+当前节点+延迟点，点卡展开
-                Section {
-                    Group {
-                    if cardStyle.viewMode == .list {
-                        VStack(spacing: 8) {
-                            ForEach(filteredGroups) { group in
-                                groupCard(group)
-                            }
-                        }
-                    } else {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                            spacing: 10
-                        ) {
-                            ForEach(filteredGroups) { group in
-                                groupCard(group)
-                            }
-                        }
-                    }
-                    }
-                    .padding(.vertical, 4)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+        Section {
+            VStack(spacing: 10) {
+                ForEach(filteredGroups) { group in
+                    groupCard(group)
                 }
-                if let savedMessage {
-                    Section {
-                        Label(savedMessage, systemImage: "checkmark.circle.fill")
-                            .font(.footnote).foregroundStyle(.green)
-                    }
-                }
-                ForEach(filteredGroups.filter {
-                    expandedGroups.contains($0.name)
-                        || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-                }) { group in
-                    groupSection(group).mengyuEntrance()
-                }
+            }
+            .padding(.vertical, 4)
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+        if let savedMessage {
+            Section {
+                Label(savedMessage, systemImage: "checkmark.circle.fill")
+                    .font(.footnote).foregroundStyle(.green)
+            }
+        }
     }
 
     private var disconnectedPlaceholder: some View {
@@ -215,7 +239,22 @@ struct ProxiesView: View {
 
     private var connectedContent: some View {
         List {
-            Section("出站模式") {
+            Section {
+                HStack(spacing: 12) {
+                    LiquidGlassIcon(systemName: "globe", size: 40, active: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("策略组").font(.caption).foregroundStyle(.secondary)
+                        NumberFlowText(value: filteredGroups.count, font: .title3.weight(.semibold))
+                    }
+                    Spacer()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("节点").font(.caption).foregroundStyle(.secondary)
+                        NumberFlowText(value: snapshot.nodesByName.count, font: .title3.weight(.semibold))
+                    }
+                    Spacer()
+                    if testingAll { PulseDot(color: .accentColor) }
+                }
+                .padding(.vertical, 2)
                 Picker("模式", selection: Binding(
                     get: { mode },
                     set: { newMode in
@@ -228,6 +267,8 @@ struct ProxiesView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+            } header: {
+                Text("出站模式")
             }
 
             if testingAll {
@@ -258,8 +299,12 @@ struct ProxiesView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text(searchText.isEmpty ? "当前配置没有可展示的策略组" : "没有匹配的策略组或节点")
-                            .foregroundStyle(.secondary)
+                        MengyuEmptyState(
+                            title: searchText.isEmpty ? "没有可展示的策略组" : "没有匹配结果",
+                            systemImage: "arrow.triangle.branch",
+                            description: searchText.isEmpty
+                                ? "当前配置没有策略组，检查配置或换一份配置。"
+                                : "换个关键词，或清空搜索看全部策略组。")
                     }
                 }
             } else {
@@ -335,25 +380,124 @@ struct ProxiesView: View {
         }
     }
 
-    /// 策略组卡（双列/列表）：大图标在上+组名+当前节点副标题；点卡展开，长按两项菜单。
+    /// 策略组卡：头部一行排清，点按原地弹簧展开节点网格，编辑/测速小图标钮。
     @ViewBuilder
     private func groupCard(_ group: ProxyGroupInfo) -> some View {
-        let isExpanded = expandedGroups.contains(group.name)
-        Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                if isExpanded { expandedGroups.remove(group.name) }
-                else { expandedGroups.insert(group.name) }
+        let searching = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+        let isExpanded = expandedGroups.contains(group.name) || searching
+        let isTesting = testingGroups.contains(group.name)
+        let members = visibleMembers(for: group)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                if let custom = nodeIcons.icon(for: "group:" + group.name) {
+                    NodeIconView(value: custom, size: 22)
+                        .frame(width: 40, height: 40)
+                        .background(Color(.tertiarySystemFill),
+                                    in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                } else {
+                    LiquidGlassIcon(systemName: Self.groupSymbol(for: group.name),
+                                    size: 40, active: isExpanded)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(group.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        countChip(group.typeDisplayName, tint: .accentColor)
+                        countChip("\(group.all.count) 节点")
+                    }
+                    HStack(spacing: 6) {
+                        Text(group.now.isEmpty ? "未选择节点" : group.now)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        if let delay = delayForNode(group.now) {
+                            delayCapsule(delay)
+                            LatencySparkline(points: latencyHistory.points(for: group.now),
+                                             height: 14, showPlaceholder: false)
+                                .frame(width: 48)
+                        }
+                    }
+                }
+                Spacer(minLength: 2)
+                Button {
+                    editingGroup = group.name
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 30, height: 30)
+                        .background(Color(.tertiarySystemFill), in: Circle())
+                }
+                .buttonStyle(PressBounceStyle())
+                .accessibilityLabel("编辑策略组")
+                Button {
+                    Task { await runGroupDelayTest(group.name) }
+                } label: {
+                    if isTesting {
+                        ProgressView().controlSize(.small)
+                            .frame(width: 30, height: 30)
+                    } else {
+                        Image(systemName: "bolt.horizontal.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 30, height: 30)
+                            .background(Color.accentColor.opacity(0.14), in: Circle())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .buttonStyle(PressBounceStyle())
+                .disabled(isTesting)
+                .accessibilityLabel("测速")
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isExpanded ? 0 : -90))
             }
-        } label: {
-            GroupCardFace(
-                name: group.name,
-                subtitle: groupSubtitle(group),
-                typeTitle: "",
-                delay: delayForNode(group.now),
-                iconValue: nodeIcons.icon(for: "group:" + group.name),
-                expanded: isExpanded)
+            .padding(12)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                    if expandedGroups.contains(group.name) {
+                        expandedGroups.remove(group.name)
+                    } else {
+                        expandedGroups.insert(group.name)
+                    }
+                }
+            }
+            if isExpanded {
+                Divider().padding(.horizontal, 12)
+                if members.isEmpty {
+                    Text("没有匹配的节点")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(12)
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10),
+                                  GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        ForEach(members, id: \.self) { memberName in
+                            nodeCard(group: group, nodeName: memberName)
+                        }
+                    }
+                    .padding(12)
+                }
+            }
         }
-        .buttonStyle(PressBounceStyle())
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(isExpanded ? Color.accentColor.opacity(0.06)
+                                 : Color(.secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isExpanded ? Color.accentColor.opacity(0.4)
+                                   : Color.secondary.opacity(0.14),
+                        lineWidth: isExpanded ? 1.2 : 0.8)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .animation(.spring(response: 0.42, dampingFraction: 0.82), value: isExpanded)
         .contextMenu {
             Button {
                 editingGroup = group.name
@@ -365,104 +509,10 @@ struct ProxiesView: View {
             } label: {
                 Label("自定义…", systemImage: "paintpalette")
             }
-        }
-    }
-
-    @ViewBuilder
-    private func groupSection(_ group: ProxyGroupInfo) -> some View {
-        let isExpanded = expandedGroups.contains(group.name) || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-        let isTesting = testingGroups.contains(group.name)
-        let members = visibleMembers(for: group)
-
-        Section {
-            // 策略组标题行
-            HStack(spacing: 10) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        if expandedGroups.contains(group.name) {
-                            expandedGroups.remove(group.name)
-                        } else {
-                            expandedGroups.insert(group.name)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 14)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(group.name)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                Text(group.typeDisplayName)
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            HStack(spacing: 6) {
-                                Text(group.now.isEmpty ? "未选择" : "当前：\(group.now)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                if let currentDelay = delayForNode(group.now) {
-                                    Text("\(currentDelay) ms")
-                                        .font(.caption2.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(Self.delayColor(currentDelay))
-                                    LatencyTrendArrow(trend: latencyHistory.trend(for: group.now))
-                                    LatencySparkline(points: latencyHistory.points(for: group.now),
-                                                     height: 14, showPlaceholder: false)
-                                        .frame(width: 52)
-                                }
-                            }
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressBounceStyle())
-
-                Spacer()
-
-                Button {
-                    editingGroup = group.name
-                } label: {
-                    Label("编辑", systemImage: "pencil")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    Task { await runGroupDelayTest(group.name) }
-                } label: {
-                    if isTesting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("测速", systemImage: "bolt.horizontal")
-                            .font(.caption.weight(.medium))
-                            .labelStyle(.titleAndIcon)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isTesting)
-            }
-            .padding(.vertical, 2)
-
-            if isExpanded {
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                    spacing: 10
-                ) {
-                    ForEach(members, id: \.self) { memberName in
-                        nodeCard(group: group, nodeName: memberName)
-                    }
-                }
-                .padding(.vertical, 6)
+            Button {
+                Task { await runGroupDelayTest(group.name) }
+            } label: {
+                Label("测速本组", systemImage: "bolt.horizontal")
             }
         }
     }
@@ -491,10 +541,9 @@ struct ProxiesView: View {
                     Text(node?.type ?? "节点")
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(isSelected ? Color.white.opacity(0.25)
-                                               : Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(isSelected ? Color.white : Color.accentColor)
-                        .lineLimit(1)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize(horizontal: true, vertical: false)
                     if isTestingNode {
                         Text("测速中…").font(.caption2).foregroundStyle(.secondary)
                     } else if recentlyTested.contains(nodeName) {
@@ -512,14 +561,10 @@ struct ProxiesView: View {
                     } else if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.footnote)
-                            .foregroundStyle(Color.white)
+                            .foregroundStyle(Color.accentColor)
                     }
                     if let delay {
-                        Text("\(delay) ms")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Self.delayColor(delay).opacity(0.15), in: Capsule())
-                            .foregroundStyle(Self.delayColor(delay))
+                        delayCapsule(delay)
                     } else if isTimedOut || node?.alive == false {
                         Text("失败").font(.caption2.weight(.semibold))
                             .padding(.horizontal, 7).padding(.vertical, 2)
@@ -536,12 +581,14 @@ struct ProxiesView: View {
             .padding(10)
             .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
             .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.12)
+                                     : Color(.secondarySystemGroupedBackground))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.18), lineWidth: isSelected ? 1.5 : 0.8)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.14),
+                            lineWidth: isSelected ? 1.6 : 0.8)
             )
         }
         .buttonStyle(PressBounceStyle())
@@ -821,8 +868,15 @@ struct NodeDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 8) {
-                        NodeIconView(value: nodeIcons.icon(for: nodeName), size: 22)
+                    HStack(spacing: 12) {
+                        if nodeIcons.icon(for: nodeName) != nil {
+                            NodeIconView(value: nodeIcons.icon(for: nodeName), size: 24)
+                                .frame(width: 52, height: 52)
+                                .background(Color(.tertiarySystemFill),
+                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        } else {
+                            LiquidGlassIcon(systemName: "server.rack", size: 52, active: isSelected)
+                        }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(nodeName).font(.title3.weight(.semibold)).lineLimit(2)
                             HStack(spacing: 6) {
@@ -844,7 +898,8 @@ struct NodeDetailSheet: View {
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let delay {
-                            Text("\(delay)").font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                            NumberFlowText(value: delay,
+                                           font: .system(size: 40, weight: .bold, design: .rounded))
                                 .foregroundStyle(DelayTier.color(delay))
                             Text("ms").font(.headline).foregroundStyle(.secondary)
                         } else {
@@ -858,8 +913,7 @@ struct NodeDetailSheet: View {
 
                     LatencyBigChart(points: latencyHistory.points(for: nodeName))
                         .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 12))
+                        .mengyuGlass()
 
                     if let stats = latencyHistory.stats(for: nodeName) {
                         Text("最近 \(stats.count) 次测速 · 最低 \(stats.min)ms · 平均 \(stats.avg)ms · 最高 \(stats.max)ms")

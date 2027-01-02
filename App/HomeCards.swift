@@ -128,19 +128,25 @@ struct HomeCardShell<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: icon).font(.caption.weight(.semibold))
+            HStack(spacing: 8) {
+                LiquidGlassIcon(systemName: icon, size: 26)
                 Text(title).font(.subheadline.weight(.semibold))
                 Spacer()
             }
-            .foregroundStyle(.secondary)
             content
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16))
+        .background(
+            LinearGradient(colors: [Color(.secondarySystemGroupedBackground),
+                                    Color(.secondarySystemGroupedBackground).opacity(0.72)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .shadow(color: .black.opacity(0.05), radius: 10, y: 4)
         .compositingGroup()
+        .mengyuEntrance()
     }
 }
 
@@ -229,6 +235,9 @@ struct ActivityCard: View {
                     Text(ClashAPIClient.formatSpeed(stats.traffic?.down ?? 0))
                         .font(.title3.weight(.semibold).monospacedDigit())
                         .foregroundStyle(theme.derived(0))
+                        .contentTransition(.numericText())
+                        .animation(.spring(response: 0.5, dampingFraction: 0.85),
+                                   value: stats.traffic?.down ?? 0)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Label("上传", systemImage: "arrow.up")
@@ -236,6 +245,9 @@ struct ActivityCard: View {
                     Text(ClashAPIClient.formatSpeed(stats.traffic?.up ?? 0))
                         .font(.title3.weight(.semibold).monospacedDigit())
                         .foregroundStyle(theme.derived(2))
+                        .contentTransition(.numericText())
+                        .animation(.spring(response: 0.5, dampingFraction: 0.85),
+                                   value: stats.traffic?.up ?? 0)
                 }
                 Spacer()
                 HStack(spacing: 2) {
@@ -255,8 +267,14 @@ struct ActivityCard: View {
             HStack(spacing: 12) {
                 Text("峰值 ↓\(ClashAPIClient.formatSpeed(stats.peakDown)) ↑\(ClashAPIClient.formatSpeed(stats.peakUp))")
                 Spacer()
-                Text("请求 \(stats.requestTotal)")
-                Text("连接 \(stats.connections.count)")
+                HStack(spacing: 3) {
+                    Text("请求")
+                    NumberFlowText(value: stats.requestTotal, font: .caption2)
+                }
+                HStack(spacing: 3) {
+                    Text("连接")
+                    NumberFlowText(value: stats.connections.count, font: .caption2)
+                }
                 Text(ClashAPIClient.formatBytes((stats.traffic?.downTotal ?? 0) + (stats.traffic?.upTotal ?? 0)))
             }
             .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -275,9 +293,12 @@ struct ConnectionListCard: View {
             } else {
                 ForEach(Array(stats.recentRequests.prefix(8))) { req in
                     HStack(spacing: 8) {
-                        Circle()
-                            .fill(req.isActive ? Color.green : Color.secondary.opacity(0.4))
-                            .frame(width: 7, height: 7)
+                        if req.isActive {
+                            PulseDot(color: .green)
+                        } else {
+                            Circle().fill(Color.secondary.opacity(0.4))
+                                .frame(width: 7, height: 7)
+                        }
                         VStack(alignment: .leading, spacing: 1) {
                             Text(req.host).font(.caption.weight(.medium)).lineLimit(1)
                             Text(req.policy.isEmpty ? req.rule : req.policy)
@@ -392,16 +413,27 @@ struct BandwidthDNSCard: View {
             HomeCardShell(title: "带宽", icon: "speedometer") {
                 Text("↓ \(ClashAPIClient.formatSpeed(stats.peakDown))")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .contentTransition(.numericText())
+                    .animation(.spring(response: 0.5, dampingFraction: 0.85), value: stats.peakDown)
                 Text("↑ \(ClashAPIClient.formatSpeed(stats.peakUp))")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .contentTransition(.numericText())
+                    .animation(.spring(response: 0.5, dampingFraction: 0.85), value: stats.peakUp)
+                if stats.rateHistory.count >= 2 {
+                    WaveformBars(samples: stats.rateHistory.suffix(48).map { $0.down + $0.up })
+                        .frame(height: 28)
+                }
                 Text("本会话峰值速率").font(.caption2).foregroundStyle(.tertiary)
             }
             .contentShape(RoundedRectangle(cornerRadius: 16))
             .onTapGesture { onTapBandwidth() }
             HomeCardShell(title: "DNS", icon: "magnifyingglass.circle") {
                 if let avg = stats.dnsAverageLatency {
-                    Text("平均 \(avg) ms")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    HStack(spacing: 3) {
+                        Text("平均").font(.subheadline)
+                        NumberFlowText(value: avg, font: .subheadline.weight(.semibold))
+                        Text("ms").font(.subheadline)
+                    }
                     HStack(alignment: .bottom, spacing: 2) {
                         let peak = max(stats.dnsLatencySamples.max() ?? 1, 1)
                         ForEach(Array(stats.dnsLatencySamples.enumerated()), id: \.offset) { _, v in
@@ -536,8 +568,11 @@ struct RankingCard: View {
                                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         GeometryReader { geo in
-                            Capsule().fill(theme.primary.opacity(0.7))
+                            Capsule().fill(LinearGradient(
+                                colors: [theme.primary.opacity(0.55), theme.primary],
+                                startPoint: .leading, endPoint: .trailing))
                                 .frame(width: max(4, geo.size.width * StatsLogic.share(part: entry.bytes, total: total)))
+                                .animation(.spring(response: 0.6, dampingFraction: 0.85), value: entry.bytes)
                         }
                         .frame(height: 5)
                     }
@@ -616,7 +651,9 @@ struct CustomizeHomeSheet: View {
         NavigationStack {
             List {
                 ForEach(prefs.order) { card in
-                    HStack {
+                    HStack(spacing: 10) {
+                        LiquidGlassIcon(systemName: card.icon, size: 30,
+                                        active: !prefs.hidden.contains(card))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(card.title)
                             Text(card.pageTitle).font(.caption).foregroundStyle(.secondary)

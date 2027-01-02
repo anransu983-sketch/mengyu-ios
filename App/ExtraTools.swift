@@ -11,6 +11,28 @@ struct LeakCheckView: View {
     @State private var stunBlocked: Bool?
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 16) {
+                    EasingRing(fraction: tunnel.status == .connected ? 1 : 0,
+                               centerText: tunnel.status == .connected ? "已连" : "未连", size: 66)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("出口与泄漏概览").font(.headline)
+                        HStack(spacing: 6) {
+                            MengyuCapsule(text: tunnel.status == .connected ? "隧道已连接" : "隧道未连接",
+                                          color: tunnel.status == .connected ? .green : .orange)
+                            if let stunBlocked {
+                                MengyuCapsule(text: stunBlocked ? "STUN 已拦截" : "STUN 未拦截",
+                                              color: stunBlocked ? .green : .red)
+                            }
+                        }
+                        Text(stats.externalIP.region.isEmpty ? "地区待检测" : stats.externalIP.region)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+                .mengyuEntrance()
+            }
             Section("出口检测") {
                 LabeledContent("隧道", value: tunnel.status == .connected ? "已连接" : "未连接")
                 MaskedIPRow(label: "外部 IPv4", value: stats.externalIP.ipv4)
@@ -91,6 +113,23 @@ struct PerformanceView: View {
     @ObservedObject var store: PerformanceStore = .shared
     var body: some View {
         List {
+            Section("性能概览") {
+                HStack(alignment: .top, spacing: 12) {
+                    MengyuOverviewMetric(icon: "waveform.path.ecg", title: "当前连接",
+                                         value: stats.connections.count)
+                    MengyuOverviewMetric(icon: "list.bullet.rectangle.fill", title: "累计请求",
+                                         value: stats.requestTotal)
+                    MengyuOverviewMetric(icon: "clock.arrow.circlepath", title: "历史快照",
+                                         value: store.records.count)
+                }
+                if store.records.count >= 2 {
+                    VStack(alignment: .leading, spacing: 4) {
+                        WaveformBars(samples: store.records.reversed().map(\.peakDown))
+                            .frame(height: 54)
+                        Text("历史峰值下载波形（旧 → 新）").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+            }
             Section("当前") {
                 LabeledContent("内核内存",
                                value: ClashAPIClient.formatBytes(Int64(stats.memory?.displayBytes ?? 0)))
@@ -101,14 +140,22 @@ struct PerformanceView: View {
             }
             Section("历史记录（\(store.records.count)）") {
                 if store.records.isEmpty {
-                    Text("暂无记录").font(.caption).foregroundStyle(.secondary)
+                    MengyuEmptyState(title: "暂无性能记录", systemImage: "gauge.with.dots.needle.67percent",
+                                     description: "点上方「记录当前性能快照」保存第一条。")
                 }
                 ForEach(store.records) { record in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(record.date.formatted(date: .abbreviated, time: .shortened))
-                            .font(.subheadline.weight(.medium))
-                        Text("内存 \(ClashAPIClient.formatBytes(record.memoryBytes)) · ↓峰值 \(ClashAPIClient.formatSpeed(record.peakDown)) · 连接 \(record.connections) · 请求 \(record.requests)")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    MengyuGlassRow(icon: "gauge.with.dots.needle.67percent") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(record.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.subheadline.weight(.medium))
+                            HStack(spacing: 6) {
+                                MengyuCapsule(text: "连接 \(record.connections)")
+                                MengyuCapsule(text: "请求 \(record.requests)", color: .teal)
+                                MengyuCapsule(text: "内存 \(ClashAPIClient.formatBytes(record.memoryBytes))", color: .purple)
+                            }
+                            Text("↓峰值 \(ClashAPIClient.formatSpeed(record.peakDown)) · ↑峰值 \(ClashAPIClient.formatSpeed(record.peakUp))")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if !store.records.isEmpty {
@@ -139,6 +186,19 @@ struct NetworkScenesView: View {
     private let key = "mengyu.networkScenes.v1"
     var body: some View {
         List {
+            Section {
+                HStack(alignment: .top, spacing: 12) {
+                    MengyuOverviewMetric(icon: "rectangle.stack.fill", title: "已保存场景",
+                                         value: scenes.count)
+                    MengyuOverviewMetric(icon: "network", title: "当前模式",
+                                         textValue: LiveStatsStore.shared.mode.title)
+                    MengyuOverviewMetric(icon: "bolt.fill", title: "隧道",
+                                         textValue: tunnel.status == .connected ? "已连接" : "未连接",
+                                         active: tunnel.status == .connected)
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 2, trailing: 4))
+            }
             Section("新建场景（当前配置 + 当前出站模式）") {
                 HStack {
                     TextField("场景名，如 家里 Wi-Fi", text: $newName)
@@ -151,18 +211,29 @@ struct NetworkScenesView: View {
             }
             Section("已保存场景") {
                 if scenes.isEmpty {
-                    Text("暂无场景").font(.caption).foregroundStyle(.secondary)
+                    MengyuEmptyState(title: "暂无网络场景", systemImage: "rectangle.stack",
+                                     description: "把当前配置与出站模式存成场景，之后一键切换。")
                 }
                 ForEach(scenes) { scene in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 12) {
+                        LiquidGlassIcon(systemName: "rectangle.stack.fill", size: 38)
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(scene.name).font(.subheadline.weight(.medium))
-                            Text("\(scene.profileName) · \(ProxyMode(apiValue: scene.mode).title)")
-                                .font(.caption).foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                MengyuCapsule(text: scene.profileName)
+                                MengyuCapsule(text: ProxyMode(apiValue: scene.mode).title, color: .cyan)
+                            }
                         }
                         Spacer()
-                        Button("应用") { apply(scene) }.font(.caption)
+                        Button("应用") { apply(scene) }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Color.accentColor.opacity(0.13), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                            .buttonStyle(PressBounceStyle())
                     }
+                    .padding(.vertical, 3)
+                    .mengyuEntrance()
                     .swipeActions {
                         Button(role: .destructive) {
                             scenes.removeAll { $0.id == scene.id }
@@ -233,6 +304,19 @@ struct ProbeToolsView: View {
     @State private var busy = false
     var body: some View {
         List {
+            Section {
+                HStack(alignment: .top, spacing: 12) {
+                    MengyuOverviewMetric(icon: "dot.radiowaves.left.and.right", title: "结果行数",
+                                         value: results.count)
+                    MengyuOverviewMetric(icon: "checkmark.circle.fill", title: "开放端口",
+                                         value: results.filter { $0.contains("开放") }.count,
+                                         active: results.contains { $0.contains("开放") })
+                    MengyuOverviewMetric(icon: "magnifyingglass", title: "状态",
+                                         textValue: busy ? "探测中" : "待命", active: busy)
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 2, trailing: 4))
+            }
             Section("目标") {
                 TextField("主机名或 IP", text: $host)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -248,11 +332,26 @@ struct ProbeToolsView: View {
                 }
                 .disabled(busy || host.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            if results.isEmpty && !busy {
+                Section {
+                    MengyuEmptyState(title: "还没有探测结果", systemImage: "dot.radiowaves.left.and.right",
+                                     description: "填主机后跑端口扫描或 WHOIS，结果会列在这里。")
+                }
+            }
             if !results.isEmpty {
                 Section("结果") {
                     ForEach(Array(results.enumerated()), id: \.offset) { _, line in
-                        Text(line).font(.caption.monospacedDigit())
-                            .textSelection(.enabled)
+                        let isOpen = line.contains("开放")
+                        let isClosed = line.contains("关闭")
+                        MengyuGlassRow(icon: isOpen ? "checkmark.circle.fill"
+                                       : (isClosed ? "xmark.circle.fill" : "doc.text"),
+                                       active: isOpen) {
+                            Text(line).font(.caption.monospacedDigit())
+                                .textSelection(.enabled)
+                            Spacer()
+                            if isOpen { MengyuCapsule(text: "开放", color: .green) }
+                            if isClosed { MengyuCapsule(text: "关闭/超时", color: .orange) }
+                        }
                     }
                 }
             }
@@ -344,6 +443,20 @@ struct ProbeToolsView: View {
 struct HelpView: View {
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 12) {
+                    LiquidGlassIcon(systemName: "questionmark.circle.fill", size: 44)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("梦屿帮助").font(.headline)
+                        Text("常见问题、端口速查与版本信息。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    MengyuCapsule(text: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                }
+                .padding(.vertical, 2)
+                .mengyuEntrance()
+            }
             Section("常见问题") {
                 DisclosureGroup("连接后没流量？") {
                     Text("先看首页活动卡速率与连接数，再到工具页网络诊断跑完整诊断；策略组当前节点延迟超时就换节点。")
@@ -359,11 +472,11 @@ struct HelpView: View {
                 }
             }
             Section("配置参数速查") {
-                LabeledContent("出站模式", value: "规则 / 全局 / 直连")
-                LabeledContent("本地回环", value: "HTTP 3080 · SOCKS5 3090")
-                LabeledContent("MITM 改包端口", value: "3099")
-                LabeledContent("MCP 服务", value: "3095（工具页开关）")
-                LabeledContent("延迟分档", value: "<180 绿 · <450 橙 · ≥450 红")
+                helpRow(icon: "arrow.triangle.branch", title: "出站模式", value: "规则 / 全局 / 直连")
+                helpRow(icon: "arrow.left.arrow.right", title: "本地回环", value: "HTTP 3080 · SOCKS5 3090")
+                helpRow(icon: "lock.open.fill", title: "MITM 改包端口", value: "3099")
+                helpRow(icon: "network.badge.shield.half.filled", title: "MCP 服务", value: "3095（工具页开关）")
+                helpRow(icon: "gauge.with.dots.needle.67percent", title: "延迟分档", value: "<180 绿 · <450 橙 · ≥450 红")
             }
             Section("关于") {
                 LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
@@ -373,5 +486,13 @@ struct HelpView: View {
         }
         .navigationTitle("帮助与关于")
         .mengyuEntrance().mengyuTint()
+    }
+
+    private func helpRow(icon: String, title: String, value: String) -> some View {
+        MengyuGlassRow(icon: icon) {
+            Text(title).font(.subheadline.weight(.medium))
+            Spacer()
+            MengyuCapsule(text: value)
+        }
     }
 }
