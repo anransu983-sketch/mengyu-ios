@@ -319,17 +319,22 @@ struct UsageCard: View {
     private func hourlyChart(_ usage: UsageDay) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .bottom, spacing: 2) {
-                let peak = max(usage.hourly.max() ?? 1, 1)
-                ForEach(0..<24, id: \.self) { h in
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(theme.derived(0).opacity(usage.hourly[h] > 0 ? 0.9 : 0.15))
-                        .frame(maxWidth: .infinity,
-                               height: max(3, 36 * CGFloat(usage.hourly[h]) / CGFloat(peak)))
+                let peak: Int64 = max(usage.hourly.max() ?? 1, 1)
+                ForEach(0..<24, id: \.self) { (h: Int) in
+                    hourBar(value: usage.hourly[h], peak: peak)
                 }
             }
             .frame(height: 36, alignment: .bottom)
             Text("24 小时用量点阵柱图").font(.caption2).foregroundStyle(.tertiary)
         }
+    }
+
+    private func hourBar(value: Int64, peak: Int64) -> some View {
+        let ratio: CGFloat = CGFloat(value) / CGFloat(peak)
+        let height: CGFloat = max(3, 36 * ratio)
+        return RoundedRectangle(cornerRadius: 1)
+            .fill(theme.derived(0).opacity(value > 0 ? 0.9 : 0.15))
+            .frame(maxWidth: .infinity, height: height)
     }
 }
 
