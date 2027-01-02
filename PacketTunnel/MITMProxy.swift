@@ -1169,6 +1169,10 @@ enum UpstreamFetcher {
 // MARK: - JS 脚本（Surge 子集：$request/$response/$done）
 
 enum ScriptRunner {
+    /// 脚本串行执行：130KB 级脚本 + JSContext 并发跑会把扩展内存
+    /// 顶过系统 50MiB 上限被杀，表现为 VPN 老是断开（2027-01-02 真机）。
+    private static let executionLock = NSLock()
+
     /// 注入 console（回传隧道日志）、atob/btoa 与异常日志。
     /// JSContext 默认没有 console，脚本里 console.log 会抛错或无声消失，
     /// 探针脚本靠它回传——必须桥到 TunnelLog，AI 读日志才看得到。
@@ -1222,6 +1226,108 @@ enum ScriptRunner {
           }
           return out;
         };
+        // JavaScriptCore 缺 TextEncoder/TextDecoder/URLSearchParams/setTimeout，
+        // 现成 Surge/Egern 脚本（如 youtube.single.response）会直接抛
+        // ReferenceError: Can't find variable: TextEncoder（2027-01-02 真机日志）。
+        var TextEncoder = function() {};
+        TextEncoder.prototype.encode = function(str) {
+          str = String(str == null ? '' : str);
+          var bytes = [];
+          for (var i = 0; i < str.length; i++) {
+            var c = str.charCodeAt(i);
+            if (c < 0x80) bytes.push(c);
+            else if (c < 0x800) { bytes.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F)); }
+            else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) {
+              var c2 = str.charCodeAt(++i);
+              var cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+              bytes.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F),
+                         0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+            } else {
+              bytes.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+            }
+          }
+          return new Uint8Array(bytes);
+        };
+        TextEncoder.prototype.encodeInto = function(str, dest) {
+          var encoded = this.encode(str);
+          var n = Math.min(encoded.length, dest.length);
+          dest.set(encoded.subarray(0, n));
+          return { read: String(str).length, written: n };
+        };
+        var TextDecoder = function(label) { this.encoding = (label || 'utf-8').toLowerCase(); };
+        TextDecoder.prototype.decode = function(input) {
+          if (input == null) return '';
+          var bytes;
+          if (input instanceof Uint8Array) bytes = input;
+          else if (typeof ArrayBuffer !== 'undefined' && input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+          else if (ArrayBuffer.isView && ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+          else bytes = new Uint8Array(input);
+          var out = ''; var i = 0;
+          while (i < bytes.length) {
+            var b = bytes[i];
+            if (b < 0x80) { out += String.fromCharCode(b); i++; }
+            else if ((b & 0xE0) === 0xC0 && i + 1 < bytes.length) {
+              out += String.fromCharCode(((b & 0x1F) << 6) | (bytes[i+1] & 0x3F)); i += 2;
+            } else if ((b & 0xF0) === 0xE0 && i + 2 < bytes.length) {
+              out += String.fromCharCode(((b & 0x0F) << 12) | ((bytes[i+1] & 0x3F) << 6) | (bytes[i+2] & 0x3F)); i += 3;
+            } else if ((b & 0xF8) === 0xF0 && i + 3 < bytes.length) {
+              var cp = ((b & 0x07) << 18) | ((bytes[i+1] & 0x3F) << 12) | ((bytes[i+2] & 0x3F) << 6) | (bytes[i+3] & 0x3F);
+              cp -= 0x10000;
+              out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)); i += 4;
+            } else { out += '\uFFFD'; i++; }
+          }
+          return out;
+        };
+        var URLSearchParams = function(init) {
+          this._pairs = [];
+          if (typeof init === 'string') {
+            var q = init.charAt(0) === '?' ? init.slice(1) : init;
+            if (q) q.split('&').forEach(function(part) {
+              var idx = part.indexOf('=');
+              var k = idx < 0 ? part : part.slice(0, idx);
+              var v = idx < 0 ? '' : part.slice(idx + 1);
+              this._pairs.push([decodeURIComponent(k.replace(/\+/g, ' ')),
+                                decodeURIComponent(v.replace(/\+/g, ' '))]);
+            }, this);
+          } else if (init && typeof init === 'object') {
+            for (var k in init) this._pairs.push([k, String(init[k])]);
+          }
+        };
+        URLSearchParams.prototype.get = function(k) {
+          for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === k) return this._pairs[i][1];
+          return null;
+        };
+        URLSearchParams.prototype.has = function(k) { return this.get(k) !== null; };
+        URLSearchParams.prototype.set = function(k, v) {
+          this.delete(k); this._pairs.push([k, String(v)]);
+        };
+        URLSearchParams.prototype.append = function(k, v) { this._pairs.push([k, String(v)]); };
+        URLSearchParams.prototype.delete = function(k) {
+          this._pairs = this._pairs.filter(function(p) { return p[0] !== k; });
+        };
+        URLSearchParams.prototype.toString = function() {
+          return this._pairs.map(function(p) {
+            return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]);
+          }).join('&');
+        };
+        // 无 runloop：定时器同步执行，避免 ReferenceError 与 $done 悬空。
+        var setTimeout = function(fn) {
+          if (typeof fn === 'function') {
+            var args = Array.prototype.slice.call(arguments, 2);
+            try { fn.apply(null, args); } catch (e) { console.error(String(e)); }
+          }
+          return 0;
+        };
+        var clearTimeout = function() {};
+        var setInterval = setTimeout;
+        var clearInterval = clearTimeout;
+        var $environment = { 'surge-version': 'MengYu', 'surge-build': 'MengYu' };
+        var $script = { name: '', type: '' };
+        var $persistentStore = {
+          read: function() { return null; },
+          write: function() { return true; }
+        };
+        var $notification = { post: function() {} };
         var __mengyuBytesFromBase64 = function(b64) {
           var s = atob(b64);
           var a = new Uint8Array(s.length);
@@ -1297,6 +1403,8 @@ enum ScriptRunner {
         script: ModuleScript, url: String, status: Int,
         headers: [(name: String, value: String)], body: String
     ) -> String? {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         guard script.code.count <= 2_000_000,
               let context = JSContext() else { return nil }
         installEnvironment(context: context, scriptName: script.name)
@@ -1339,6 +1447,8 @@ enum ScriptRunner {
         script: ModuleScript, url: String, status: Int,
         headers: [(name: String, value: String)], body: Data
     ) -> Data? {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         guard script.code.count <= 2_000_000,
               let context = JSContext() else { return nil }
         installEnvironment(context: context, scriptName: script.name)
@@ -1377,6 +1487,8 @@ enum ScriptRunner {
         script: ModuleScript, url: String, method: String,
         headers: [(name: String, value: String)], body: Data
     ) -> (url: String, headers: [(name: String, value: String)], body: Data)? {
+        executionLock.lock()
+        defer { executionLock.unlock() }
         guard script.code.count <= 2_000_000,
               let context = JSContext() else { return nil }
         installEnvironment(context: context, scriptName: script.name)
