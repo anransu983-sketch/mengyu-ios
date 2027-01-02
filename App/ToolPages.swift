@@ -117,78 +117,180 @@ struct RecentRequestsView: View {
     }
 }
 
-/// Surge 式请求详情：概览 + 增加规则（写临时规则，重连生效）。无请求/响应头数据源，不做假页签。
+/// Egern/Surge 式连接详情：地址 / 状态 / 策略 / 网络，增加规则变体与开启 MITM。
 struct RequestDetailSheet: View {
     let req: RecentRequest
+    @ObservedObject var stats: LiveStatsStore = .shared
     @Environment(\.dismiss) private var dismiss
-    @State private var showingAddRule = false
-    @State private var copied = false
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    VStack(spacing: 6) {
-                        Image(systemName: "globe").font(.title)
-                            .frame(width: 56, height: 56)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 14))
-                        Text(req.host).font(.headline).multilineTextAlignment(.center)
-                        HStack(spacing: 6) {
-                            Text(req.network.uppercased())
-                            Text(req.isActive ? "活跃" : "已关闭")
-                                .foregroundStyle(req.isActive ? .green : .secondary)
-                        }.font(.caption.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                Section {
-                    HStack(spacing: 12) {
-                        Button { showingAddRule = true } label: {
-                            Label("增加规则", systemImage: "plus.circle")
-                        }
-                        Spacer()
-                        Button {
-                            UIPasteboard.general.string = req.host
-                            copied = true
-                        } label: {
-                            Label(copied ? "已复制" : "复制主机", systemImage: "link")
-                        }
-                    }
-                }
-                Section("流量") {
-                    LabeledContent("下载", value: ClashAPIClient.formatBytes(req.download))
-                    LabeledContent("上传", value: ClashAPIClient.formatBytes(req.upload))
-                    if !req.start.isEmpty { LabeledContent("开始时间", value: req.start) }
-                }
-                Section("路由") {
-                    LabeledContent("策略", value: req.policy)
-                    LabeledContent("规则", value: req.rule)
-                }
-            }
-            .navigationTitle("请求详情")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showingAddRule) { AddRuleFromRequestSheet(req: req) }
-        }
-    }
-}
+    @State private var ruleChoice: RuleChoice?
+    @State private var mitmMessage: String?
+    @State private var rateSamples: [Int64] = []
+    @State private var lastBytes: Int64?
 
-struct AddRuleFromRequestSheet: View {
-    let req: RecentRequest
-    @Environment(\.dismiss) private var dismiss
-    @State private var policy = "REJECT"
-    @State private var customPolicy = ""
+    struct RuleChoice: Identifiable {
+        var id: String { type + content }
+        var label: String
+        var type: String
+        var content: String
+    }
     private var hostOnly: String {
         req.host.split(separator: ":").first.map(String.init) ?? req.host
     }
     private var isIP: Bool {
         hostOnly.allSatisfy { $0.isNumber || $0 == "." } && hostOnly.contains(".")
     }
-    private var ruleType: String { isIP ? "IP-CIDR" : "DOMAIN-SUFFIX" }
-    private var ruleContent: String { isIP ? "\(hostOnly)/32" : hostOnly }
+    private var ruleChoices: [RuleChoice] {
+        if isIP {
+            return [RuleChoice(label: "IP 地址", type: "IP-CIDR", content: "\(hostOnly)/32")]
+        }
+        let parts = hostOnly.split(separator: ".").map(String.init)
+        var out = [RuleChoice(label: "域名", type: "DOMAIN", content: hostOnly)]
+        if parts.count >= 2 {
+            for i in 1..<(parts.count - 1) {
+                out.append(RuleChoice(label: "域名后缀", type: "DOMAIN-SUFFIX",
+                                      content: parts[i...].joined(separator: ".")))
+            }
+            out.append(RuleChoice(label: "域名后缀", type: "DOMAIN-SUFFIX",
+                                  content: parts.suffix(2).joined(separator: ".")))
+        }
+        for part in parts.dropLast(2) where part.count >= 3 {
+            out.append(RuleChoice(label: "域名关键词", type: "DOMAIN-KEYWORD", content: part))
+        }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.type + $0.content).inserted }
+    }
+    private var live: RecentRequest {
+        stats.recentRequests.first { $0.id == req.id } ?? req
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("地址") {
+                    LabeledContent("地址", value: req.host)
+                    if !req.sourcePort.isEmpty { LabeledContent("本地端口", value: req.sourcePort) }
+                    if !isIP { LabeledContent("SNI / 主机", value: hostOnly) }
+                    LabeledContent("协议", value: req.network.uppercased())
+                    if !req.destIP.isEmpty {
+                        LabeledContent("解析 IP", value: req.destPort.isEmpty ? req.destIP : "\(req.destIP):\(req.destPort)")
+                    }
+                }
+                Section("状态") {
+                    if !req.start.isEmpty { LabeledContent("开始时间", value: req.start) }
+                    LabeledContent("状态", value: live.isActive ? "活跃" : "已关闭")
+                    if !req.inboundType.isEmpty { LabeledContent("类型", value: req.inboundType) }
+                }
+                Section("策略") {
+                    LabeledContent("策略", value: req.policy)
+                    LabeledContent("规则", value: req.rule)
+                }
+                Section("网络") {
+                    if rateSamples.count >= 2 {
+                        RateAreaChart(samples: rateSamples)
+                            .frame(height: 90)
+                    }
+                    LabeledContent("总上传", value: ClashAPIClient.formatBytes(live.upload))
+                    LabeledContent("总下载", value: ClashAPIClient.formatBytes(live.download))
+                }
+                if let mitmMessage {
+                    Section { Text(mitmMessage).font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+            .navigationTitle(hostOnly)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            UIPasteboard.general.string = req.host
+                        } label: { Label("复制地址", systemImage: "doc.on.doc") }
+                        Menu {
+                            ForEach(ruleChoices) { choice in
+                                Button { ruleChoice = choice } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(choice.label)
+                                        Text(choice.content).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        } label: { Label("添加规则…", systemImage: "plus") }
+                        if !isIP {
+                            Button { enableMITM() } label: {
+                                Label("开启 MITM", systemImage: "lock.open")
+                            }
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                }
+            }
+            .sheet(item: $ruleChoice) { choice in
+                AddRuleFromRequestSheet(req: req, ruleType: choice.type, ruleContent: choice.content)
+            }
+            .task {
+                while !Task.isCancelled {
+                    let total = live.upload + live.download
+                    if let last = lastBytes {
+                        rateSamples.append(max(0, total - last))
+                        if rateSamples.count > 60 { rateSamples.removeFirst() }
+                    }
+                    lastBytes = total
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+        }
+    }
+    @MainActor private func enableMITM() {
+        let store = ModuleStore.shared
+        var hosts = store.modules.first { $0.id == "manual-mitm" }?.mitmHostnames ?? []
+        if !hosts.contains(hostOnly) { hosts.append(hostOnly) }
+        let text = """
+        #!name=手动 MITM
+        #!desc=由连接详情开启 MITM 的域名
+        [MITM]
+        hostname = %APPEND% \(hosts.joined(separator: ", "))
+        """
+        store.saveModule(id: "manual-mitm", text: text)
+        store.setEnabled("manual-mitm", enabled: true)
+        store.mitmEnabled = true
+        mitmMessage = "已把 \(hostOnly) 加入手动 MITM 模块并启用，断开重连后生效（CA 需已生成并完全信任）。"
+        AppLog.log("[MITM] 连接详情开启 MITM 域名已加入手动模块")
+    }
+}
+
+struct RateAreaChart: View {
+    let samples: [Int64]
+    var body: some View {
+        GeometryReader { geo in
+            let peak = max(samples.max() ?? 1, 1)
+            Path { path in
+                let w = geo.size.width, h = geo.size.height
+                path.move(to: CGPoint(x: 0, y: h))
+                for (i, v) in samples.enumerated() {
+                    let x = w * CGFloat(i) / CGFloat(max(samples.count - 1, 1))
+                    let y = h - h * CGFloat(v) / CGFloat(peak)
+                    path.addLine(to: CGPoint(x: x, y: y))
+                }
+                path.addLine(to: CGPoint(x: w, y: h))
+                path.closeSubpath()
+            }
+            .fill(Color.green.opacity(0.55))
+        }
+    }
+}
+
+struct AddRuleFromRequestSheet: View {
+    let req: RecentRequest
+    var ruleType: String = "DOMAIN-SUFFIX"
+    var ruleContent: String = ""
+    @Environment(\.dismiss) private var dismiss
+    @State private var policy = "REJECT"
+    @State private var customPolicy = ""
+    private var content: String {
+        ruleContent.isEmpty
+            ? (req.host.split(separator: ":").first.map(String.init) ?? req.host)
+            : ruleContent
+    }
     private var finalPolicy: String {
         policy == "自定义" ? customPolicy.trimmingCharacters(in: .whitespaces) : policy
     }
@@ -196,10 +298,8 @@ struct AddRuleFromRequestSheet: View {
         NavigationStack {
             Form {
                 Section("规则预览") {
-                    Text("\(ruleType),\(ruleContent),\(finalPolicy.isEmpty ? "策略" : finalPolicy)\(isIP ? ",no-resolve" : "")")
+                    Text("\(ruleType),\(content),\(finalPolicy.isEmpty ? "策略" : finalPolicy)\(ruleType == "IP-CIDR" ? ",no-resolve" : "")")
                         .font(.subheadline.monospacedDigit())
-                    Text(isIP ? "仅此 IP 地址" : "此域名及其子域名")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("策略") {
                     Picker("策略", selection: $policy) {
@@ -226,7 +326,7 @@ struct AddRuleFromRequestSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("添加") {
                         TempRuleStore.shared.add(StatsLogic.TempRule(
-                            id: UUID().uuidString, type: ruleType, content: ruleContent,
+                            id: UUID().uuidString, type: ruleType, content: content,
                             policy: finalPolicy, comment: "Added for: \(req.host)", enabled: true))
                         AppLog.log("[临时规则] 由请求新增 \(ruleType) 规则")
                         dismiss()
@@ -593,6 +693,67 @@ struct TrafficStatsView: View {
         if ascending { entries.reverse() }
         let total = entries.reduce(Int64(0)) { $0 + $1.bytes }
         return List {
+            Section("分析") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading) {
+                        Text("全部连接").font(.caption).foregroundStyle(.secondary)
+                        Text("\(stats.recentRequests.count)").font(.title3.weight(.semibold).monospacedDigit())
+                    }
+                    Spacer()
+                    VStack(alignment: .leading) {
+                        Text("活跃连接").font(.caption).foregroundStyle(.secondary)
+                        Text("\(stats.recentRequests.filter { $0.isActive }.count)")
+                            .font(.title3.weight(.semibold).monospacedDigit())
+                    }
+                    Spacer()
+                }
+                let policies = stats.policyRanking()
+                let pTotal = max(policies.reduce(Int64(0)) { $0 + $1.bytes }, 1)
+                if !policies.isEmpty {
+                    GeometryReader { geo in
+                        HStack(spacing: 1) {
+                            ForEach(Array(policies.enumerated()), id: \.offset) { idx, entry in
+                                Rectangle()
+                                    .fill([Color.orange, .green, .blue, .purple, .pink, .teal][idx % 6])
+                                    .frame(width: max(2, geo.size.width * CGFloat(entry.bytes) / CGFloat(pTotal)))
+                            }
+                        }
+                    }
+                    .frame(height: 10)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    ForEach(policies.prefix(6)) { entry in
+                        HStack {
+                            Text(entry.name).lineLimit(1)
+                            Spacer()
+                            Text(ClashAPIClient.formatBytes(entry.bytes))
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }.font(.caption)
+                    }
+                }
+                let rules = Dictionary(grouping: stats.recentRequests, by: { $0.rule })
+                    .map { (name: $0.key, count: $0.value.count) }
+                    .sorted { $0.count > $1.count }
+                if !rules.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(rules.prefix(8), id: \.name) { r in
+                                VStack(spacing: 2) {
+                                    ZStack {
+                                        Circle().stroke(Color(.tertiarySystemFill), lineWidth: 5)
+                                        Circle()
+                                            .trim(from: 0, to: CGFloat(r.count) / CGFloat(max(stats.recentRequests.count, 1)))
+                                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                                            .rotationEffect(.degrees(-90))
+                                        Text("\(r.count)").font(.subheadline.weight(.semibold).monospacedDigit())
+                                    }
+                                    .frame(width: 56, height: 56)
+                                    Text(r.name).font(.caption2).lineLimit(1).frame(width: 72)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Section {
                 Picker("分组", selection: $groupBy) {
                     Text("主机").tag(0); Text("策略").tag(1)

@@ -132,6 +132,7 @@ struct ActiveConnection: Identifiable, Equatable, Sendable {
     var network: String
     var inboundType: String
     var sourceIP: String
+    var sourcePort: String = ""
     var rule: String
     var rulePayload: String
     var chains: [String]
@@ -637,6 +638,7 @@ enum ClashAPIClient {
                 network: (meta["network"] as? String ?? "").uppercased(),
                 inboundType: meta["type"] as? String ?? "",
                 sourceIP: meta["sourceIP"] as? String ?? "",
+                sourcePort: "\(meta["sourcePort"] ?? "")",
                 rule: item["rule"] as? String ?? "",
                 rulePayload: item["rulePayload"] as? String ?? "",
                 chains: item["chains"] as? [String] ?? [],

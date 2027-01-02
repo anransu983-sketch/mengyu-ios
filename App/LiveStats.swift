@@ -20,6 +20,11 @@ struct RecentRequest: Identifiable, Equatable {
     var upload: Int64
     var download: Int64
     var start: String
+    var destIP: String = ""
+    var destPort: String = ""
+    var sourcePort: String = ""
+    var inboundType: String = ""
+    var chains: [String] = []
     var closedAt: Date?
     var isActive: Bool { closedAt == nil }
 }
@@ -188,7 +193,9 @@ final class LiveStatsStore: ObservableObject {
                     id: conn.id, host: conn.endpointText, network: conn.network,
                     rule: conn.rulePayload.isEmpty ? conn.rule : "\(conn.rule),\(conn.rulePayload)",
                     policy: conn.chainText, upload: conn.upload, download: conn.download,
-                    start: conn.start, closedAt: nil), at: 0)
+                    start: conn.start, destIP: conn.destinationIP, destPort: conn.destinationPort,
+                    sourcePort: conn.sourcePort, inboundType: conn.inboundType,
+                    chains: conn.chains, closedAt: nil), at: 0)
             }
         }
         for idx in recentRequests.indices
