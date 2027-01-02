@@ -480,6 +480,7 @@ struct ConnectionsAnalyticsView: View {
     @State private var errorMessage: String?
     @State private var isVisible = false
     @State private var confirmingCloseAll = false
+    @State private var selectedConn: RecentRequest?
 
     private var filteredConnections: [ActiveConnection] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -598,6 +599,14 @@ struct ConnectionsAnalyticsView: View {
                         } else {
                             Section("连接列表（左滑可单条断开）") {
                                 ForEach(filteredConnections) { conn in
+                                  Button {
+                                    selectedConn = RecentRequest(
+                                        id: conn.id, host: conn.endpointText, network: conn.network,
+                                        rule: conn.rulePayload.isEmpty ? conn.rule : "\(conn.rule)(\(conn.rulePayload))",
+                                        policy: conn.chainText, upload: conn.upload, download: conn.download,
+                                        start: conn.start, destIP: conn.destinationIP, destPort: conn.destinationPort,
+                                        sourcePort: conn.sourcePort, inboundType: conn.inboundType, chains: conn.chains)
+                                  } label: {
                                     MengyuGlassRow(icon: conn.network.uppercased() == "UDP"
                                                    ? "dot.radiowaves.left.and.right" : "arrow.left.arrow.right") {
                                         VStack(alignment: .leading, spacing: 4) {
@@ -626,6 +635,8 @@ struct ConnectionsAnalyticsView: View {
                                             }
                                         }
                                     }
+                                  }
+                                  .buttonStyle(.plain)
                                     .swipeActions(edge: .trailing) {
                                         Button(role: .destructive) {
                                             Task { await closeOne(conn.id) }
@@ -693,6 +704,7 @@ struct ConnectionsAnalyticsView: View {
         .mengyuAnimated(segment)
         .mengyuAnimated(snapshot.connections.count)
         .navigationTitle("流量与连接分析")
+        .sheet(item: $selectedConn) { req in RequestDetailSheet(req: req) }
         .mengyuEntrance()
         .mengyuTint()
         .toolbar {
