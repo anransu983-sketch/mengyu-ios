@@ -357,12 +357,12 @@ enum AgentSkillEngine {
     static func contextIndex(skills: [AgentSkill]) -> String {
         let enabled = skills.filter { $0.enabled }
         guard !enabled.isEmpty else { return "" }
-        let lines = enabled.map { "- \\($0.name)（id=\\($0.id)）：\\($0.trigger)" }
-            .joined(separator: "\\n")
+        let lines = enabled.map { "- \($0.name)（id=\($0.id)）：\($0.trigger)" }
+            .joined(separator: "\n")
         return """
 
         【可用 Skill 索引（只列名称与触发说明；任务匹配时先调用 load_skill 加载对应手册正文再按手册推进，不要凭索引猜手册内容）】
-        \\(lines)
+        \(lines)
         """
     }
 
@@ -437,7 +437,7 @@ enum AgentSkillEngine {
         var candidate = base.isEmpty ? "user-skill" : base
         var suffix = 2
         while existing.contains(where: { $0.id == candidate }) {
-            candidate = "\\(base.isEmpty ? "user-skill" : base)-\\(suffix)"
+            candidate = "\(base.isEmpty ? "user-skill" : base)-\(suffix)"
             suffix += 1
         }
         return candidate
@@ -470,7 +470,7 @@ enum AgentSkillStore {
             encoder.outputFormatting = [.sortedKeys]
             try encoder.encode(skills).write(to: url, options: [.atomic])
         } catch {
-            AppLog.log("[Skill] 保存失败：\\(error.localizedDescription)")
+            AppLog.log("[Skill] 保存失败：\(error.localizedDescription)")
         }
     }
 
@@ -491,9 +491,9 @@ enum AgentLoopPolicy {
     }
 
     static func progressText(step: Int, action: String, skillName: String?) -> String {
-        var text = "第 \\(step) 步（目标 \\(targetSteps) 步内） · \\(action)"
+        var text = "第 \(step) 步（目标 \(targetSteps) 步内） · \(action)"
         if let skillName, !skillName.isEmpty {
-            text += " · skill「\\(skillName)」"
+            text += " · skill「\(skillName)」"
         }
         return text
     }
@@ -525,15 +525,15 @@ struct AgentTaskState: Codable, Equatable, Sendable {
 
     var contextBlock: String {
         var lines = ["【当前长任务状态（重启后保留；已完成步骤不要重复做）】",
-                     "目标：\\(goal)", "状态：\\(status)"]
-        if let skillName { lines.append("使用 skill：\\(skillName)") }
+                     "目标：\(goal)", "状态：\(status)"]
+        if let skillName { lines.append("使用 skill：\(skillName)") }
         if !doneSteps.isEmpty {
-            lines.append("已做：\\n" + doneSteps.suffix(20).map { "- \\($0)" }.joined(separator: "\\n"))
+            lines.append("已做：\n" + doneSteps.suffix(20).map { "- \($0)" }.joined(separator: "\n"))
         }
         if !pendingItems.isEmpty {
-            lines.append("待办/待验证：\\n" + pendingItems.map { "- \\($0)" }.joined(separator: "\\n"))
+            lines.append("待办/待验证：\n" + pendingItems.map { "- \($0)" }.joined(separator: "\n"))
         }
-        return "\\n\\n" + lines.joined(separator: "\\n")
+        return "\n\n" + lines.joined(separator: "\n")
     }
 }
 
@@ -542,7 +542,7 @@ struct AgentTaskState: Codable, Equatable, Sendable {
 enum AgentPrompt {
     static let hardRules = """
     【Agent 工作方式（硬规则）】
-    1. 你是多步自主 agent：先计划，再调用工具，看结果后调整，再继续调用，直到任务完成或明确受阻；不要只查一步就下结论，也不要把能自己查的推给用户。自主推进不停等「继续」：工具结果回来自动下一步，不要只汇报进度就结束本轮。但步数要省：任务尽量 \\(AgentLoopPolicy.targetSteps) 步内完成，\\(AgentLoopPolicy.maxSteps) 步上限只是兜底、不要当目标。先想清需要哪些信息，合并同类工具调用、同一轮并行发起多个互不依赖的工具、一次拿齐再决策，不要一个个串行试探烧轮次与 token；已拿到的信息不要重复查。只有两种情况才暂停并明说等什么：①受控写提案待用户确认；②需要用户实机动作（如新开目标 App 产生流量、断开重连验证、安装信任证书）。步数用尽或断线重试仍失败时总结已做与待办、任务状态已落盘，用户点「继续」接着做，不重复已完成步骤。
+    1. 你是多步自主 agent：先计划，再调用工具，看结果后调整，再继续调用，直到任务完成或明确受阻；不要只查一步就下结论，也不要把能自己查的推给用户。自主推进不停等「继续」：工具结果回来自动下一步，不要只汇报进度就结束本轮。但步数要省：任务尽量 \(AgentLoopPolicy.targetSteps) 步内完成，\(AgentLoopPolicy.maxSteps) 步上限只是兜底、不要当目标。先想清需要哪些信息，合并同类工具调用、同一轮并行发起多个互不依赖的工具、一次拿齐再决策，不要一个个串行试探烧轮次与 token；已拿到的信息不要重复查。只有两种情况才暂停并明说等什么：①受控写提案待用户确认；②需要用户实机动作（如新开目标 App 产生流量、断开重连验证、安装信任证书）。步数用尽或断线重试仍失败时总结已做与待办、任务状态已落盘，用户点「继续」接着做，不重复已完成步骤。
     2. 任务匹配某个 skill 时，先 load_skill 加载手册并按手册流程推进；skill 只指导流程，不能绕过受控写预览确认与密钥打码。
     3. 写后验证：写模块/启用/改规则/改开关提交提案后，等用户确认；确认生效后必须回读状态（list_modules / get_rules / get_connection_status 等）核对，并提示用户断开重连验证。验证失败先读日志定位、再改一轮，不要直接宣布不可能。提案 pending 时停下等用户确认，不要反复轮询烧步数。
     【结论纪律（硬规则，违反即错误回答）】
@@ -593,12 +593,12 @@ struct AgentPersonaProfile: Identifiable, Equatable, Sendable {
     var disclaimer: String
 
     var contextBlock: String {
-        var lines = ["【人格档案：\\(name)】", systemPrompt, disclaimer]
+        var lines = ["【人格档案：\(name)】", systemPrompt, disclaimer]
         if !memorySeeds.isEmpty {
-            lines.append("【初始记忆种子（梦屿公开事实与用户偏好）】\\n"
-                + memorySeeds.map { "- \\($0)" }.joined(separator: "\\n"))
+            lines.append("【初始记忆种子（梦屿公开事实与用户偏好）】\n"
+                + memorySeeds.map { "- \($0)" }.joined(separator: "\n"))
         }
-        return lines.joined(separator: "\\n") + "\\n"
+        return lines.joined(separator: "\n") + "\n"
     }
 }
 
