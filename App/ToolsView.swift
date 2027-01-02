@@ -777,6 +777,10 @@ struct RulesView: View {
     @State private var loading = false
     @State private var errorMessage: String?
 
+    private var totalHitCount: Int { hitRules.reduce(0) { $0 + $1.hitCount } }
+    private var hitFraction: Double {
+        allRules.isEmpty ? 0 : Double(hitRules.count) / Double(max(allRules.count, 1))
+    }
     private var currentRules: [RuleItem] {
         let source = segment == 0 ? hitRules : allRules
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -802,11 +806,10 @@ struct RulesView: View {
                             MengyuOverviewMetric(icon: "target", title: "已命中规则",
                                                  value: hitRules.count)
                             MengyuOverviewMetric(icon: "bolt.fill", title: "总命中次数",
-                                                 value: hitRules.reduce(0) { $0 + $1.hitCount })
+                                                 value: totalHitCount)
                         }
                         HStack(spacing: 16) {
-                            EasingRing(fraction: allRules.isEmpty ? 0
-                                       : Double(hitRules.count) / Double(max(allRules.count, 1)),
+                            EasingRing(fraction: hitFraction,
                                        centerText: "\(hitRules.count)", size: 62)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("规则命中覆盖").font(.subheadline.weight(.medium))

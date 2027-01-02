@@ -258,7 +258,7 @@ struct RequestDetailSheet: View {
     }
 }
 
-struct RateAreaChart: View {
+struct ConnRateChart: View {
     let samples: [Int64]
     var body: some View {
         GeometryReader { geo in
