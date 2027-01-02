@@ -1158,11 +1158,13 @@ do {
           && rules.contains("propose_invalidate_ledger"))
 
     let builtins = AgentSkillEngine.builtinSkills
-    check("内置skill四件", builtins.count == 4
+    check("内置skill六件", builtins.count == 6
           && builtins.contains { $0.name == "MITM 去广告自动化" }
           && builtins.contains { $0.name == "模块导入与远程更新" }
           && builtins.contains { $0.name == "连接故障排查" }
-          && builtins.contains { $0.name == "规则与分流诊断" })
+          && builtins.contains { $0.name == "规则与分流诊断" }
+          && builtins.contains { $0.name == "Surge 手册要点" }
+          && builtins.contains { $0.name == "梦屿手册" })
     let index = AgentSkillEngine.contextIndex(skills: builtins)
     check("skill索引只含名称触发不含正文",
           index.contains("MITM 去广告自动化") && !index.contains("proto 字段直方图"))
@@ -1173,14 +1175,14 @@ do {
     var user: [AgentSkill] = []
     AgentSkillEngine.upsert(into: &user, skill: AgentSkill(
         id: "my-skill", name: "我的流程", trigger: "测试触发", body: "正文"))
-    check("用户skill新增", AgentSkillEngine.merged(userSkills: user).count == 5)
+    check("用户skill新增", AgentSkillEngine.merged(userSkills: user).count == 7)
     AgentSkillEngine.upsert(into: &user, skill: AgentSkill(
         id: "my-skill", name: "我的流程2", trigger: "测试触发", body: "正文2", enabled: false))
     let merged = AgentSkillEngine.merged(userSkills: user)
     check("用户skill编辑停用", merged.first { $0.id == "my-skill" }?.enabled == false
           && !AgentSkillEngine.contextIndex(skills: merged).contains("我的流程2"))
     check("用户skill删除", AgentSkillEngine.remove(from: &user, id: "my-skill")
-          && AgentSkillEngine.merged(userSkills: user).count == 4)
+          && AgentSkillEngine.merged(userSkills: user).count == 6)
 
     var mem = AIMemoryState()
     AIMemoryEngine.recordToolWork(into: &mem, toolName: "get_mitm_capture",
