@@ -88,7 +88,10 @@ final class MITMProxy: @unchecked Sendable {
             }
         }
         Thread.detachNewThread { [weak self] in
-            self?.acceptLoop()
+            // listenFD 由 acceptLoop 独占并在退出时 close，stop() 只 shutdown 唤醒，
+            // 杜绝 close 后 fd 被新连接复用、旧 acceptLoop 误 accept 的竞态。
+            defer { close(fd) }
+            self?.acceptLoop(listenFD: fd)
         }
     }
 
@@ -100,19 +103,17 @@ final class MITMProxy: @unchecked Sendable {
         lock.unlock()
         if fd >= 0 {
             shutdown(fd, SHUT_RDWR)
-            close(fd)
         }
         UpstreamFetcher.reset()
         ScriptRunner.resetVM()
     }
 
-    private func acceptLoop() {
+    private func acceptLoop(listenFD fd: Int32) {
         while true {
             lock.lock()
-            let fd = listenFD
             let alive = running
             lock.unlock()
-            guard alive, fd >= 0 else { return }
+            guard alive else { return }
             let client = accept(fd, nil, nil)
             if client < 0 {
                 if alive { usleep(50_000) }
