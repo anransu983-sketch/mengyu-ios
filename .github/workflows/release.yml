@@ -1,0 +1,70 @@
+name: publish-release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Source build workflow run ID containing MengYu-unsigned-ipa artifact'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag (e.g. v0.7.4)'
+        required: true
+        type: string
+      title:
+        description: 'Release title'
+        required: false
+        default: 'MengYu v0.7.4 (Build 33)'
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download IPA artifact from build run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-assets
+          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" -n MengYu-unsigned-ipa -D release-assets
+          ls -lh release-assets
+
+      - name: Create or update GitHub Release with IPA asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          TITLE="${{ inputs.title }}"
+          IPA=$(ls release-assets/*.ipa | head -1)
+          test -f "$IPA"
+
+          cat <<'EOF' > /tmp/release-notes.md
+          ### 更新内容（v0.7.4 / Build 33）
+          - **MCP 协议全面修复与多客户端支持**：
+            - 修复 HTTP/1.1 分块传输（`Transfer-Encoding: chunked`）、`Expect: 100-continue`、CORS 与 `/.well-known/oauth-*` 404 防循环；
+            - 同时支持 Streamable HTTP（`POST/GET/DELETE /mcp`，`Mcp-Session-Id` 与协议版本协商 `2025-11-25` ~ `2024-11-05`）和旧版 HTTP+SSE（`GET /sse` + `POST /messages`）；
+            - 新增 `resources/*`、`prompts/*`、`logging/setLevel`、`completion/complete`；
+            - 内置 **反重力（Antigravity）/ GPT·Codex / Claude / Muse / 内置 AI 助手** 5 套配置模板与 CLI 命令；
+            - 新增标准 `MCPClient`（修复 `AsyncBytes.lines` 吞空行导致的 SSE 阻塞），让梦屿内置 AI 助手可挂载并调用外部 MCP 服务。
+          - **Tsubasa v2 协议支持**：
+            - 纯 Swift 洁净室实现 Tsubasa Wire Protocol v2（RFC 7693 BLAKE2b + RFC 9106 Argon2id 主进程预派生防 PacketTunnel 50 MiB OOM、X25519 + HKDF-SHA256 + AES-256-GCM、`obfs=none/tls` AES-256-CTR 掩码、`0x0F STREAM` 多路复用与 UDP Datagram）；
+            - 通过本地回环 SOCKS5 旁路（`127.0.0.1:3100+`）自动重写供 mihomo 透明调度；
+            - 支持 `tsubasa://` 链接导入、脱敏及 `get_tsubasa_status` MCP 工具。
+          - **CI 验证**：macOS 15 占位数据全量自测通过 + Xcode Release 未签名构建通过（Run #53303422671，commit `01c464c`）。
+          EOF
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              --repo "${{ github.repository }}" \
+              --target main \
+              --title "$TITLE" \
+              --notes-file /tmp/release-notes.md
+          fi
+          gh release view "$TAG" --repo "${{ github.repository }}" --json url,assets
