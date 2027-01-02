@@ -281,7 +281,6 @@ struct MengyuGlassRow<Content: View>: View {
             content
         }
         .padding(.vertical, 3)
-        .mengyuEntrance()
     }
 }
 
@@ -319,7 +318,14 @@ struct ToolsView: View {
         switch tool {
         case .analytics:
             guard let proxies = liveStats.proxies else { return nil }
-            return "\(proxies.groups.count) 组 \(proxies.nodesByName.count) 节点"
+            // nodesByName 含策略组与 DIRECT/REJECT 等内置节点，节点数须剔除
+            let groupNames = Set(proxies.groups.map(\.name))
+            let builtinTypes: Set<String> = ["direct", "reject", "rejectdrop", "pass",
+                "compatible", "selector", "urltest", "fallback", "loadbalance", "relay"]
+            let nodeCount = proxies.nodesByName.values.filter {
+                !groupNames.contains($0.name) && !builtinTypes.contains($0.type.lowercased())
+            }.count
+            return "\(proxies.groups.count) 组 \(nodeCount) 节点"
         case .modules:
             return moduleStore.modules.isEmpty ? nil
                 : "\(moduleStore.enabledModules.count)/\(moduleStore.modules.count)"
@@ -410,18 +416,15 @@ struct ConnectionsAnalyticsView: View {
     @ObservedObject private var liveStats = LiveStatsStore.shared
     @ObservedObject private var moduleStore = ModuleStore.shared
     @State private var searchText = ""
-    @State private var traffic: TrafficSnapshot?
-    @State private var memory: MemorySnapshot?
-    @State private var snapshot = ConnectionsSnapshot(downloadTotal: 0, uploadTotal: 0, connections: [])
+    // 流量/内存/连接直接读 LiveStatsStore 的 1 秒轮询结果，不再自轮询
     @State private var errorMessage: String?
-    @State private var isVisible = false
     @State private var confirmingCloseAll = false
     @State private var selectedConn: RecentRequest?
 
     private var filteredConnections: [ActiveConnection] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return snapshot.connections }
-        return snapshot.connections.filter { conn in
+        guard !q.isEmpty else { return liveStats.connections }
+        return liveStats.connections.filter { conn in
             conn.endpointText.lowercased().contains(q)
                 || conn.rule.lowercased().contains(q)
                 || conn.rulePayload.lowercased().contains(q)
@@ -438,7 +441,7 @@ struct ConnectionsAnalyticsView: View {
 
     private var outboundStats: [GroupStat] {
         var map: [String: (Int, Int64)] = [:]
-        for c in snapshot.connections {
+        for c in liveStats.connections {
             let key = c.primaryOutbound
             let cur = map[key] ?? (0, 0)
             map[key] = (cur.0 + 1, cur.1 + c.upload + c.download)
@@ -449,7 +452,7 @@ struct ConnectionsAnalyticsView: View {
 
     private var hostStats: [GroupStat] {
         var map: [String: (Int, Int64)] = [:]
-        for c in snapshot.connections {
+        for c in liveStats.connections {
             let key = c.displayHost
             let cur = map[key] ?? (0, 0)
             map[key] = (cur.0 + 1, cur.1 + c.upload + c.download)
@@ -470,11 +473,11 @@ struct ConnectionsAnalyticsView: View {
                     Section("实时概览") {
                         HStack(alignment: .top, spacing: 12) {
                             MengyuOverviewMetric(icon: "arrow.down.circle.fill", title: "下载速率",
-                                                 textValue: ClashAPIClient.formatSpeed(traffic?.down ?? 0))
+                                                 textValue: ClashAPIClient.formatSpeed(liveStats.traffic?.down ?? 0))
                             MengyuOverviewMetric(icon: "arrow.up.circle.fill", title: "上传速率",
-                                                 textValue: ClashAPIClient.formatSpeed(traffic?.up ?? 0))
+                                                 textValue: ClashAPIClient.formatSpeed(liveStats.traffic?.up ?? 0))
                             MengyuOverviewMetric(icon: "waveform.path.ecg", title: "活跃连接",
-                                                 value: snapshot.connections.count)
+                                                 value: liveStats.connections.count)
                         }
                         if liveStats.rateHistory.count >= 2 {
                             VStack(alignment: .leading, spacing: 4) {
@@ -484,21 +487,21 @@ struct ConnectionsAnalyticsView: View {
                             }
                         }
                         HStack(spacing: 16) {
-                            let direct = snapshot.connections.filter {
+                            let direct = liveStats.connections.filter {
                                 $0.chains.contains("DIRECT") || $0.primaryOutbound == "DIRECT"
                             }.count
-                            EasingRing(fraction: snapshot.connections.isEmpty ? 0
-                                       : Double(direct) / Double(snapshot.connections.count),
+                            EasingRing(fraction: liveStats.connections.isEmpty ? 0
+                                       : Double(direct) / Double(liveStats.connections.count),
                                        centerText: "\(direct)", size: 62)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("直连连接占比").font(.subheadline.weight(.medium))
                                 HStack(spacing: 6) {
                                     MengyuCapsule(text: "直连 \(direct)", color: .green)
-                                    MengyuCapsule(text: "代理 \(snapshot.connections.count - direct)")
+                                    MengyuCapsule(text: "代理 \(liveStats.connections.count - direct)")
                                 }
-                                Text("累计 ↓\(ClashAPIClient.formatBytes(traffic?.downTotal ?? snapshot.downloadTotal)) · ↑\(ClashAPIClient.formatBytes(traffic?.upTotal ?? snapshot.uploadTotal))")
+                                Text("累计 ↓\(ClashAPIClient.formatBytes(liveStats.traffic?.downTotal ?? 0)) · ↑\(ClashAPIClient.formatBytes(liveStats.traffic?.upTotal ?? 0))")
                                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                if let mem = memory {
+                                if let mem = liveStats.memory {
                                     Text("扩展内存 \(ClashAPIClient.formatBytes(Int64(mem.displayBytes)))")
                                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                 }
@@ -507,7 +510,7 @@ struct ConnectionsAnalyticsView: View {
                         }
                     }
 
-                    if let errorMessage {
+                    if let errorMessage = errorMessage ?? liveStats.lastError {
                         Section {
                             Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                                 .font(.footnote)
@@ -634,11 +637,10 @@ struct ConnectionsAnalyticsView: View {
                     }
                 }
                 .searchable(text: $searchText, prompt: "筛选域名、规则或出口")
-                .refreshable { await pollOnce() }
             }
         }
         .mengyuAnimated(segment)
-        .mengyuAnimated(snapshot.connections.count)
+        .mengyuAnimated(liveStats.connections.count)
         .navigationTitle("流量与连接分析")
         .sheet(item: $selectedConn) { req in RequestDetailSheet(req: req) }
         .mengyuEntrance()
@@ -651,7 +653,7 @@ struct ConnectionsAnalyticsView: View {
                     } label: {
                         Text("断开全部")
                     }
-                    .disabled(snapshot.connections.isEmpty)
+                    .disabled(liveStats.connections.isEmpty)
                 }
             }
         }
@@ -661,39 +663,14 @@ struct ConnectionsAnalyticsView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
-        .task(id: "\(tunnel.status.rawValue)-\(isVisible)") {
-            guard tunnel.status == .connected, isVisible else { return }
-            while !Task.isCancelled && isVisible && tunnel.status == .connected {
-                await pollOnce()
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-            }
-        }
     }
 
-
-    private func pollOnce() async {
-        guard let endpoint = tunnel.controllerEndpoint else { return }
-        do {
-            async let t = ClashAPIClient.fetchTraffic(endpoint: endpoint)
-            async let m = ClashAPIClient.fetchMemory(endpoint: endpoint)
-            async let c = ClashAPIClient.fetchConnections(endpoint: endpoint)
-            let (tv, mv, cv) = try await (t, m, c)
-            traffic = tv
-            memory = mv
-            snapshot = cv
-            errorMessage = nil
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
 
     private func closeOne(_ id: String) async {
         guard let endpoint = tunnel.controllerEndpoint else { return }
         do {
             try await ClashAPIClient.closeConnection(id: id, endpoint: endpoint)
-            await pollOnce()
+            errorMessage = nil // 列表由 LiveStatsStore 下一轮轮询刷新
         } catch {
             errorMessage = "断开连接失败：\(error.localizedDescription)"
         }
@@ -703,7 +680,7 @@ struct ConnectionsAnalyticsView: View {
         guard let endpoint = tunnel.controllerEndpoint else { return }
         do {
             try await ClashAPIClient.closeAllConnections(endpoint: endpoint)
-            await pollOnce()
+            errorMessage = nil // 列表由 LiveStatsStore 下一轮轮询刷新
         } catch {
             errorMessage = "断开全部连接失败：\(error.localizedDescription)"
         }
