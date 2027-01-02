@@ -1618,7 +1618,7 @@ do {
     let noRulesYAML = "proxies:\n  - name: T1\n    type: tsubasa\n    server: ts.example.com\n    port: 443\n    password: secret\n"
     let injTsubasa = ConfigInjector.inject(
         userYAML: noRulesYAML, loopbackEnabled: true,
-        mitmHosts: ["api.example.com"],
+        quicBlockHosts: ["api.example.com"],
         extraRules: ["DOMAIN,ad.example.com,REJECT"]
     )
     let rulesCount = injTsubasa.components(separatedBy: "\nrules:").count - 1 + (injTsubasa.hasPrefix("rules:") ? 1 : 0)
@@ -1666,15 +1666,20 @@ do {
     let memNull = try? ClashAPIClient.decodeMemory(Data("{\"inuse\":1024,\"oslimit\":0,\"footprint\":null}".utf8))
     check("0.8.1 ClashAPIClient footprint:null不误作0", memNull?.footprint == nil)
 
-    // 8. MITMResilience: 熔断器单探针 + 去重表上限 + 64KB 文本预览
-    let cb = MITMCircuitBreaker(threshold: 1, cooldownSeconds: 0.01)
-    _ = cb.recordFailure(host: "h.example.com")
-    usleep(20_000)
-    check("0.8.1 熔断器半开单探针", !cb.shouldBypass(host: "h.example.com") && cb.shouldBypass(host: "h.example.com"))
+    // 8. MITMResilience: 熔断器单探针 + 64KB 文本预览
+    let cb = MITMCircuitBreaker()
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    for _ in 0..<MITMCircuitBreaker.failureThreshold {
+        _ = cb.recordFailure(host: "h.example.com", now: t0)
+    }
+    let t1 = t0.addingTimeInterval(MITMCircuitBreaker.cooldownSeconds + 1)
+    check("0.8.1 熔断器半开单探针",
+          !cb.shouldBypass(host: "h.example.com", now: t1)
+          && cb.shouldBypass(host: "h.example.com", now: t1))
     cb.recordSuccess(host: "h.example.com")
-    check("0.8.1 熔断器成功后恢复", !cb.shouldBypass(host: "h.example.com"))
+    check("0.8.1 熔断器成功后恢复", !cb.shouldBypass(host: "h.example.com", now: t1))
     let bigJSON = Data(repeating: UInt8(ascii: "a"), count: 70_000)
-    let desc = CaptureSample.describe(url: "https://a/b", contentType: "application/json", body: bigJSON)
+    let desc = CaptureSample.describe(body: bigJSON, contentType: "application/json")
     check("0.8.1 CaptureSample >64KB文本不误判protobuf", desc.contains("text(") && !desc.contains("protobuf"))
 }
 
