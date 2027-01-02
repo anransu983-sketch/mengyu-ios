@@ -60,6 +60,12 @@ struct ProfilesView: View {
     @State private var editingTarget: EditorTarget?
     @State private var pendingDelete: ConfigProfile?
     @State private var copiedToast: String?
+    @State private var shareItem: ProfileShareItem?
+
+    struct ProfileShareItem: Identifiable {
+        let id = UUID()
+        let yaml: String
+    }
     @State private var searchText = ""
 
     enum EditorTarget: Identifiable {
@@ -189,6 +195,9 @@ struct ProfilesView: View {
                     }
                 }
             }
+            .sheet(item: $shareItem) { item in
+                ActivityShareSheet(items: [item.yaml])
+            }
             .fullScreenCover(item: $editingTarget) { target in
                 switch target {
                 case .create:
@@ -222,7 +231,7 @@ struct ProfilesView: View {
     private func profileRow(_ profile: ConfigProfile) -> some View {
         let isActive = (profile.id == store.activeProfileID)
         let isUpdating = (store.updatingProfileID == profile.id)
-        let yaml = store.yamlText(for: profile)
+        // 渲染时不读 YAML 全文；复制/导出在菜单动作时现取
 
         HStack(spacing: 12) {
             Button {
@@ -313,15 +322,21 @@ struct ProfilesView: View {
                 }
             }
             Button {
+                let yaml = store.yamlText(for: profile)
                 UIPasteboard.general.string = yaml
                 copiedToast = "已复制「\(profile.name)」YAML 全文（\(yaml.utf8.count) 字节）"
             } label: {
                 Label("复制 YAML", systemImage: "doc.on.doc")
             }
-            if !yaml.isEmpty {
-                ShareLink(item: yaml, subject: Text(profile.name)) {
-                    Label("导出 / 分享", systemImage: "square.and.arrow.up")
+            Button {
+                let yaml = store.yamlText(for: profile)
+                if yaml.isEmpty {
+                    copiedToast = "「\(profile.name)」YAML 为空，无可导出"
+                } else {
+                    shareItem = ProfileShareItem(yaml: yaml)
                 }
+            } label: {
+                Label("导出 / 分享", systemImage: "square.and.arrow.up")
             }
             Divider()
             Button(role: .destructive) {
@@ -373,7 +388,8 @@ struct ProfileEditorView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let report = liveReport // 预检每轮 body 只算一次
+        return NavigationStack {
             VStack(spacing: 0) {
                 Form {
                     Section {
@@ -383,11 +399,11 @@ struct ProfileEditorView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(name.isEmpty ? (isCreating ? "新建配置" : "编辑配置") : name)
                                     .font(.headline).lineLimit(2)
-                                Text(liveReport.summary)
+                                Text(report.summary)
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer(minLength: 2)
-                            if liveReport.connectBlocker == nil {
+                            if report.connectBlocker == nil {
                                 Image(systemName: "checkmark.seal.fill")
                                     .foregroundStyle(.green)
                             } else {
@@ -412,11 +428,11 @@ struct ProfileEditorView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Text(liveReport.summary)
+                                Text(report.summary)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            if let blocker = liveReport.connectBlocker {
+                            if let blocker = report.connectBlocker {
                                 Label(blocker, systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption)
                                     .foregroundStyle(.orange)
@@ -514,4 +530,13 @@ struct ProfileEditorView: View {
             showingErrorAlert = true
         }
     }
+}
+
+/// 系统分享面板（内容在动作时现取，避免 ShareLink 渲染时就备好全文）。
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
