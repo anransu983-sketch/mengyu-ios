@@ -81,6 +81,19 @@ enum AgentSkillEngine {
             4. 加规则用 propose_add_rules（预览确认后生效，自动留回滚快照）；改完回读 get_rules 或 match_rule 验证命中，并提示重连后复测实际流量。
             5. 域名级去广告用 analyze_ad_traffic 找广告域名再 propose_add_rules 加 REJECT；与内容同域混排的广告域名级拦不掉，转 MITM 去广告 skill，不要硬加规则。
             """,
+        AgentSkill(
+            id: "surge-manual",
+            name: "Surge 手册要点",
+            trigger: "写/改 Surge 格式模块或脚本、判断脚本为什么没命中、MITM 域名清单、QUIC、max-size、requires-body、binary-body-mode 时使用",
+            body: """
+            【Surge 手册要点（manual.nssurge.com，梦屿对照版）】
+            脚本声明：name = type=http-response,pattern=正则,script-path=路径或URL,requires-body=true。七种 type：http-request/http-response/rule/dns/event/cron/generic；梦屿目前只实现 http-request 与 http-response，其余类型不要假装能跑。
+            命中规则（Surge 口径，写模块时按此预期）：同一请求最多跑一个 http-request 和一个 http-response 脚本，只跑按顺序第一个命中的；改写类（URL/Header/Body Rewrite）可多条依次生效。处理顺序：Header Rewrite → URL Rewrite → Body Rewrite → Script。Map Local 命中直接回本地响应不走上游（梦屿未实现）。
+            参数：timeout 默认 5 秒，超时未 $done 会被终止；requires-body=true 才缓冲整包 body，不开只能改头；max-size 默认 iOS 1MB，响应超限 Surge 直接透传跳过脚本、请求超限断连接，-1 为不限；binary-body-mode=true 时 body 是 Uint8Array，headers 是 {field,value} 数组保重复头；argument 以 $argument 暴露；script-update-interval 默认 86400 秒远程脚本自动更新。
+            MITM：只解密 hostname 清单内域名；通配 * ?，- 前缀排除且按顺序匹配（排除放前面），裸域名只匹配 443 端口、example.com:8443 指定端口、:0 全部端口；auto-quic-block 默认开，QUIC 命中 MITM 域名自动拦截回落 HTTP/2 或 1.1 才能解密；h2=true 才做 HTTP/2 MITM。客户端握手完成却不发请求就断开，Surge 日志会提示疑似证书绑定——没有这类原文证据不要断言绑定。
+            引擎与内存：JSC 在隧道扩展进程内跑、占扩展内存，Surge 最多 2 个并行其余排队；WebView 独立进程不占扩展内存且有 WebAPI（fetch/crypto/TextDecoder）。梦屿是 JSC 串行执行，脚本要写得轻、pattern 要窄，requires-body 只给必要 URL 开，大 body 整包进内存是扩展被系统杀的主因之一。
+            排查脚本没生效按序查：①域名在不在 MITM 清单（含排除项顺序与端口）；②pattern 是否匹配完整 URL（https://host/path 形式）；③requires-body 开没开；④body 是否超 max-size 被透传跳过；⑤是否被排在前面的另一个脚本先命中；⑥QUIC 没回落、流量根本没进 HTTP 引擎；⑦脚本异常或超时，看日志 console 与异常行。
+            """,
             isBuiltin: true),
     ]
 
@@ -137,6 +150,7 @@ enum AgentSkillEngine {
     private static let keywordHints: [([String], String)] = [
         (["去广告", "mitm", "抓包", "改包", "youtube", "油管", "模块写", "写模块"], "mitm-adblock"),
         (["导入模块", "远程模块", "更新模块", "模块链接", "surge模块", "egern模块"], "module-import-update"),
+        (["surge", "脚本没命中", "脚本不生效", "max-size", "requires-body", "binary-body", "quic"], "surge-manual"),
         (["连不上", "连接失败", "没网", "断开", "错误12", "载荷", "解析失败", "握手"], "connection-troubleshoot"),
         (["分流", "规则", "直连", "走错", "出口不对", "dns", "解析"], "rules-routing-diagnosis"),
     ]
