@@ -10,13 +10,14 @@ enum TunnelLog {
     private static let lock = NSLock()
     private static var ring: [String] = []
     private static let maxLines = 400
+    private static let dateFormatter = ISO8601DateFormatter()
     private static let logger = Logger(
         subsystem: "com.suanran.mengyu.tunnel", category: "tunnel")
 
     static func log(_ line: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let entry = "[\(stamp)] \(line)"
         lock.lock()
+        let stamp = dateFormatter.string(from: Date())
+        let entry = "[\(stamp)] \(line)"
         ring.append(entry)
         if ring.count > maxLines { ring.removeFirst(ring.count - maxLines) }
         lock.unlock()

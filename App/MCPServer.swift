@@ -266,7 +266,7 @@ final class MCPServer: @unchecked Sendable {
         "2024-11-05",
     ]
     static let serverName = "mengyu-ios"
-    static let serverVersion = "0.8.1"
+    static let serverVersion = "0.8.2"
     static let maxRequestBodyBytes = 4 * 1024 * 1024
 
     private struct SessionState {

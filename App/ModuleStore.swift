@@ -287,7 +287,7 @@ final class ModuleStore: ObservableObject {
     private func downloadRemote(_ url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
-        request.setValue("MengYu/0.8.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("MengYu/0.8.2", forHTTPHeaderField: "User-Agent")
 
         let proxyConfig = URLSessionConfiguration.ephemeral
         proxyConfig.connectionProxyDictionary = [

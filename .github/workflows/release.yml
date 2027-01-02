@@ -13,7 +13,7 @@ on:
       title:
         description: 'Release title'
         required: false
-        default: 'MengYu v0.8.1 (Build 40)'
+        default: 'MengYu v0.8.2 (Build 41)'
         type: string
 
 permissions:
@@ -44,30 +44,24 @@ jobs:
           test -f "$IPA"
 
           cat <<'EOF' > /tmp/release-notes.md
-          ### 更新内容（v0.8.1 / Build 40）
-          本版本完成 4 轮全仓深度审计并一次性修复 41 项问题，重点解决 0.8.0 编译中断、PacketTunnel 50 MiB Jetsam 强杀、MITM/Egern 改包、Tsubasa v2 协议与主 App/MCP 稳定性问题：
+          ### 更新内容（v0.8.2 / Build 41）
+          针对 0.8.1 真机实测中开启 YouTube 增强模块后 3~30 秒内 PacketTunnel 意外断开的问题，定位并修复了以下 6 项根因：
 
-          - **MITM 代理、TLS、JS 引擎与日志防 Jetsam OOM**
-            - 补齐 `MITMProxy.fetchSemaphore` 修复 0.8.0 编译错误；
-            - 修复 `ByteReader.readBody` 阻塞 GET 30 秒超时、`HTTPMessage` 空响应补全 `Content-Length: 0`、IPv6 `CONNECT` 解析与 `TLSConnection.read` `errSSLWouldBlock` 误断流；
-            - 未命中改写/脚本的 MITM 响应（如 YouTube 视频分片）改为零缓冲流式透传，复用每端口 `URLSession`（禁 `URLCache`），大幅压降扩展内存；
-            - 修复 `SSLContext` 未 `CFRelease` 永久内存泄漏；叶证书按通配符复用并共享 EC 密钥对+上限 48 项；
-            - 重写 JS 运行时 `ScriptRunner`：直接通过 JSC TypedArray C API 零 Base64 传输二进制包体，补齐真实 `$request.method/headers`、`autoreleasepool`、延迟 `setTimeout` 与自定义 `status/headers`；
-            - 修复 `SharedState.appendLog` 每行全量读 512 KiB 与截断切碎 UTF-8 导致日志空白的问题。
-          - **模块引擎（Surge / Egern YAML）与 ModuleStore**
-            - 修复 CRLF 换行、`[Script Code]` 内 JS `[...]` 行误截断、`#!arguments=` 占位替换、引号/转义/未知键解析、`%INSERT%` 与 `hostname-disabled`、`jsonSet("nan")` 崩溃；
-            - 重写 `convertEgernYAML`：支持带引号键 `'_compat.$argument'`、`>-`/`|` 块标量、原生 `env:` 映射、任意位置 `compat_arguments`、多 rewrite 及行内 MITM 数组；
-            - `ModuleStore` 缓存载荷避免主线程反复 gzip、校验 Keychain 返回值、远程更新失败保留本地可用版本。
-          - **PacketTunnel 与 Tsubasa v2 协议栈**
-            - 修复 Tsubasa SOCKS5 `UDP ASSOCIATE (port=0)` 100% 失败及 IPv6 `ATYP=0x04`；
-            - 修复默认 `fake-ip` DNS 下 Tsubasa 域名黑洞（注入 `dns.fake-ip-filter` 并贯通 `?ip=`）；
-            - 修复 `TsubasaClient` uvarint 溢出崩溃、收发流控与缓冲上限、重传与 `recvSet` 卡死、UDP Datagram 走不可靠通道、双栈 `addrinfo` 回退与 FD 生命周期；
-            - 修复 `TsubasaSidecarProxy` TCP 半关闭/60s 空闲断连/线程池耗尽与 `PacketTunnelProvider`/`PlatformInterface`/`ConfigInjector`/`LocalIPCServer` 生命周期与规则问题。
-          - **主 App、MCP、AI 助手、配置导入与统计**
-            - 修复 `MCPServer` 蜂窝 CGNAT (`100.64/10`) 误判 Tailscale 绕过鉴权、SSE FD 复用串写、chunked 整数溢出、旧版 SSE token 转发与超时任务取消；
-            - 修复 `MCPClient` `.auto` 遇 RPC/401 误切 SSE 挂起及 SSE 通知干扰响应 `id` 匹配；
-            - 修复 `ConfigStore` 畸形 `vmess://`/`ss://#` 越界崩溃、纯字母数字老式 `ss://` 与 Reality `short-id` 引号；
-            - 修复 `TunnelManager` 异步重入竞态/回退通道/小组件状态同步、`AgentToolRegistry` 并发确认与并发测速、`LiveStats`/`StatsLogic` 出口 IP 与短连接统计、`OpenAIClient` 思考内容去重及 `ClashAPIClient` 超时/null 内存解码。
+          - **修复 `UpstreamFetcher` 并发 `delegateQueue` 引发的致命数据竞争与 TLS 崩溃**
+            - 0.8.1 将 `URLSession` `delegateQueue` 设为 `maxConcurrentOperationCount = 4`，导致同一 `dataTask` 的 `didReceive data:` 在多线程并发回调，同时写入同一个非线程安全的 SecureTransport `SSLContext`（流式分片）和未加锁的 `Data` 缓冲（触发 `EXC_BAD_ACCESS` / 堆损坏）。
+            - 拆分为严格的串行回调 `fetchSession`（`maxConcurrentOperationCount = 1`）+ 3 路串行 `streamSessions` 分片池，并在回调中包裹 `autoreleasepool`，流式 chunk 与大响应体均改为零拷贝分段直写。
+          - **修复 `MITMProxy` 缺失 `SO_NOSIGPIPE` 导致的静默断连**
+            - 监听、客户端 `accept` 与上游代理 `connect` 套接字全部补齐 `SO_NOSIGPIPE`，防止 YouTube 取消预加载或提前关闭分片连接时触发 `SIGPIPE` 杀掉隧道扩展。
+          - **修复 `TLSConnection` 生命周期竞态与写死循环**
+            - 为 `TLSConnection` 增加 `ioLock` 保护 `SSLContextRef` 的读/写/关闭，杜绝流式超时 `close()` 与在途 `write()` 并发释放崩溃；为 `write()` 增加 15 秒超时与 `POLLERR|POLLHUP|POLLNVAL` 退出，复用 16 KiB 读缓冲。
+          - **重构 `ScriptRunner` 彻底压降 JSC 内存峰值并加入 50 MiB Jetsam 熔断保活**
+            - 改为复用单一共享 `JSVirtualMachine`，单次脚本在独立 `JSContext(virtualMachine:)` + `autoreleasepool` 中运行并清理全部全局变量，出作用域后立刻调用 `JSGarbageCollect` 同步回收死上下文、130 KB 脚本字节码及外部 `malloc` TypedArray 缓冲；空包体改用 `JSObjectMakeTypedArray(0)` 避免无效 `malloc`。
+            - 新增 `ProcessMemory.footprintMiB()` 实时监控扩展物理内存：33 MiB 主动 GC、36 MiB 回收重建 VM、41 MiB 触发软保护跳过该次脚本执行（fail-open 保活隧道不掉线），并在日志输出 `[mitm] 内存状态 footprint=...MiB`。
+            - 补齐受限内存版 `$persistentStore`（上限 64 键 / 256 KiB）。
+          - **修复 `fetchSemaphore` 过早释放导致大响应体堆积**
+            - 并发上限收紧至 2 且持锁跨越 `fetch → rewriteResponse → tls.write` 全过程，响应体缓冲上限收紧至 3 MiB 并在超限时中止，杜绝多份大 protobuf 在 `ScriptRunner` 锁前堆积。
+          - **收窄 `NEProxySettings.matchDomains` 与单线程 `poll()` 转发**
+            - 未开回环且无明文 HTTP 改写时，仅将 MITM 目标域名送入 `MITMProxy`（无关 App 走纯 Go TUN），`splice` 改为单线程 `poll()` 转发减少 3 倍线程数；`TunnelLog` 复用日期格式化器。
           EOF
 
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then

@@ -1683,6 +1683,28 @@ do {
     check("0.8.1 CaptureSample >64KB文本不误判protobuf",
           desc.contains("文本样本") && !desc.contains("proto字段") && !desc.contains("二进制样本"),
           desc)
+
+    // 9. 0.8.2 ProxyMatchDomainBuilder: 仅 MITM 收窄 matchDomains，排除负规则与带端口；回环或含明文 HTTP rewrite 回退全域名
+    let ytDomains = ProxyMatchDomainBuilder.matchDomains(
+        mitmHostnames: ["*.googlevideo.com", "www.youtube.com", "s.youtube.com", "youtubei.googleapis.com", "m.youtube.com", "-redirector*.googlevideo.com"],
+        loopbackEnabled: false,
+        urlRewritePatterns: ["^https://youtubei\\.googleapis\\.com/youtubei/v1/ad"])
+    check("0.8.2 YouTube MITM 收窄 matchDomains",
+          ytDomains == ["googlevideo.com", "www.youtube.com", "s.youtube.com", "youtubei.googleapis.com", "m.youtube.com"],
+          "\(ytDomains)")
+    let loopbackDomains = ProxyMatchDomainBuilder.matchDomains(
+        mitmHostnames: ["*.googlevideo.com"],
+        loopbackEnabled: true)
+    check("0.8.2 回环开启回退全域名", loopbackDomains == [""], "\(loopbackDomains)")
+    let httpRewriteDomains = ProxyMatchDomainBuilder.matchDomains(
+        mitmHostnames: ["*.googlevideo.com"],
+        loopbackEnabled: false,
+        urlRewritePatterns: ["^http://ads\\.example\\.com/"])
+    check("0.8.2 含明文HTTP改写回退全域名", httpRewriteDomains == [""], "\(httpRewriteDomains)")
+    let wildcardAll = ProxyMatchDomainBuilder.matchDomains(
+        mitmHostnames: ["*"],
+        loopbackEnabled: false)
+    check("0.8.2 通配*回退全域名", wildcardAll == [""], "\(wildcardAll)")
 }
 
 if failures > 0 {

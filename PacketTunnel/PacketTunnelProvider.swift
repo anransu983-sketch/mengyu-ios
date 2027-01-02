@@ -26,6 +26,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var mitmEnabled = false
     private var mitmHostnames: [String] = []
     private var mitmModuleRules: [String] = []
+    private var mitmURLRewritePatterns: [String] = []
     private let lock = NSLock()
     private let coreQueue = DispatchQueue(
         label: "com.suanran.mengyu.core-start", qos: .userInitiated)
@@ -171,6 +172,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         mitmEnabled = false
         mitmHostnames = []
         mitmModuleRules = []
+        mitmURLRewritePatterns = []
     }
 
     private func startMITMIfConfigured(_ providerConfig: [String: Any]?) {
@@ -203,11 +205,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             mitmEnabled = true
             mitmHostnames = proxy.mitmHostnames
             mitmModuleRules = modules.flatMap { $0.rules }
+            mitmURLRewritePatterns = modules.flatMap { $0.urlRewrites.map(\.pattern) }
             breadcrumb("[tunnel] MITM 改包代理已启动，模块 \(modules.map { $0.name }.joined(separator: ","))")
         } catch {
             mitmEnabled = false
             mitmHostnames = []
             mitmModuleRules = []
+            mitmURLRewritePatterns = []
             breadcrumb("[tunnel] MITM 改包代理启动失败，降级直连内核代理：\(error.localizedDescription)")
         }
     }
@@ -422,6 +426,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // 系统 HTTP/HTTPS 代理：MITM 开启时指向改包代理(3099，再转发内核 3080)，
         // 否则回环开启时指向隧道内本地入站（127.0.0.1:3080）。
+        // 仅启用 MITM（回环关闭）时按 MITM 域名收窄 matchDomains，让无关 App 走纯 Go TUN，节省扩展线程与内存。
+        var proxyMatchSummary = "off"
         if loopbackEnabled || mitmEnabled {
             let proxyPort = mitmEnabled ? Int(SharedState.mitmPort) : SharedState.httpPort
             let proxy = NEProxySettings()
@@ -432,13 +438,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             proxy.httpsServer = NEProxyServer(
                 address: "127.0.0.1", port: proxyPort)
             proxy.exceptionList = ["localhost", "127.0.0.1"]
-            proxy.matchDomains = [""]
+            let domains = mitmEnabled
+                ? ProxyMatchDomainBuilder.matchDomains(
+                    mitmHostnames: mitmHostnames,
+                    loopbackEnabled: loopbackEnabled,
+                    urlRewritePatterns: mitmURLRewritePatterns)
+                : [""]
+            proxy.matchDomains = domains
+            proxyMatchSummary = domains == [""] ? "ALL" : domains.joined(separator: ",")
             settings.proxySettings = proxy
         }
 
         breadcrumb(
             "[tunnel] OpenTun 参数 mtu=\(mtu) dns=\(dnsBox.value) "
-            + "v4=\(v4Addresses) v6=\(v6Addresses.count) 回环=\(loopbackEnabled)")
+            + "v4=\(v4Addresses) v6=\(v6Addresses.count) 回环=\(loopbackEnabled) proxyDomains=\(proxyMatchSummary)")
 
         // OpenTun 在 Go 协程线程同步回调，此时 startTunnel 正在 await，不会阻塞 NE 队列
         let semaphore = DispatchSemaphore(value: 0)

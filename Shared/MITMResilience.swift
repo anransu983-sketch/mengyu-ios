@@ -212,3 +212,63 @@ final class MITMCircuitBreaker: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+/// 根据 MITM 域名列表计算 NEProxySettings.matchDomains，
+/// 在仅启用 MITM（未开回环）时只将目标域名送进 MITM 代理，避免无关 App 流量占用扩展线程与内存。
+enum ProxyMatchDomainBuilder {
+    static func matchDomains(
+        mitmHostnames: [String],
+        loopbackEnabled: Bool,
+        urlRewritePatterns: [String] = []
+    ) -> [String] {
+        if loopbackEnabled { return [""] }
+        // 若存在可能命中明文 HTTP 的 URL Rewrite（非 ^https: / ^https\: 开头），回退全域名接管避免漏改写。
+        for pattern in urlRewritePatterns {
+            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed.isEmpty { continue }
+            if !(trimmed.hasPrefix("^https:") || trimmed.hasPrefix("^https\\:")) {
+                return [""]
+            }
+        }
+        var result: [String] = []
+        var seen: Set<String> = []
+        for raw in mitmHostnames {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed.isEmpty || trimmed.hasPrefix("-") { continue }
+            // 去掉可选 :port 后缀
+            let hostPart: String
+            if let colon = trimmed.lastIndex(of: ":"),
+               !trimmed.contains("]"),
+               Int(trimmed[trimmed.index(after: colon)...]) != nil {
+                hostPart = String(trimmed[..<colon])
+            } else {
+                hostPart = trimmed
+            }
+            var domain = hostPart
+            if domain.hasPrefix("*.") {
+                domain = String(domain.dropFirst(2))
+            } else if domain.hasPrefix(".") {
+                domain = String(domain.dropFirst(1))
+            }
+            // 含通配符、空串、纯 IP 或非法字符时保守回退全域名
+            if domain.isEmpty || domain.contains("*") || domain.contains("?")
+                || !domain.contains(".") || isIPv4Literal(domain) {
+                return [""]
+            }
+            if seen.insert(domain).inserted {
+                result.append(domain)
+            }
+        }
+        return result.isEmpty ? [""] : result
+    }
+
+    private static func isIPv4Literal(_ text: String) -> Bool {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            guard let n = Int(part) else { return false }
+            return (0...255).contains(n)
+        }
+    }
+}
+

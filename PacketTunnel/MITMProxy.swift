@@ -26,9 +26,9 @@ final class MITMProxy: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private let lock = NSLock()
-    private let slots = DispatchSemaphore(value: 24)
-    /// 上游缓冲抓取并发上限（命中有响应脚本/Body改写的请求才整包缓冲，避免冲破 50 MiB 扩展上限）。
-    private static let fetchSemaphore = DispatchSemaphore(value: 3)
+    private let slots = DispatchSemaphore(value: 20)
+    /// 上游缓冲抓取+脚本执行并发上限（持锁跨越 fetch → 脚本改写 → 写回客户端，严控内存内同时存在的整包数量）。
+    private static let fetchSemaphore = DispatchSemaphore(value: 2)
     private var identityCache: [String: SecIdentity] = [:]
     private var identityOrder: [String] = []
     private static let maxCachedIdentities = 48
@@ -51,6 +51,7 @@ final class MITMProxy: @unchecked Sendable {
         guard fd >= 0 else { throw MITMError.socket("socket 创建失败") }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setNoSigPipe(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
@@ -98,6 +99,8 @@ final class MITMProxy: @unchecked Sendable {
             shutdown(fd, SHUT_RDWR)
             close(fd)
         }
+        UpstreamFetcher.reset()
+        ScriptRunner.resetVM()
     }
 
     private func acceptLoop() {
@@ -112,6 +115,7 @@ final class MITMProxy: @unchecked Sendable {
                 if alive { usleep(50_000) }
                 continue
             }
+            setNoSigPipe(client)
             slots.wait()
             Thread.detachNewThread { [weak self] in
                 defer {
@@ -424,12 +428,7 @@ final class MITMProxy: @unchecked Sendable {
                         },
                         onChunk: { chunk in
                             guard !chunk.isEmpty else { return true }
-                            let prefix = "\(String(chunk.count, radix: 16))\r\n"
-                            var frame = Data(capacity: prefix.utf8.count + chunk.count + 2)
-                            frame.append(contentsOf: prefix.utf8)
-                            frame.append(chunk)
-                            frame.append(contentsOf: [0x0D, 0x0A])
-                            return tls.write(frame)
+                            return tls.writeChunk(chunk)
                         },
                         onFinish: { httpResp in
                             let noBodyStatus = (100...199).contains(httpResp.statusCode)
@@ -454,16 +453,13 @@ final class MITMProxy: @unchecked Sendable {
                     return !clientClose
                 }
 
+                // 持锁跨越 fetch → rewriteResponse → tls.write，避免多条大响应体堆积在 ScriptRunner 锁前冲爆 50 MiB。
                 Self.fetchSemaphore.wait()
-                let fetchedResult: UpstreamFetcher.Result?
-                do {
-                    defer { Self.fetchSemaphore.signal() }
-                    fetchedResult = UpstreamFetcher.fetch(
-                        url: url, method: request.method,
-                        headers: request.headers, body: requestBody,
-                        proxyPort: config.upstreamPort)
-                }
-                guard let fetched = fetchedResult else {
+                defer { Self.fetchSemaphore.signal() }
+                guard let fetched = UpstreamFetcher.fetch(
+                    url: url, method: request.method,
+                    headers: request.headers, body: requestBody,
+                    proxyPort: config.upstreamPort) else {
                     TunnelLog.logDeduped(
                         key: "upstream-fail|\(host)",
                         "[mitm] \(host) 上游 HTTPS 请求失败 server=false（MITM→上游方向，已重试 1 次仍失败）")
@@ -485,7 +481,11 @@ final class MITMProxy: @unchecked Sendable {
                         .contains($0.name.lowercased())
                 }
                 response.headers.append(("Connection", clientClose ? "close" : "keep-alive"))
-                guard tls.write(response.serialized(body: responseBody, isResponse: true)) else { return false }
+                // 响应头与响应体分段直写，避免把数 MB protobuf 再整体拷贝一遍。
+                let headerBytes = response.serializedHeaderBlock(
+                    bodyLength: responseBody.count, isResponse: true)
+                guard tls.write(headerBytes),
+                      (responseBody.isEmpty || tls.write(responseBody)) else { return false }
                 logCapture(method: request.method, url: url, status: response.statusCode,
                            bytes: responseBody.count, applied: applied,
                            sampleBody: responseBody,
@@ -780,6 +780,7 @@ final class MITMProxy: @unchecked Sendable {
     private func connectUpstreamProxy() -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        setNoSigPipe(fd)
         setTimeout(fd, seconds: 30)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
@@ -797,32 +798,49 @@ final class MITMProxy: @unchecked Sendable {
         return fd
     }
 
+    /// 单线程 poll 双向转发，避免每条透传连接额外拉起 2 条系统线程和 64KB 缓冲。
     private func splice(_ a: Int32, _ b: Int32) {
-        let group = DispatchGroup()
-        for (from, to) in [(a, b), (b, a)] {
-            group.enter()
-            Thread.detachNewThread {
-                var buffer = [UInt8](repeating: 0, count: 32 * 1024)
-                while true {
-                    let n = recv(from, &buffer, buffer.count, 0)
-                    if n <= 0 { break }
-                    var sent = 0
-                    let ok = buffer.withUnsafeBytes { raw -> Bool in
-                        guard let base = raw.baseAddress else { return false }
-                        while sent < n {
-                            let m = send(to, base.advanced(by: sent), n - sent, 0)
-                            if m <= 0 { return false }
-                            sent += m
-                        }
-                        return true
-                    }
-                    if !ok { break }
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        var aClosed = false
+        var bClosed = false
+        while !aClosed || !bClosed {
+            var pfds: [pollfd] = []
+            if !aClosed { pfds.append(pollfd(fd: a, events: Int16(POLLIN), revents: 0)) }
+            if !bClosed { pfds.append(pollfd(fd: b, events: Int16(POLLIN), revents: 0)) }
+            let rc = pfds.withUnsafeMutableBufferPointer { ptr -> Int32 in
+                guard let base = ptr.baseAddress else { return -1 }
+                return poll(base, nfds_t(ptr.count), 30_000)
+            }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if rc == 0 { break }
+            for pfd in pfds {
+                if pfd.revents == 0 { continue }
+                let from = pfd.fd
+                let to = (from == a) ? b : a
+                let n = recv(from, &buffer, buffer.count, 0)
+                if n <= 0 {
+                    if from == a { aClosed = true } else { bClosed = true }
+                    shutdown(to, SHUT_WR)
+                    continue
                 }
-                shutdown(to, SHUT_WR)
-                group.leave()
+                var sent = 0
+                let ok = buffer.withUnsafeBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    while sent < n {
+                        let m = send(to, base.advanced(by: sent), n - sent, 0)
+                        if m <= 0 { return false }
+                        sent += m
+                    }
+                    return true
+                }
+                if !ok {
+                    return
+                }
             }
         }
-        group.wait()
     }
 }
 
@@ -831,6 +849,11 @@ enum MITMError: LocalizedError {
     var errorDescription: String? {
         switch self { case .socket(let m): return m }
     }
+}
+
+func setNoSigPipe(_ fd: Int32) {
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 }
 
 func setTimeout(_ fd: Int32, seconds: Int) {
@@ -887,7 +910,7 @@ struct HTTPMessage {
         return message
     }
 
-    func serialized(body: Data, isResponse: Bool = false) -> Data {
+    func serializedHeaderBlock(bodyLength: Int, isResponse: Bool = false) -> Data {
         var out = startLine + "\r\n"
         var hasLength = false
         for header in headers {
@@ -896,12 +919,18 @@ struct HTTPMessage {
             out += "\(header.name): \(header.value)\r\n"
         }
         let noBodyStatus = isResponse && ((100...199).contains(statusCode) || statusCode == 204 || statusCode == 304)
-        if !hasLength && !noBodyStatus && (isResponse || !body.isEmpty) {
-            out += "Content-Length: \(body.count)\r\n"
+        if !hasLength && !noBodyStatus && (isResponse || bodyLength > 0) {
+            out += "Content-Length: \(bodyLength)\r\n"
         }
         out += "\r\n"
-        var result = Data(capacity: out.utf8.count + body.count)
-        result.append(contentsOf: out.utf8)
+        return Data(out.utf8)
+    }
+
+    func serialized(body: Data, isResponse: Bool = false) -> Data {
+        let headerBytes = serializedHeaderBlock(bodyLength: body.count, isResponse: isResponse)
+        if body.isEmpty { return headerBytes }
+        var result = Data(capacity: headerBytes.count + body.count)
+        result.append(headerBytes)
         result.append(body)
         return result
     }
@@ -1093,8 +1122,10 @@ private let errSSLClosedGraceful: OSStatus = -9805
 final class TLSConnection: @unchecked Sendable {
     private let fd: Int32
     private let isServer: Bool
+    private let ioLock = NSLock()
     private var context: SSLContextRef?
     private var retainedSelf: Unmanaged<TLSConnection>?
+    private var readBuffer = [UInt8](repeating: 0, count: 16 * 1024)
     var lastIOErrno: Int32 = 0
 
     init(fd: Int32, isServer: Bool) {
@@ -1113,7 +1144,9 @@ final class TLSConnection: @unchecked Sendable {
     func startServer(identity: SecIdentity, chain: SecCertificate? = nil) -> Bool {
         // kSSLServerSide = 0, kSSLStreamType = 0
         guard let ctx = stSSLCreateContext(nil, 0, 0) else { return false }
+        ioLock.lock()
         context = ctx
+        ioLock.unlock()
         var certificates: [Any] = [identity]
         if let chain { certificates.append(chain) }
         stSSLSetCertificate(ctx, certificates as CFArray)
@@ -1124,7 +1157,9 @@ final class TLSConnection: @unchecked Sendable {
     func startClient(host: String) -> Bool {
         // kSSLClientSide = 1
         guard let ctx = stSSLCreateContext(nil, 1, 0) else { return false }
+        ioLock.lock()
         context = ctx
+        ioLock.unlock()
         host.withCString { cString in
             _ = stSSLSetPeerDomainName(ctx, cString, host.utf8.count)
         }
@@ -1187,15 +1222,21 @@ final class TLSConnection: @unchecked Sendable {
     }
 
     func read(max: Int) -> Data? {
-        guard let context else { return nil }
-        var buffer = [UInt8](repeating: 0, count: max)
+        let cap = min(max, readBuffer.count)
         let deadline = Date().addingTimeInterval(30)
         while Date() < deadline {
             var processed = 0
-            let status = stSSLRead(context, &buffer, max, &processed)
-            if processed > 0 {
-                return Data(buffer[..<processed])
+            let status: OSStatus
+            let out: Data?
+            ioLock.lock()
+            guard let ctx = context else {
+                ioLock.unlock()
+                return nil
             }
+            status = stSSLRead(ctx, &readBuffer, cap, &processed)
+            out = processed > 0 ? Data(readBuffer[..<processed]) : nil
+            ioLock.unlock()
+            if let out { return out }
             if status == errSSLWouldBlock {
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                 let rc = poll(&pfd, 1, 1000)
@@ -1210,41 +1251,63 @@ final class TLSConnection: @unchecked Sendable {
 
     @discardableResult
     func write(_ data: Data) -> Bool {
-        guard let context else { return false }
         if data.isEmpty { return true }
         var sent = 0
+        let deadline = Date().addingTimeInterval(15)
         while sent < data.count {
+            if Date() >= deadline { return false }
             var processed = 0
-            let status = data.withUnsafeBytes { raw -> OSStatus in
+            let status: OSStatus
+            ioLock.lock()
+            guard let ctx = context else {
+                ioLock.unlock()
+                return false
+            }
+            status = data.withUnsafeBytes { raw -> OSStatus in
                 guard let base = raw.baseAddress else { return errSecSuccess }
-                return stSSLWrite(context, base.advanced(by: sent),
+                return stSSLWrite(ctx, base.advanced(by: sent),
                                   data.count - sent, &processed)
             }
+            ioLock.unlock()
             if processed > 0 { sent += processed }
             if status != errSecSuccess && status != errSSLWouldBlock {
                 return sent == data.count
             }
             if processed == 0 && status == errSSLWouldBlock {
                 var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                _ = poll(&pfd, 1, 100)
+                let rc = poll(&pfd, 1, 100)
+                if rc < 0 && errno != EINTR { return false }
+                if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return false }
             }
         }
         return true
     }
 
+    /// 零拷贝写 HTTP/1.1 chunked 帧（不把几十 KB 的 chunk 再整份复制到新 Data）。
+    @discardableResult
+    func writeChunk(_ chunk: Data) -> Bool {
+        guard !chunk.isEmpty else { return true }
+        let header = Data("\(String(chunk.count, radix: 16))\r\n".utf8)
+        let trailer = Data("\r\n".utf8)
+        return write(header) && write(chunk) && write(trailer)
+    }
+
     func close() {
-        if let context {
-            stSSLClose(context)
-            stCFRelease(context)
+        ioLock.lock()
+        if let ctx = context {
             self.context = nil
+            stSSLClose(ctx)
+            stCFRelease(ctx)
         }
-        retainedSelf?.release()
+        let retained = retainedSelf
         retainedSelf = nil
+        ioLock.unlock()
+        retained?.release()
     }
 }
 
 
-// MARK: - 上游 HTTPS（复用 URLSession 池 + mihomo CONNECT 代理，支持流式透传与受限缓冲）
+// MARK: - 上游 HTTPS（串行代理回调 URLSession 池 + mihomo CONNECT 代理，支持流式透传与受限缓冲）
 
 enum UpstreamFetcher {
     struct Result {
@@ -1263,9 +1326,10 @@ enum UpstreamFetcher {
         private var finished = false
         var response: HTTPURLResponse?
         var error: Error?
-        // 缓冲模式（命中脚本/Body 改写，上限 4 MiB 对齐脚本上限）
+        // 缓冲模式（命中脚本/Body 改写，上限 3 MiB 严控 50 MiB 扩展峰值）
         var buffer = Data()
         let bufferCap: Int
+        var bufferTruncated = false
         // 流式透传模式（未命中脚本：直接把分片写回客户端 TLS，绝不整包进内存）
         let isStreaming: Bool
         var headersSent = false
@@ -1274,7 +1338,7 @@ enum UpstreamFetcher {
         let onChunk: ((Data) -> Bool)?
         let onFinish: ((HTTPURLResponse) -> Bool)?
 
-        init(bufferCap: Int = 4 * 1024 * 1024) {
+        init(bufferCap: Int = 3 * 1024 * 1024) {
             self.bufferCap = bufferCap
             self.isStreaming = false
             self.onResponse = nil
@@ -1350,15 +1414,27 @@ enum UpstreamFetcher {
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive data: Data) {
-            guard let state = state(for: dataTask.taskIdentifier) else { return }
-            if state.isStreaming {
-                guard !state.streamWriteFailed, let onChunk = state.onChunk else { return }
-                if !onChunk(data) {
-                    state.streamWriteFailed = true
+            autoreleasepool {
+                guard let state = state(for: dataTask.taskIdentifier) else { return }
+                if state.isStreaming {
+                    guard !state.streamWriteFailed, let onChunk = state.onChunk else { return }
+                    if !onChunk(data) {
+                        state.streamWriteFailed = true
+                        dataTask.cancel()
+                    }
+                } else if state.buffer.count < state.bufferCap {
+                    let remain = state.bufferCap - state.buffer.count
+                    if data.count <= remain {
+                        state.buffer.append(data)
+                    } else {
+                        state.buffer.append(data.prefix(remain))
+                        state.bufferTruncated = true
+                        dataTask.cancel()
+                    }
+                } else {
+                    state.bufferTruncated = true
                     dataTask.cancel()
                 }
-            } else if state.buffer.count < state.bufferCap {
-                state.buffer.append(data.prefix(state.bufferCap - state.buffer.count))
             }
         }
 
@@ -1372,14 +1448,16 @@ enum UpstreamFetcher {
 
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         didCompleteWithError error: Error?) {
-            guard let state = remove(for: task.taskIdentifier) else { return }
-            if state.isStreaming, error == nil, !state.streamWriteFailed,
-               let http = state.response, let onFinish = state.onFinish {
-                if !onFinish(http) {
-                    state.streamWriteFailed = true
+            autoreleasepool {
+                guard let state = remove(for: task.taskIdentifier) else { return }
+                if state.isStreaming, error == nil, !state.streamWriteFailed,
+                   let http = state.response, let onFinish = state.onFinish {
+                    if !onFinish(http) {
+                        state.streamWriteFailed = true
+                    }
                 }
+                state.finish(error: error)
             }
-            state.finish(error: error)
         }
     }
 
@@ -1389,34 +1467,87 @@ enum UpstreamFetcher {
     }
 
     private static let poolLock = NSLock()
-    private static var pool: [Int: PoolEntry] = [:]
+    private static var fetchPool: [Int: PoolEntry] = [:]
+    private static var streamPools: [Int: [PoolEntry]] = [:]
+    private static var streamShardCursor: Int = 0
+    private static let streamShardCount = 3
 
-    private static func sharedSession(for proxyPort: Int) -> PoolEntry? {
-        poolLock.lock()
-        defer { poolLock.unlock() }
-        if let existing = pool[proxyPort] { return existing }
+    private static func makeSerialSession(
+        proxyPort: Int,
+        label: String,
+        resourceTimeout: TimeInterval
+    ) -> PoolEntry? {
         guard let port = NWEndpoint.Port(rawValue: UInt16(proxyPort)) else { return nil }
         let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
         var proxy = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
         proxy.allowFailover = false
         let config = URLSessionConfiguration.ephemeral
         config.proxyConfigurations = [proxy]
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = resourceTimeout
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.waitsForConnectivity = false
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 4
         let delegate = MultiplexDelegate()
+        // 关键：URLSession delegateQueue 必须串行（maxConcurrentOperationCount = 1）！
+        // 并发 delegateQueue 会导致同一 task 的 didReceive data 多线程乱序并发回调，
+        // 进而引发 Data 内存损坏和 SecureTransport SSLWrite 并发崩溃（EXC_BAD_ACCESS）。
         let queue = OperationQueue()
-        queue.name = "mengyu.mitm.upstream.\(proxyPort)"
-        queue.maxConcurrentOperationCount = 4
+        queue.name = label
+        queue.maxConcurrentOperationCount = 1
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
-        let entry = PoolEntry(session: session, delegate: delegate)
-        pool[proxyPort] = entry
+        return PoolEntry(session: session, delegate: delegate)
+    }
+
+    private static func fetchSession(for proxyPort: Int) -> PoolEntry? {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        if let existing = fetchPool[proxyPort] { return existing }
+        guard let entry = makeSerialSession(
+            proxyPort: proxyPort,
+            label: "mengyu.mitm.fetch.\(proxyPort)",
+            resourceTimeout: 60) else { return nil }
+        fetchPool[proxyPort] = entry
         return entry
+    }
+
+    private static func streamSession(for proxyPort: Int) -> PoolEntry? {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        if let list = streamPools[proxyPort], !list.isEmpty {
+            let idx = streamShardCursor % list.count
+            streamShardCursor &+= 1
+            return list[idx]
+        }
+        var created: [PoolEntry] = []
+        for idx in 0..<streamShardCount {
+            if let entry = makeSerialSession(
+                proxyPort: proxyPort,
+                label: "mengyu.mitm.stream.\(proxyPort).\(idx)",
+                resourceTimeout: 120) {
+                created.append(entry)
+            }
+        }
+        guard !created.isEmpty else { return nil }
+        streamPools[proxyPort] = created
+        let idx = streamShardCursor % created.count
+        streamShardCursor &+= 1
+        return created[idx]
+    }
+
+    static func reset() {
+        poolLock.lock()
+        let fEntries = Array(fetchPool.values)
+        let sEntries = streamPools.values.flatMap { $0 }
+        fetchPool.removeAll()
+        streamPools.removeAll()
+        poolLock.unlock()
+        for entry in fEntries + sEntries {
+            entry.session.invalidateAndCancel()
+        }
     }
 
     private static func makeRequest(
@@ -1425,7 +1556,7 @@ enum UpstreamFetcher {
     ) -> URLRequest {
         var request = URLRequest(url: target)
         request.httpMethod = method
-        request.timeoutInterval = 30
+        request.timeoutInterval = 25
         for header in headers {
             request.setValue(header.value, forHTTPHeaderField: header.name)
         }
@@ -1446,7 +1577,7 @@ enum UpstreamFetcher {
         onFinish: @escaping (HTTPURLResponse) -> Bool
     ) -> StreamOutcome {
         guard let target = URL(string: url),
-              let entry = sharedSession(for: proxyPort) else {
+              let entry = streamSession(for: proxyPort) else {
             return StreamOutcome(succeeded: false, headersSent: false)
         }
         let request = makeRequest(target: target, method: method, headers: headers, body: body)
@@ -1493,12 +1624,12 @@ enum UpstreamFetcher {
                       headers: [(name: String, value: String)],
                       body: Data, proxyPort: Int, attempt: Int) -> Result? {
         guard let target = URL(string: url),
-              let entry = sharedSession(for: proxyPort) else {
+              let entry = fetchSession(for: proxyPort) else {
             TunnelLog.log("[mitm] 上游 URL 无效")
             return nil
         }
         let request = makeRequest(target: target, method: method, headers: headers, body: body)
-        let state = TaskState(bufferCap: 4 * 1024 * 1024)
+        let state = TaskState(bufferCap: 3 * 1024 * 1024)
         let task = entry.session.dataTask(with: request)
         entry.delegate.register(state, for: task.taskIdentifier)
         task.resume()
@@ -1507,6 +1638,12 @@ enum UpstreamFetcher {
             task.cancel()
             _ = entry.delegate.remove(for: task.taskIdentifier)
             TunnelLog.log("[mitm] 上游 HTTPS 超时 host=\(target.host ?? "?")")
+            return nil
+        }
+        if state.bufferTruncated {
+            TunnelLog.logDeduped(
+                key: "upstream-trunc|\(target.host ?? "?")",
+                "[mitm] 上游响应体超过 3 MiB 缓冲上限 host=\(target.host ?? "?")，已中止防冲爆内存")
             return nil
         }
         if let error = state.error {
@@ -1530,6 +1667,24 @@ enum UpstreamFetcher {
     }
 }
 
+// MARK: - 进程物理内存监控（与 iOS 50 MiB Jetsam 口径一致）
+
+enum ProcessMemory {
+    /// 返回当前扩展进程真实物理内存占用（phys_footprint，MiB）。
+    static func footprintMiB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
+}
+
 // MARK: - JS 脚本（Surge 子集：$request/$response/$done）
 
 enum ScriptRunner {
@@ -1539,9 +1694,117 @@ enum ScriptRunner {
         var headers: [(name: String, value: String)]?
     }
 
-    /// 脚本串行执行：130KB 级脚本 + JSContext 并发跑会把扩展内存
-    /// 顶过系统 50MiB 上限被杀，表现为 VPN 老是断开（2027-01-02 真机）。
+    /// 脚本串行执行：共享单个 JSVirtualMachine + 每次执行出作用域后立刻 JSGarbageCollect，
+    /// 并叠加 50 MiB Jetsam 软/硬内存保护阀，彻底消除新建多份 JSC 堆冲爆扩展内存的问题。
     private static let executionLock = NSLock()
+    private static var sharedVM: JSVirtualMachine?
+    private static var gcAnchorContext: JSContext?
+    private static var runCount: Int = 0
+    private static var persistentStore: [String: String] = [:]
+    private static let maxStoreKeys = 64
+    private static let maxStoreValueBytes = 16 * 1024
+    private static let maxStoreTotalBytes = 256 * 1024
+
+    private static let softGCThresholdMiB: Double = 33.0
+    private static let recycleVMThresholdMiB: Double = 36.0
+    private static let hardSkipThresholdMiB: Double = 41.0
+
+    static func resetVM() {
+        executionLock.lock()
+        autoreleasepool {
+            gcAnchorContext = nil
+            sharedVM = nil
+            persistentStore.removeAll()
+        }
+        executionLock.unlock()
+    }
+
+    /// 在受内存水位保护的共享 JSVirtualMachine 上执行单次独立 JSContext，
+    /// 退出 autoreleasepool 后立刻对共享 VM 执行同步 GC 回收死上下文与外部 TypedArray 缓冲。
+    private static func withManagedContext<T>(
+        scriptName: String,
+        body: (JSContext) -> T?
+    ) -> T? {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+
+        let beforeMiB = ProcessMemory.footprintMiB()
+        if beforeMiB >= softGCThresholdMiB {
+            if let ctxRef = gcAnchorContext?.jsGlobalContextRef {
+                JSGarbageCollect(ctxRef)
+            }
+            if ProcessMemory.footprintMiB() >= recycleVMThresholdMiB {
+                autoreleasepool {
+                    gcAnchorContext = nil
+                    sharedVM = nil
+                }
+            }
+        }
+
+        let currentMiB = ProcessMemory.footprintMiB()
+        if currentMiB >= hardSkipThresholdMiB {
+            autoreleasepool {
+                gcAnchorContext = nil
+                sharedVM = nil
+            }
+            TunnelLog.logDeduped(
+                key: "mem-guard|\(scriptName)",
+                String(format: "[mitm] 内存保护 footprint=%.1fMiB，跳过脚本 %@ 保活隧道",
+                       currentMiB, scriptName))
+            return nil
+        }
+
+        if sharedVM == nil {
+            let newVM: JSVirtualMachine? = JSVirtualMachine()
+            guard let vm = newVM else { return nil }
+            let newAnchor: JSContext? = JSContext(virtualMachine: vm)
+            guard let anchor = newAnchor else { return nil }
+            sharedVM = vm
+            gcAnchorContext = anchor
+        }
+        guard let vm = sharedVM else { return nil }
+
+        let outcome: T? = autoreleasepool {
+            let newCtx: JSContext? = JSContext(virtualMachine: vm)
+            guard let context = newCtx else { return nil }
+            defer { cleanupContext(context) }
+            return body(context)
+        }
+
+        runCount &+= 1
+        if let ctxRef = gcAnchorContext?.jsGlobalContextRef {
+            JSGarbageCollect(ctxRef)
+        }
+        let afterMiB = ProcessMemory.footprintMiB()
+        if afterMiB >= recycleVMThresholdMiB || (runCount % 60 == 0 && afterMiB >= 28.0) {
+            autoreleasepool {
+                gcAnchorContext = nil
+                sharedVM = nil
+            }
+        }
+        if runCount == 1 || runCount % 15 == 0 || afterMiB >= 30.0 {
+            TunnelLog.logDeduped(
+                key: afterMiB >= 30.0 ? "mem-high" : "mem-stat|\(runCount)",
+                String(format: "[mitm] 内存状态 footprint=%.1fMiB 脚本累计=%d次", afterMiB, runCount))
+        }
+        return outcome
+    }
+
+    private static func readStore(_ key: String) -> String? {
+        persistentStore[key]
+    }
+
+    private static func writeStore(_ value: String, forKey key: String) -> Bool {
+        guard !key.isEmpty, value.utf8.count <= maxStoreValueBytes else { return false }
+        if persistentStore[key] == nil && persistentStore.count >= maxStoreKeys {
+            return false
+        }
+        let oldSize = persistentStore[key]?.utf8.count ?? 0
+        let total = persistentStore.values.reduce(0) { $0 + $1.utf8.count }
+        guard total - oldSize + value.utf8.count <= maxStoreTotalBytes else { return false }
+        persistentStore[key] = value
+        return true
+    }
 
     /// 注入 console（回传隧道日志）、atob/btoa、TextEncoder/TextDecoder/URLSearchParams、延迟 setTimeout 与异常日志。
     private static func installEnvironment(
@@ -1553,8 +1816,15 @@ enum ScriptRunner {
         let nativeLog: @convention(block) (String) -> Void = { message in
             TunnelLog.log("[mitm] 脚本 \(scriptName) console: \(SensitiveMasker.maskText(String(message.prefix(500))))")
         }
-        context.setObject(nativeLog,
-                          forKeyedSubscript: "__mengyuLog" as NSString)
+        let storeRead: @convention(block) (String) -> Any? = { key in
+            readStore(key)
+        }
+        let storeWrite: @convention(block) (String, String) -> Bool = { val, key in
+            writeStore(val, forKey: key)
+        }
+        context.setObject(nativeLog, forKeyedSubscript: "__mengyuLog" as NSString)
+        context.setObject(storeRead, forKeyedSubscript: "__mengyuStoreRead" as NSString)
+        context.setObject(storeWrite, forKeyedSubscript: "__mengyuStoreWrite" as NSString)
         context.setObject(scriptName, forKeyedSubscript: "__mengyuScriptName" as NSString)
         context.setObject(scriptType, forKeyedSubscript: "__mengyuScriptType" as NSString)
         context.evaluateScript("""
@@ -1710,8 +1980,15 @@ enum ScriptRunner {
         var $environment = { 'surge-version': 'MengYu', 'surge-build': 'MengYu' };
         var $script = { name: __mengyuScriptName, type: __mengyuScriptType };
         var $persistentStore = {
-          read: function() { return null; },
-          write: function() { return true; }
+          read: function(k) {
+            if (typeof k !== 'string' || !k) return null;
+            var v = __mengyuStoreRead(k);
+            return (v === undefined || v === null) ? null : String(v);
+          },
+          write: function(v, k) {
+            if (typeof k !== 'string' || !k) return false;
+            return !!__mengyuStoreWrite(String(v == null ? '' : v), k);
+          }
         };
         var $notification = { post: function() {} };
         var __mengyuBytesFromBase64 = function(b64) {
@@ -1725,31 +2002,43 @@ enum ScriptRunner {
 
     private static func cleanupContext(_ context: JSContext) {
         context.exceptionHandler = nil
-        for key in ["$done", "__mengyuLog", "__mengyuLazyBase64",
+        for key in ["$done", "$request", "$response", "$argument", "$environment",
+                    "$script", "$persistentStore", "$notification", "console",
+                    "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+                    "__mengyuTimers", "__mengyuFlushTimers", "__mengyuLog",
+                    "__mengyuStoreRead", "__mengyuStoreWrite", "__mengyuLazyBase64",
                     "__mengyuBodyBytes", "__mengyuDoneBody", "__mengyuBody",
-                    "__mengyuHeaders", "__mengyuReqHeaders"] {
+                    "__mengyuHeaders", "__mengyuReqHeaders", "__mengyuURL",
+                    "__mengyuMethod", "__mengyuReqMethod", "__mengyuStatus",
+                    "__mengyuScriptName", "__mengyuScriptType", "__mengyuBytesFromBase64"] {
             context.setObject(nil, forKeyedSubscript: key as NSString)
         }
     }
 
-    /// Data 直达 JS Uint8Array（TypedArray C 接口），省掉 base64 与逐字节解码拷贝。
+    /// Data 直达 JS Uint8Array（TypedArray C 接口），空数据直接建 0 字节视图不走 malloc。
     private static func uint8ArrayValue(
         _ data: Data, context: JSContext
     ) -> JSValue? {
+        guard let ctxRef = context.jsGlobalContextRef else { return nil }
         let count = data.count
-        guard let buffer = malloc(max(count, 1)) else { return nil }
-        if count > 0 {
-            data.copyBytes(
-                to: buffer.assumingMemoryBound(to: UInt8.self), count: count)
+        if count == 0 {
+            var exception: JSValueRef?
+            guard let emptyObj = JSObjectMakeTypedArray(
+                ctxRef, kJSTypedArrayTypeUint8Array, 0, &exception),
+                  exception == nil else { return nil }
+            return JSValue(jsValueRef: emptyObj, in: context)
         }
+        guard let buffer = malloc(count) else { return nil }
+        data.copyBytes(
+            to: buffer.assumingMemoryBound(to: UInt8.self), count: count)
         var exception: JSValueRef?
         let object = JSObjectMakeTypedArrayWithBytesNoCopy(
-            context.jsGlobalContextRef,
+            ctxRef,
             kJSTypedArrayTypeUint8Array,
             buffer, count,
             { pointer, _ in free(pointer) },
             nil, &exception)
-        guard let object else {
+        guard let object, exception == nil else {
             free(buffer)
             return nil
         }
@@ -1893,20 +2182,14 @@ enum ScriptRunner {
         status: Int,
         headers: [(name: String, value: String)], body: String
     ) -> ResponseOutcome? {
-        executionLock.lock()
-        defer { executionLock.unlock() }
-        return autoreleasepool {
-            guard script.code.count <= 2_000_000,
-                  let context = JSContext() else { return nil }
+        guard script.code.count <= 2_000_000 else { return nil }
+        return withManagedContext(scriptName: script.name) { context in
             installEnvironment(context: context, scriptName: script.name, scriptType: script.type)
             var doneCalled = false
             var doneValue: JSValue?
             var cachedBase64: String?
             var b64Accessed = false
-            defer {
-                doneValue = nil
-                cleanupContext(context)
-            }
+            defer { doneValue = nil }
             let done: @convention(block) (JSValue?) -> Void = { value in
                 doneCalled = true
                 doneValue = value
@@ -1962,20 +2245,14 @@ enum ScriptRunner {
         status: Int,
         headers: [(name: String, value: String)], body: Data
     ) -> ResponseOutcome? {
-        executionLock.lock()
-        defer { executionLock.unlock() }
-        return autoreleasepool {
-            guard script.code.count <= 2_000_000,
-                  let context = JSContext() else { return nil }
+        guard script.code.count <= 2_000_000 else { return nil }
+        return withManagedContext(scriptName: script.name) { context in
             installEnvironment(context: context, scriptName: script.name, scriptType: script.type)
             var doneCalled = false
             var doneValue: JSValue?
             var cachedBase64: String?
             var b64Accessed = false
-            defer {
-                doneValue = nil
-                cleanupContext(context)
-            }
+            defer { doneValue = nil }
             let done: @convention(block) (JSValue?) -> Void = { value in
                 doneCalled = true
                 doneValue = value
@@ -2036,20 +2313,14 @@ enum ScriptRunner {
         script: ModuleScript, url: String, method: String,
         headers: [(name: String, value: String)], body: Data
     ) -> (url: String, headers: [(name: String, value: String)], body: Data)? {
-        executionLock.lock()
-        defer { executionLock.unlock() }
-        return autoreleasepool {
-            guard script.code.count <= 2_000_000,
-                  let context = JSContext() else { return nil }
+        guard script.code.count <= 2_000_000 else { return nil }
+        return withManagedContext(scriptName: script.name) { context in
             installEnvironment(context: context, scriptName: script.name, scriptType: script.type)
             var doneCalled = false
             var doneValue: JSValue?
             var cachedBase64: String?
             var b64Accessed = false
-            defer {
-                doneValue = nil
-                cleanupContext(context)
-            }
+            defer { doneValue = nil }
             let done: @convention(block) (JSValue?) -> Void = { value in
                 doneCalled = true
                 doneValue = value
@@ -2127,3 +2398,4 @@ enum ScriptRunner {
         }
     }
 }
+
