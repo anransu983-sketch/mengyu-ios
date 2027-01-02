@@ -386,6 +386,17 @@ final class MITMProxy: @unchecked Sendable {
             for script in module.scripts
             where script.kind == "request" && !script.code.isEmpty
                 && ModuleEngine.regexMatches(script.pattern, currentURL) {
+                // 请求体若是 gzip，脚本解 protobuf 会失败（首字节 0x1f = wire type 7）
+                if headers.contains(where: {
+                    $0.name.lowercased() == "content-encoding"
+                        && $0.value.lowercased() == "gzip" }) {
+                    if let plain = Self.gunzip(body) {
+                        body = plain
+                        headers.removeAll { $0.name.lowercased() == "content-encoding" }
+                    } else {
+                        TunnelLog.log("[mitm] 请求体 gzip 解压失败 \(body.count)B")
+                    }
+                }
                 if let result = ScriptRunner.runRequest(
                     script: script, url: currentURL, method: method,
                     headers: headers, body: body) {
@@ -400,6 +411,26 @@ final class MITMProxy: @unchecked Sendable {
         }
         newURL?.pointee = currentURL
         return applied
+    }
+
+    /// 去掉 gzip 头尾后按 raw deflate 解压（不支持多成员）。
+    private static func gunzip(_ data: Data) -> Data? {
+        let b = [UInt8](data)
+        guard b.count > 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { return nil }
+        let flags = b[3]
+        var i = 10
+        if flags & 0x04 != 0 {
+            guard i + 2 <= b.count else { return nil }
+            i += 2 + Int(b[i]) + Int(b[i + 1]) * 256
+        }
+        for bit in [UInt8(0x08), 0x10] where flags & bit != 0 {
+            while i < b.count && b[i] != 0 { i += 1 }
+            i += 1
+        }
+        if flags & 0x02 != 0 { i += 2 }
+        guard i < b.count - 8 else { return nil }
+        let deflate = Data(b[i..<(b.count - 8)]) as NSData
+        return (try? deflate.decompressed(using: .zlib)) as Data?
     }
 
     private func rewriteResponse(
@@ -1340,18 +1371,21 @@ enum ScriptRunner {
     /// $done 的 body 兼容四种写法：bodyBase64 字符串、body 字符串、
     /// body Uint8Array/ArrayBuffer（Surge binary-body-mode 标准）、body 数组。
     private static func doneBodyData(
-        _ value: JSValue?, context: JSContext
+        _ value: JSValue?, context: JSContext,
+        originalBase64: String, textInput: Bool
     ) -> Data? {
         guard let value, value.isObject else { return nil }
         if let b64 = value.objectForKeyedSubscript("bodyBase64"),
            b64.isString, let text = b64.toString(),
+           // $done($response) 会带回原始 bodyBase64，只有被脚本改过才采用
+           text != originalBase64,
            let decoded = Data(base64Encoded: text) {
             return decoded
         }
         guard let body = value.objectForKeyedSubscript("body"),
               !body.isUndefined, !body.isNull else { return nil }
         if body.isString, let text = body.toString() {
-            return dataFromJSString(text)
+            return textInput ? Data(text.utf8) : dataFromJSString(text)
         }
         context.setObject(body,
                           forKeyedSubscript: "__mengyuDoneBody" as NSString)
@@ -1410,6 +1444,9 @@ enum ScriptRunner {
         installEnvironment(context: context, scriptName: script.name)
         var doneCalled = false
         var doneValue: JSValue?
+        // JSValue 强引用 JSContext，而 context 又持有下面的 $done 闭包：
+        // 不清空就成环，每次执行都泄漏整个 JSContext（含脚本）。
+        defer { doneValue = nil }
         let done: @convention(block) (JSValue?) -> Void = { value in
             doneCalled = true
             doneValue = value
@@ -1434,7 +1471,10 @@ enum ScriptRunner {
         """)
         context.evaluateScript(script.code)
         guard doneCalled else { return nil }
-        guard let data = doneBodyData(doneValue, context: context) else {
+        guard let data = doneBodyData(
+            doneValue, context: context,
+            originalBase64: Data(body.utf8).base64EncodedString(),
+            textInput: true) else {
             return body
         }
         return String(data: data, encoding: .utf8) ?? body
@@ -1454,6 +1494,9 @@ enum ScriptRunner {
         installEnvironment(context: context, scriptName: script.name)
         var doneCalled = false
         var doneValue: JSValue?
+        // JSValue 强引用 JSContext，而 context 又持有下面的 $done 闭包：
+        // 不清空就成环，每次执行都泄漏整个 JSContext（含脚本）。
+        defer { doneValue = nil }
         let done: @convention(block) (JSValue?) -> Void = { value in
             doneCalled = true
             doneValue = value
@@ -1478,7 +1521,10 @@ enum ScriptRunner {
         """)
         context.evaluateScript(script.code)
         guard doneCalled else { return nil }
-        return doneBodyData(doneValue, context: context) ?? body
+        return doneBodyData(
+            doneValue, context: context,
+            originalBase64: body.base64EncodedString(),
+            textInput: false) ?? body
     }
 
     /// http-request 脚本：$request{url,method,headers,body,bodyBase64} 进，
@@ -1494,6 +1540,9 @@ enum ScriptRunner {
         installEnvironment(context: context, scriptName: script.name)
         var doneCalled = false
         var doneValue: JSValue?
+        // JSValue 强引用 JSContext，而 context 又持有下面的 $done 闭包：
+        // 不清空就成环，每次执行都泄漏整个 JSContext（含脚本）。
+        defer { doneValue = nil }
         let done: @convention(block) (JSValue?) -> Void = { value in
             doneCalled = true
             doneValue = value
@@ -1508,7 +1557,9 @@ enum ScriptRunner {
                           forKeyedSubscript: "__mengyuHeaders" as NSString)
         context.setObject(body.base64EncodedString(),
                           forKeyedSubscript: "__mengyuBodyBase64" as NSString)
-        if let text = String(data: body, encoding: .utf8) {
+        let textBody = script.binaryBody
+            ? nil : String(data: body, encoding: .utf8)
+        if let text = textBody {
             context.setObject(text,
                               forKeyedSubscript: "__mengyuBody" as NSString)
         }
@@ -1539,7 +1590,10 @@ enum ScriptRunner {
                     (name: $0.key, value: String(describing: $0.value))
                 }
             }
-            if let data = doneBodyData(value, context: context) {
+            if let data = doneBodyData(
+                value, context: context,
+                originalBase64: body.base64EncodedString(),
+                textInput: textBody != nil) {
                 resultBody = data
             }
         }
