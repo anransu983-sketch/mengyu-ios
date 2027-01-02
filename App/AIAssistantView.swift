@@ -1114,12 +1114,31 @@ struct AIAssistantView: View {
         }
     }
 
+    /// 工具结果回喂模型时封顶：日志/抓包整份塞历史是 token 爆炸主因。
+    /// 保留头尾（最新状态多在尾部），中间省略并明说省略了多少。
+    static func cappedToolResult(_ text: String, limit: Int = 12000) -> String {
+        guard text.count > limit else { return text }
+        let head = String(text.prefix(limit / 3))
+        let tail = String(text.suffix(limit * 2 / 3))
+        return head + "\n…（工具结果过长，中间省略 \(text.count - limit) 字；需要细节时带更窄的参数重查，如指定 source/关键词/条数）…\n" + tail
+    }
+
     static func friendlyNetworkError(_ error: Error) -> String {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .timedOut: return "请求超时（已自动重试）：多为接口出站路由慢或节点波动，可查日志 [AI请求] 的 host 与耗时。"
             case .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet:
                 return "网络连接中断（已自动重试）：多为 VPN 切换或节点波动。"
+            default: break
+            }
+        }
+        if let apiError = error as? OpenAIClientError,
+           case .httpError(let code, _) = apiError {
+            switch code {
+            case 402: return "接口余额不足（HTTP 402）：先充值或换接口档案，任务进度已保存，充值后点「继续」续跑，不用重来。"
+            case 401, 403: return "接口鉴权失败（HTTP \(code)）：检查接口档案的 API Key 是否填对、是否过期。"
+            case 429: return "接口限流（HTTP 429）：等一会儿再点「继续」，或换模型/接口档案。"
+            case 400: return "接口拒绝请求（HTTP 400）：多为模型名或参数不兼容，检查模型名是否填对。"
             default: break
             }
         }
@@ -1223,9 +1242,20 @@ struct AIAssistantView: View {
             var turnUsage = OpenAITokenUsage.zero
             var turnHasUsage = false
             var collectedReasoning: [String] = []
+            // 同一工具+同一参数在本轮只真执行一次：重复调用直接回短提示，
+            // 不再把整份日志/抓包结果反复塞进历史烧 token（曾一轮 get_logs 连调 4 次）。
+            var executedCallKeys: Set<String> = []
+            var nudgedToWrapUp = false
 
             for _ in 0..<maxRounds {
                 if Task.isCancelled { return }
+                if stepCount >= AgentLoopPolicy.maxSteps { break }
+                if stepCount >= AgentLoopPolicy.targetSteps && !nudgedToWrapUp {
+                    nudgedToWrapUp = true
+                    history.append(OpenAIChatMessage(
+                        role: .system,
+                        content: "已用 \(stepCount) 步，超过目标步数。立即收敛：不要再重复查已查过的信息，用已有证据完成剩余关键动作或直接给出结论与待验证项。"))
+                }
                 agentProgress = AgentLoopPolicy.progressText(
                     step: stepCount + 1, action: "思考并规划下一步",
                     skillName: activeSkillName)
@@ -1301,18 +1331,32 @@ struct AIAssistantView: View {
                             step: stepCount, action: "调用 \(call.name)",
                             skillName: activeSkillName)
                         let parsedArgs = call.parsedArguments()
+                        let callKey = call.name + "|" + call.argumentsJSON
                         let result: AgentToolCallResult
-                        if let extResult = await hub.callExternalMCPTool(
+                        if executedCallKeys.contains(callKey) {
+                            result = AgentToolCallResult(
+                                isError: false,
+                                text: "（重复调用已拦截：\(call.name) 同参数本轮已执行过，结果就在上文，不要再查。用已有证据继续下一步或下结论；若状态刚被写操作改变，先做写操作再查。）",
+                                permissionDenied: false)
+                        } else if let extResult = await hub.callExternalMCPTool(
                             qualifiedName: call.name,
                             arguments: parsedArgs
                         ) {
+                            executedCallKeys.insert(callKey)
                             result = extResult
                         } else {
+                            executedCallKeys.insert(callKey)
                             result = await registry.callTool(
                                 name: call.name,
                                 arguments: parsedArgs,
                                 caller: .aiAssistant
                             )
+                            // 写操作可能改变状态，之后允许重新查只读工具核对
+                            if result.proposalID != nil {
+                                executedCallKeys = executedCallKeys.filter {
+                                    $0.hasPrefix(call.name + "|")
+                                }
+                            }
                         }
                         let outcome: String
                         if result.proposalID != nil {
@@ -1353,7 +1397,7 @@ struct AIAssistantView: View {
                         )))
                         history.append(OpenAIChatMessage(
                             role: .tool,
-                            content: result.text,
+                            content: Self.cappedToolResult(result.text),
                             toolCallID: call.id,
                             toolName: call.name
                         ))
