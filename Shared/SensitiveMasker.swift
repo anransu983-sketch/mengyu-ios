@@ -4,7 +4,7 @@ import Foundation
 /// 默认遮蔽：订阅 URL 路径与查询令牌、节点链接凭据、YAML/日志中的密码/UUID/密钥/Bearer 令牌。
 enum SensitiveMasker {
     private static let keyValueRegex: NSRegularExpression? = {
-        let pattern = #"(?i)(\b(?:password|passwd|pwd|uuid|secret|token|api[_-]?key|private[_-]?key|obfs-password|auth|psk|authorization)\b\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;]+)"#
+        let pattern = #"(?i)(\b(?:password|passwd|pwd|uuid|secret|token|api[_-]?key|private[_-]?key|obfs-password|via-password|via|auth|psk|authorization)\b\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;]+)"#
         return try? NSRegularExpression(pattern: pattern)
     }()
 
@@ -13,7 +13,7 @@ enum SensitiveMasker {
     }()
 
     private static let proxyURIRegex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: #"(?i)\b(ss|ssr|vmess|vless|trojan|hysteria2?|tuic|anytls|socks5?)://[^\s\"'<>]+"#)
+        try? NSRegularExpression(pattern: #"(?i)\b(ss|ssr|vmess|vless|trojan|hysteria2?|tuic|anytls|tsubasa|socks5?)://[^\s\"'<>]+"#)
     }()
 
     private static let httpURLRegex: NSRegularExpression? = {

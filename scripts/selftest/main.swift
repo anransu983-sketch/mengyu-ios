@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 // 解析自测：占位数据，无真实节点/凭据。
@@ -713,6 +715,86 @@ do {
     check("审计日志记录成功与拒绝",
           audit.list().contains { $0.toolName == "get_profiles_summary" && $0.outcome == .ok }
           && audit.list().contains { $0.toolName == "get_logs" && $0.outcome == .denied })
+
+    // 19b. MCP v2 增强：Transfer-Encoding: chunked、CORS、本地自检 v2、MCPClient Streamable HTTP 与兼容 SSE
+    func rawHTTP(_ payload: String) -> String {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return "" }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = mcpServer.boundPort.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+        let ok = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard ok else { return "" }
+        let bytes = Array(payload.utf8)
+        _ = bytes.withUnsafeBytes { send(fd, $0.baseAddress, bytes.count, 0) }
+        var resp = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            resp.append(buf, count: n)
+        }
+        return String(data: resp, encoding: .utf8) ?? ""
+    }
+
+    let pingBody = #"{"jsonrpc":"2.0","id":7,"method":"ping"}"#
+    let hexLen = String(pingBody.utf8.count, radix: 16)
+    let chunkedReq = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(mcpToken)\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n\(hexLen)\r\n\(pingBody)\r\n0\r\n\r\n"
+    let chunkedResp = rawHTTP(chunkedReq)
+    check("MCP支持Transfer-Encoding:chunked",
+          chunkedResp.contains("HTTP/1.1 200 OK") && chunkedResp.contains("\"id\":7")
+          && chunkedResp.contains("Access-Control-Allow-Origin: *"))
+
+    let clientSem = DispatchSemaphore(value: 0)
+    final class ClientCheckBox: @unchecked Sendable {
+        var httpCount = 0
+        var sseCount = 0
+        var callOK = false
+        var selfCheckCount = 0
+    }
+    let cbox = ClientCheckBox()
+    let boundPort = mcpServer.boundPort
+    Task {
+        cbox.selfCheckCount = (try? await MCPServer.runLocalSelfCheck(port: boundPort, token: mcpToken)) ?? 0
+        let httpTools = (try? await MCPClient.discoverTools(
+            urlString: "http://127.0.0.1:\(boundPort)/mcp",
+            transport: .streamableHTTP,
+            bearerToken: mcpToken,
+            serverID: "local",
+            serverName: "梦屿"
+        )) ?? []
+        cbox.httpCount = httpTools.count
+        let sseTools = (try? await MCPClient.discoverTools(
+            urlString: "http://127.0.0.1:\(boundPort)/sse",
+            transport: .sse,
+            bearerToken: mcpToken,
+            serverID: "local_sse",
+            serverName: "梦屿SSE"
+        )) ?? []
+        cbox.sseCount = sseTools.count
+        if let res = try? await MCPClient.callTool(
+            urlString: "http://127.0.0.1:\(boundPort)/mcp",
+            transport: .streamableHTTP,
+            bearerToken: mcpToken,
+            toolName: "get_tsubasa_status",
+            arguments: [:]
+        ) {
+            cbox.callOK = !res.isError && res.text.contains("\"count\"")
+        }
+        clientSem.signal()
+    }
+    _ = clientSem.wait(timeout: .now() + 10)
+    check("MCP本地自检v2通过", cbox.selfCheckCount > 0, "count=\(cbox.selfCheckCount)")
+    check("MCPClient Streamable HTTP发现工具", cbox.httpCount > 0, "httpCount=\(cbox.httpCount)")
+    check("MCPClient兼容SSE发现工具", cbox.sseCount == cbox.httpCount && cbox.sseCount > 0, "sseCount=\(cbox.sseCount)")
+    check("MCPClient调用get_tsubasa_status成功", cbox.callOK)
 }
 
 // 20. OpenAIClient：思考过程（reasoning_content / <think>）、Token 消耗与服务端额度解码
@@ -1311,6 +1393,139 @@ do {
     check("卡片顺序合并", StatsLogic.mergedCardOrder(
         saved: ["usage", "gone"], all: ["activity", "usage", "events"])
         == ["usage", "activity", "events"])
+}
+
+// 27. MCP 多客户端预设与多方式鉴权
+do {
+    let agyCfg = MCPClientPreset.antigravity.renderSnippet(
+        endpointURL: "http://127.0.0.1:3095/mcp", sseURL: "http://127.0.0.1:3095/sse",
+        token: "tok123", includeSecret: true)
+    check("反重力配置含serverUrl", agyCfg.contains("\"serverUrl\": \"http://127.0.0.1:3095/mcp\"") && agyCfg.contains("Bearer tok123"))
+    let gptCfg = MCPClientPreset.gpt.renderSnippet(
+        endpointURL: "http://127.0.0.1:3095/mcp", sseURL: "http://127.0.0.1:3095/sse",
+        token: "tok123", includeSecret: false)
+    check("GPT/Codex配置含TOML与脱敏占位", gptCfg.contains("[mcp_servers.mengyu]") && !gptCfg.contains("tok123"))
+    let claudeCfg = MCPClientPreset.claude.renderSnippet(
+        endpointURL: "http://127.0.0.1:3095/mcp", sseURL: "http://127.0.0.1:3095/sse",
+        token: "tok123", includeSecret: true)
+    check("Claude配置含type:http", claudeCfg.contains("\"type\": \"http\""))
+    let museCfg = MCPClientPreset.muse.renderSnippet(
+        endpointURL: "http://127.0.0.1:3095/mcp", sseURL: "http://127.0.0.1:3095/sse",
+        token: "tok123", includeSecret: true)
+    check("Muse配置含sseUrl", museCfg.contains("\"sseUrl\": \"http://127.0.0.1:3095/sse\""))
+
+    check("Bearer大小写不敏感", MCPAuthPolicy.isAuthorizedRequest(
+        peerIP: "127.0.0.1", headers: ["authorization": "bearer secret1"], queryParams: [:],
+        expectedToken: "secret1", tailnetTokenlessEnabled: false, bindScope: .loopbackOnly))
+    check("X-API-Key鉴权放行", MCPAuthPolicy.isAuthorizedRequest(
+        peerIP: "127.0.0.1", headers: ["x-api-key": "secret1"], queryParams: [:],
+        expectedToken: "secret1", tailnetTokenlessEnabled: false, bindScope: .loopbackOnly))
+    check("查询参数?token=鉴权放行", MCPAuthPolicy.isAuthorizedRequest(
+        peerIP: "127.0.0.1", headers: [:], queryParams: ["token": "secret1"],
+        expectedToken: "secret1", tailnetTokenlessEnabled: false, bindScope: .loopbackOnly))
+    check("协议版本协商回显", MCPServer.negotiateProtocolVersion("2024-11-05") == "2024-11-05"
+          && MCPServer.negotiateProtocolVersion("2025-06-18") == "2025-06-18"
+          && MCPServer.negotiateProtocolVersion("1999-01-01") == MCPServer.protocolVersion)
+}
+
+// 28. Tsubasa v2 协议支持：URI 解析、Argon2id RFC 9106 向量、YAML 旁路重写、线格式与握手加密
+do {
+    let rfcTag = TsubasaCrypto.argon2id(
+        password: Data(repeating: 0x01, count: 32),
+        salt: Data(repeating: 0x02, count: 16),
+        secret: Data(repeating: 0x03, count: 8),
+        associatedData: Data(repeating: 0x04, count: 12),
+        iterations: 3,
+        memoryKiB: 32,
+        parallelism: 4,
+        tagLength: 32
+    )
+    let rfcHex = rfcTag.map { String(format: "%02x", $0) }.joined()
+    check("Tsubasa Argon2id RFC9106官方向量精确匹配",
+          rfcHex == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+          "got=\(rfcHex)")
+
+    let sampleURI = "tsubasa://my%3Asecret%21pass@node.example.com:15300?obfs=tls&also=198.51.100.2:15301&ports=15300,15302#Tokyo%20Tsubasa"
+    let parsed = try! TsubasaURI.parse(sampleURI)
+    check("Tsubasa URI解析字段正确",
+          parsed.name == "Tokyo Tsubasa"
+          && parsed.server == "node.example.com"
+          && parsed.port == 15300
+          && parsed.password == "my:secret!pass"
+          && parsed.obfs && parsed.obfsPrefix == "tls"
+          && parsed.candidateEndpoints().count == 3)
+    let conflict = try? TsubasaURI.parse("tsubasa://pass@example.com:443?obfs=tls&look=quic&sni=www.example.org#Bad")
+    check("Tsubasa冲突参数(obfs+look)拦截", conflict == nil)
+    let norm = try! ConfigStore.normalize(sampleURI)
+    check("ConfigStore导入tsubasa://链接",
+          norm.nodeCount == 1 && norm.yaml.contains("type: tsubasa") && norm.yaml.contains("Tokyo Tsubasa"))
+
+    let maskedURI = SensitiveMasker.maskText("连接失败 \(sampleURI) via=relay_secret_123")
+    check("SensitiveMasker脱敏tsubasa链接与via",
+          !maskedURI.contains("my%3Asecret") && !maskedURI.contains("relay_secret_123") && maskedURI.contains("tsubasa://***"))
+
+    let mixedYAML = """
+    proxies:
+      - name: 'Tokyo Tsubasa'
+        type: tsubasa
+        server: node.example.com
+        port: 15300
+        password: 'demo-password'
+        obfs: true
+        obfs-prefix: tls
+        udp: true
+      - {name: 'Flow Tsubasa', type: tsubasa, server: 198.51.100.5, port: 15300, password: 'p2'}
+      - name: 'Normal SS'
+        type: ss
+        server: ss.example.com
+        port: 8388
+        cipher: aes-128-gcm
+        password: 'p3'
+    proxy-groups:
+      - name: 代理
+        type: select
+        proxies:
+          - 'Tokyo Tsubasa'
+          - 'Flow Tsubasa'
+          - 'Normal SS'
+    rules:
+      - MATCH,代理
+    """
+    let (rewritten, mappings) = TsubasaYAMLTools.rewriteForSidecar(yaml: mixedYAML, basePort: 3100)
+    check("Tsubasa YAML提取2节点并重写为旁路socks5",
+          mappings.count == 2
+          && mappings[0].localPort == 3100 && mappings[1].localPort == 3101
+          && !rewritten.contains("type: tsubasa")
+          && rewritten.contains("port: 3100")
+          && rewritten.contains("port: 3101")
+          && rewritten.contains("type: ss"))
+    let injectedTsubasa = ConfigInjector.inject(userYAML: mixedYAML, loopbackEnabled: true)
+    check("ConfigInjector自动重写Tsubasa节点供mihomo加载",
+          !injectedTsubasa.contains("type: tsubasa") && injectedTsubasa.contains("type: socks5"))
+
+    let encodedPkt = TsubasaWire.encodeDataPacket(pn: 42, back: 0, frames: [
+        TsubasaWire.StreamFrame(kind: TsubasaWire.frameOpen, id: 1, data: Data("example.com:443".utf8)),
+        TsubasaWire.StreamFrame(kind: TsubasaWire.frameData, id: 1, offset: 0, data: Data("GET / HTTP/1.1".utf8), fin: true),
+    ])
+    let decodedPkt = TsubasaWire.parseStreamPacket(encodedPkt)
+    check("Tsubasa流包编解码往返",
+          decodedPkt?.pn == 42 && decodedPkt?.frames.count == 2
+          && decodedPkt?.frames[0].kind == TsubasaWire.frameOpen
+          && String(data: decodedPkt?.frames[0].data ?? Data(), encoding: .utf8) == "example.com:443"
+          && decodedPkt?.frames[1].fin == true)
+
+    let dummyPSK = Data(repeating: 0x5A, count: 32)
+    let tlsMask = TsubasaPacketMask(psk: dummyPSK, enabled: true, prefix: "tls")
+    let samplePlain = Data("tsubasa-v2-payload".utf8)
+    let wrapped = tlsMask.wrap(samplePlain)
+    check("Tsubasa obfs=tls 掩码加解密与伪TLS头",
+          wrapped.count == 17 + samplePlain.count
+          && wrapped[0] == 0x17 && wrapped[1] == 0x03 && wrapped[2] == 0x03
+          && tlsMask.unwrap(wrapped) == samplePlain)
+
+    let clientEph = Curve25519.KeyAgreement.PrivateKey()
+    let initPkt = try! TsubasaSessionKeys.makeInitPacket(psk: dummyPSK, ephemeralKey: clientEph)
+    check("Tsubasa v2握手Init包长度合法", (128...280).contains(initPkt.count))
 }
 
 if failures > 0 {

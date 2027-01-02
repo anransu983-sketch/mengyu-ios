@@ -483,6 +483,14 @@ final class AgentToolRegistry: @unchecked Sendable {
             isWrite: false,
             inputSchemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回样本条数，默认 30，上限 100；同类失败做去重汇总计数，样本保留原文"}},"additionalProperties":false}"#
         ),
+        AgentToolDefinition(
+            name: "get_tsubasa_status",
+            title: "获取 Tsubasa 协议节点状态",
+            description: "列出当前启用配置中的所有 Tsubasa 协议节点、传输参数（transport/obfs/look/also/ports/via，密码已脱敏）及旁路 SOCKS5 监听端口分配情况。",
+            scope: .status,
+            isWrite: false,
+            inputSchemaJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#
+        ),
 
         // --- 受控写提案工具（5 个：全部必须经预览 + 用户手动确认才生效，绝不静默直写） ---
         AgentToolDefinition(
@@ -1535,6 +1543,36 @@ final class AgentToolRegistry: @unchecked Sendable {
         case "list_modules":
             let items = await dataSource.moduleSummaries()
             return ["count": items.count, "modules": items]
+
+        case "get_tsubasa_status":
+            guard let active = await dataSource.activeProfileDetail() else {
+                return ["count": 0, "nodes": [], "hint": "当前没有启用的配置档案"]
+            }
+            let (_, mappings) = TsubasaYAMLTools.rewriteForSidecar(
+                yaml: active.yaml,
+                basePort: SharedState.tsubasaBasePort
+            )
+            let rows: [[String: Any]] = mappings.map { item in
+                [
+                    "name": item.node.name,
+                    "server": item.node.server,
+                    "port": item.node.port,
+                    "sidecarAddress": "127.0.0.1:\(item.localPort)",
+                    "transport": item.node.transport,
+                    "obfs": item.node.obfs,
+                    "obfsPrefix": item.node.obfsPrefix,
+                    "look": item.node.look,
+                    "sni": item.node.lookName,
+                    "hasViaRelay": !item.node.via.isEmpty,
+                    "summary": item.node.summaryDescription(),
+                ]
+            }
+            return [
+                "profileName": active.name,
+                "count": rows.count,
+                "basePort": Int(SharedState.tsubasaBasePort),
+                "nodes": rows,
+            ]
 
         case "get_mitm_capture":
             let limit = clampInt(arguments["limit"], defaultValue: 30, min: 1, max: 100)

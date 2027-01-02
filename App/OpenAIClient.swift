@@ -9,7 +9,9 @@ struct AIProviderPreset: Identifiable, Sendable {
 
     static let all: [AIProviderPreset] = [
         AIProviderPreset(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", defaultModel: "deepseek-chat"),
-        AIProviderPreset(name: "OpenAI", baseURL: "https://api.openai.com/v1", defaultModel: "gpt-4o-mini"),
+        AIProviderPreset(name: "OpenAI / GPT", baseURL: "https://api.openai.com/v1", defaultModel: "gpt-4o-mini"),
+        AIProviderPreset(name: "Claude (兼容接口)", baseURL: "https://api.anthropic.com/v1", defaultModel: "claude-sonnet-4-20250514"),
+        AIProviderPreset(name: "Gemini (OpenAI 兼容)", baseURL: "https://generativelanguage.googleapis.com/v1beta/openai", defaultModel: "gemini-2.5-flash"),
         AIProviderPreset(name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", defaultModel: "openai/gpt-4o-mini"),
         AIProviderPreset(name: "硅基流动", baseURL: "https://api.siliconflow.cn/v1", defaultModel: "Qwen/Qwen2.5-72B-Instruct"),
         AIProviderPreset(name: "智谱 GLM", baseURL: "https://open.bigmodel.cn/api/paas/v4", defaultModel: "glm-4-flash"),
@@ -289,11 +291,12 @@ enum OpenAIClient {
         // 自动重试本步（最多 2 次），上下文不截断（用户明确不要限额），靠流式+连接复用降断线，
         // 不把断线当一轮结束。
         var lastError: Error?
+        var includeStreamOptions = true
         for attempt in 0..<3 {
             let attemptMessages = effectiveMessages
             let bodyData = try buildChatRequestBody(
                 model: cleanModel, messages: attemptMessages, tools: tools,
-                temperature: temperature, stream: true)
+                temperature: temperature, stream: true, includeStreamOptions: includeStreamOptions)
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = attempt == 0 ? 180 : 120
@@ -307,16 +310,40 @@ enum OpenAIClient {
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     var data = Data()
                     for try await byte in bytes { data.append(byte); if data.count > 65536 { break } }
-                    throw OpenAIClientError.httpError(http.statusCode, extractAPIError(data))
+                    let detail = extractAPIError(data)
+                    if http.statusCode == 400 && includeStreamOptions && attempt < 2
+                        && (detail.lowercased().contains("stream_options") || detail.lowercased().contains("unknown") || detail.lowercased().contains("unsupported")) {
+                        includeStreamOptions = false
+                        AppLog.log("[AI请求] host=\(url.host ?? "?") 不支持 stream_options，降级重试")
+                        continue
+                    }
+                    throw OpenAIClientError.httpError(http.statusCode, detail)
+                }
+                let contentType = (response as? HTTPURLResponse)?
+                    .value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                if contentType.contains("application/json") && !contentType.contains("text/event-stream") {
+                    var data = Data()
+                    for try await byte in bytes { data.append(byte) }
+                    let reply = try decodeChatReply(data)
+                    AppLog.log("[AI请求] host=\(url.host ?? "?") attempt=\(attempt) body=\(bodyData.count)B "
+                        + "耗时=\(Int(Date().timeIntervalSince(started)))s 流式=否(JSON兜底) 绕系统代理=\(bypassSystemProxy)")
+                    return reply
                 }
                 var acc = StreamAccumulator()
+                var rawLines: [String] = []
                 for try await line in bytes.lines {
+                    if rawLines.count < 64 { rawLines.append(line) }
                     acc.feed(line)
                 }
                 let reply = acc.reply()
                 AppLog.log("[AI请求] host=\(url.host ?? "?") attempt=\(attempt) body=\(bodyData.count)B "
                     + "耗时=\(Int(Date().timeIntervalSince(started)))s 流式=是 绕系统代理=\(bypassSystemProxy)")
                 if reply.content.isEmpty && reply.toolCalls.isEmpty && reply.reasoning.isEmpty {
+                    let joined = rawLines.joined(separator: "\n")
+                    if let fallbackData = joined.data(using: .utf8),
+                       let decoded = try? decodeChatReply(fallbackData) {
+                        return decoded
+                    }
                     throw OpenAIClientError.invalidResponse("流式响应为空")
                 }
                 return reply
@@ -412,7 +439,8 @@ enum OpenAIClient {
         messages: [OpenAIChatMessage],
         tools: [[String: Any]],
         temperature: Double = 0.3,
-        stream: Bool = false
+        stream: Bool = false,
+        includeStreamOptions: Bool = true
     ) throws -> Data {
         var payload: [String: Any] = [
             "model": model,
@@ -421,7 +449,9 @@ enum OpenAIClient {
         ]
         if stream {
             payload["stream"] = true
-            payload["stream_options"] = ["include_usage": true]
+            if includeStreamOptions {
+                payload["stream_options"] = ["include_usage": true]
+            }
         }
         if !tools.isEmpty {
             payload["tools"] = tools

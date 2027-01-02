@@ -959,6 +959,7 @@ enum NodeLinkConverter {
         case "hysteria", "hy": return try convertHysteria(link, fallbackName: fallbackName)
         case "tuic": return try convertTUIC(link, fallbackName: fallbackName)
         case "anytls": return try convertAnyTLS(link, fallbackName: fallbackName)
+        case "tsubasa": return try convertTsubasa(link, fallbackName: fallbackName)
         case "socks5", "socks": return try convertSocks(link, fallbackName: fallbackName)
         case "http", "https": return try convertHTTPProxy(link, fallbackName: fallbackName)
         default: throw ConfigStore.ImportError.unsupportedLink(scheme)
@@ -1237,6 +1238,15 @@ enum NodeLinkConverter {
         if let fp = query["fp"], !fp.isEmpty { fields.append(("client-fingerprint", fp)) }
         if let alpn = alpnField(query["alpn"]) { fields.append(alpn) }
         return (name, proxyYAML(name: name, fields: fields))
+    }
+
+    private static func convertTsubasa(_ link: String, fallbackName: String) throws -> (String, String) {
+        do {
+            let node = try TsubasaURI.parse(link, fallbackName: fallbackName)
+            return (node.name, node.toClashYAML())
+        } catch {
+            throw ConfigStore.ImportError.unrecognized
+        }
     }
 
     private static func convertSocks(_ link: String, fallbackName: String) throws -> (String, String) {

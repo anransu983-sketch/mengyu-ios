@@ -319,7 +319,11 @@ struct ProxiesView: View {
             NodeDetailSheet(
                 groupName: selection.groupName,
                 nodeName: selection.nodeName,
-                protocolName: snapshot.nodesByName[selection.nodeName]?.type ?? "节点",
+                protocolName: Self.resolvedProtocolName(
+                    nodeName: selection.nodeName,
+                    fallback: snapshot.nodesByName[selection.nodeName]?.type ?? "节点",
+                    activeYAML: store.activeProfile.map { store.yamlText(for: $0) }
+                ),
                 isSelected: snapshot.groups.first(where: { $0.name == selection.groupName })?.now == selection.nodeName,
                 isSelectable: snapshot.groups.first(where: { $0.name == selection.groupName })?.isSelectable ?? false,
                 delay: delayForNode(selection.nodeName),
@@ -766,6 +770,17 @@ struct ProxiesView: View {
         testAllMessage = "测速完成：\(groups.count) 个策略组"
         try? await Task.sleep(nanoseconds: 3_000_000_000)
         if !testingAll { testAllMessage = nil }
+    }
+    private static func resolvedProtocolName(
+        nodeName: String,
+        fallback: String,
+        activeYAML: String?
+    ) -> String {
+        if let yaml = activeYAML,
+           TsubasaYAMLTools.extractNodes(from: yaml).contains(where: { $0.name == nodeName }) {
+            return "Tsubasa (旁路 SOCKS5)"
+        }
+        return fallback
     }
 }
 

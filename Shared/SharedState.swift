@@ -89,6 +89,7 @@ enum SharedState {
     static let ipcPort: UInt16 = 3091
     static let controllerPort: UInt16 = 3092
     static let mitmPort: UInt16 = 3099
+    static let tsubasaBasePort: UInt16 = 3100
     static let loopbackAddress = "10.7.0.1"
 
     // MARK: - 运行状态（扩展写，主 App 与小组件读）

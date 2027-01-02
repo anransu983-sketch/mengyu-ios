@@ -257,6 +257,14 @@ final class TunnelManager: ObservableObject {
             ModuleStore.shared.notePayloadActiveInConnection(false)
             AppLog.log("[连接] MITM 改包未启用：\(reason)")
         }
+        // Tsubasa 协议 PSK 在主 App 预派生（Argon2id 需 64 MiB，避免扩展 50 MiB jetsam 杀进程）
+        let tsubasaNodes = await Task.detached(priority: .userInitiated) {
+            TsubasaPayloadCodec.buildPayload(from: configYAML, basePort: SharedState.tsubasaBasePort)
+        }.value
+        if !tsubasaNodes.isEmpty, let encodedTsubasa = TsubasaPayloadCodec.encode(tsubasaNodes) {
+            providerConfig["tsubasaPayload"] = encodedTsubasa
+            AppLog.log("[连接] Tsubasa 旁路已准备 \(tsubasaNodes.count) 个节点（PSK 已在主 App 预派生，端口 \(SharedState.tsubasaBasePort)+）")
+        }
         proto.providerConfiguration = providerConfig
         manager.protocolConfiguration = proto
         manager.localizedDescription = "梦屿"

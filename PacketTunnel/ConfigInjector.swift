@@ -43,6 +43,11 @@ enum ConfigInjector {
     ) -> String {
         var body = stripTopLevelKeys(userYAML, keys: overriddenKeys)
         body = stripUnavailableGeoReferences(body, geodata: geodata)
+        let tsubasaRewrite = TsubasaYAMLTools.rewriteForSidecar(
+            yaml: body,
+            basePort: SharedState.tsubasaBasePort
+        )
+        body = tsubasaRewrite.rewrittenYAML
         var header = """
         port: \(SharedState.httpPort)
         socks-port: \(SharedState.socksPort)

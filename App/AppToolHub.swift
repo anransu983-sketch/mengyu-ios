@@ -400,6 +400,7 @@ final class AppToolHub: ObservableObject {
     private static let tailnetTokenlessKey = "mengyu.mcp.tailnetTokenless.v1"
     private static let lastRemoteAtKey = "mengyu.mcp.lastRemoteAt.v1"
     private static let lastRemoteSourceKey = "mengyu.mcp.lastRemoteSource.v1"
+    private static let externalServersKey = "mengyu.mcp.externalServers.v1"
     private static let tokenAccount = "mcp.bearer.token"
 
     @Published var policy: ToolAccessPolicy {
@@ -439,6 +440,7 @@ final class AppToolHub: ObservableObject {
     @Published private(set) var activityEntries: [ToolActivityEntry] = []
     @Published private(set) var proposals: [WriteProposal] = []
     @Published private(set) var snapshots: [ConfigSnapshotMeta] = []
+    @Published private(set) var externalMCPServers: [ExternalMCPServerConfig] = []
     @Published var presentingProposal: WriteProposal?
     @Published var latestNotice: ChangeNotice?
     @Published private(set) var tokenMaskDisplay: String = ""
@@ -527,6 +529,7 @@ final class AppToolHub: ObservableObject {
             }
         }
         refreshDetectedAddresses()
+        loadExternalMCPServers()
     }
 
     func attach(tunnel: TunnelManager, store: ConfigStore) {
@@ -622,7 +625,9 @@ final class AppToolHub: ObservableObject {
     }
 
     var aiEnabledToolCount: Int {
-        AgentToolRegistry.allDefinitions.filter { policy.allows($0.scope, caller: .aiAssistant) }.count
+        let localCount = AgentToolRegistry.allDefinitions.filter { policy.allows($0.scope, caller: .aiAssistant) }.count
+        let extCount = externalMCPServers.filter(\.enabled).reduce(0) { $0 + $1.cachedTools.count }
+        return localCount + extCount
     }
 
     var enabledWriteToolCount: Int {
@@ -786,22 +791,201 @@ final class AppToolHub: ObservableObject {
         return "http://127.0.0.1:\(p)/mcp"
     }
 
-    func clientConfigSnippet(includeSecret: Bool) -> String {
-        let url = primaryEndpointURL()
-        let bearer = includeSecret ? tokenBox.get() : "<替换为梦屿MCP令牌>"
-        return """
-        {
-          "mcpServers": {
-            "mengyu": {
-              "type": "http",
-              "url": "\(url)",
-              "headers": {
-                "Authorization": "Bearer \(bearer)"
-              }
-            }
-          }
+    func primarySSEEndpointURL() -> String {
+        let p = activePort > 0 ? activePort : port
+        if bindScope == .lanAndTailscale, let best = detectedAddresses.first {
+            return "http://\(best.ip):\(p)/sse"
         }
-        """
+        return "http://127.0.0.1:\(p)/sse"
+    }
+
+    func clientConfigSnippet(preset: MCPClientPreset = .claude, includeSecret: Bool) -> String {
+        preset.renderSnippet(
+            endpointURL: primaryEndpointURL(),
+            sseURL: primarySSEEndpointURL(),
+            token: tokenBox.get(),
+            includeSecret: includeSecret
+        )
+    }
+
+    func clientCLICommand(preset: MCPClientPreset, includeSecret: Bool) -> String? {
+        preset.cliCommandHint(
+            endpointURL: primaryEndpointURL(),
+            token: tokenBox.get(),
+            includeSecret: includeSecret
+        )
+    }
+
+    // MARK: - 外部 MCP 服务端管理（供梦屿内置 AI 助手调用）
+
+    private static func externalTokenAccount(for serverID: String) -> String {
+        "mcp.external.token.\(serverID)"
+    }
+
+    func externalMCPToken(for serverID: String) -> String {
+        KeychainStore.read(account: Self.externalTokenAccount(for: serverID)) ?? ""
+    }
+
+    func hasExternalMCPToken(for serverID: String) -> Bool {
+        !externalMCPToken(for: serverID).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func saveExternalMCPServer(
+        id: String? = nil,
+        name: String,
+        url: String,
+        transport: ExternalMCPTransport,
+        bearerToken: String?,
+        clearToken: Bool = false,
+        enabled: Bool = true
+    ) -> ExternalMCPServerConfig {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existing = id.flatMap { target in externalMCPServers.first(where: { $0.id == target }) }
+        var config = existing ?? ExternalMCPServerConfig(
+            name: cleanName.isEmpty ? "外部 MCP" : cleanName,
+            url: cleanURL,
+            transport: transport,
+            enabled: enabled
+        )
+        config.name = cleanName.isEmpty ? "外部 MCP" : cleanName
+        config.url = cleanURL
+        config.transport = transport
+        config.enabled = enabled
+
+        if clearToken {
+            KeychainStore.delete(account: Self.externalTokenAccount(for: config.id))
+        } else if let bearerToken {
+            let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                KeychainStore.save(trimmed, account: Self.externalTokenAccount(for: config.id))
+            }
+        }
+
+        if let idx = externalMCPServers.firstIndex(where: { $0.id == config.id }) {
+            externalMCPServers[idx] = config
+        } else {
+            externalMCPServers.append(config)
+        }
+        saveExternalMCPServers()
+        return config
+    }
+
+    func setExternalMCPServerEnabled(id: String, enabled: Bool) {
+        guard let idx = externalMCPServers.firstIndex(where: { $0.id == id }) else { return }
+        externalMCPServers[idx].enabled = enabled
+        saveExternalMCPServers()
+    }
+
+    func deleteExternalMCPServer(id: String) {
+        KeychainStore.delete(account: Self.externalTokenAccount(for: id))
+        externalMCPServers.removeAll { $0.id == id }
+        saveExternalMCPServers()
+    }
+
+    func refreshExternalMCPServer(id: String) async {
+        guard let idx = externalMCPServers.firstIndex(where: { $0.id == id }) else { return }
+        let server = externalMCPServers[idx]
+        let token = externalMCPToken(for: id)
+        do {
+            let tools = try await MCPClient.discoverTools(
+                urlString: server.url,
+                transport: server.transport,
+                bearerToken: token.isEmpty ? nil : token,
+                serverID: server.id,
+                serverName: server.name
+            )
+            if let currentIdx = externalMCPServers.firstIndex(where: { $0.id == id }) {
+                externalMCPServers[currentIdx].cachedTools = tools
+                externalMCPServers[currentIdx].lastError = nil
+                externalMCPServers[currentIdx].lastCheckedAt = Date()
+                saveExternalMCPServers()
+            }
+            AppLog.log("[MCP客户端] 刷新「\(server.name)」成功，发现 \(tools.count) 个工具")
+        } catch {
+            if let currentIdx = externalMCPServers.firstIndex(where: { $0.id == id }) {
+                externalMCPServers[currentIdx].lastError = error.localizedDescription
+                externalMCPServers[currentIdx].lastCheckedAt = Date()
+                saveExternalMCPServers()
+            }
+            AppLog.log("[MCP客户端] 刷新「\(server.name)」失败：\(error.localizedDescription)")
+        }
+    }
+
+    func externalMCPToolDescriptorsForAI() -> [ExternalMCPToolDescriptor] {
+        externalMCPServers
+            .filter(\.enabled)
+            .flatMap(\.cachedTools)
+    }
+
+    func externalMCPOpenAITools() -> [[String: Any]] {
+        externalMCPToolDescriptorsForAI().map { $0.openAIDescriptor() }
+    }
+
+    func callExternalMCPTool(
+        qualifiedName: String,
+        arguments: [String: Any]
+    ) async -> AgentToolCallResult? {
+        let enabledServers = externalMCPServers.filter(\.enabled)
+        var matchedServer: ExternalMCPServerConfig?
+        var matchedTool: ExternalMCPToolDescriptor?
+        for srv in enabledServers {
+            if let tool = srv.cachedTools.first(where: { $0.qualifiedToolName == qualifiedName }) {
+                matchedServer = srv
+                matchedTool = tool
+                break
+            }
+        }
+        guard let server = matchedServer, let tool = matchedTool else { return nil }
+        let started = Date()
+        let token = externalMCPToken(for: server.id)
+        do {
+            let (rawText, isError) = try await MCPClient.callTool(
+                urlString: server.url,
+                transport: server.transport,
+                bearerToken: token.isEmpty ? nil : token,
+                toolName: tool.name,
+                arguments: arguments
+            )
+            let finalText = policy.maskSensitiveData ? SensitiveMasker.maskText(rawText) : rawText
+            let ms = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            activityLog.record(
+                caller: .aiAssistant,
+                toolName: qualifiedName,
+                arguments: arguments,
+                outcome: isError ? .error : .ok,
+                detail: "外部 MCP[\(server.name)] 返回 \(finalText.count) 字",
+                durationMs: ms
+            )
+            return AgentToolCallResult(isError: isError, text: finalText, permissionDenied: false)
+        } catch {
+            let ms = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            let msg = "外部 MCP[\(server.name)] 调用失败：\(error.localizedDescription)"
+            activityLog.record(
+                caller: .aiAssistant,
+                toolName: qualifiedName,
+                arguments: arguments,
+                outcome: .error,
+                detail: msg,
+                durationMs: ms
+            )
+            return AgentToolCallResult(isError: true, text: msg, permissionDenied: false)
+        }
+    }
+
+    private func loadExternalMCPServers() {
+        if let data = UserDefaults.standard.data(forKey: Self.externalServersKey),
+           let decoded = try? JSONDecoder().decode([ExternalMCPServerConfig].self, from: data) {
+            externalMCPServers = decoded
+        } else {
+            externalMCPServers = []
+        }
+    }
+
+    private func saveExternalMCPServers() {
+        if let data = try? JSONEncoder().encode(externalMCPServers) {
+            UserDefaults.standard.set(data, forKey: Self.externalServersKey)
+        }
     }
 
     private func savePolicy() {

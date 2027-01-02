@@ -22,6 +22,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var bridge: PacketFlowBridge?
     private var ipcServer: LocalIPCServer?
     private var mitmProxy: MITMProxy?
+    private var tsubasaManager: TsubasaSidecarManager?
     private var mitmEnabled = false
     private var mitmHostnames: [String] = []
     private let lock = NSLock()
@@ -40,7 +41,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration
         let configBytes = (providerConfig?["configYAML"] as? String)?.utf8.count ?? -1
-        let safeKeys = (providerConfig?.keys.sorted() ?? []).map { $0 == "ipcSecret" ? "ipcSecret(已脱敏)" : $0 }
+        let safeKeys = (providerConfig?.keys.sorted() ?? []).map { key -> String in
+            if key == "ipcSecret" { return "ipcSecret(已脱敏)" }
+            if key == "tsubasaPayload" { return "tsubasaPayload(已脱敏)" }
+            return key
+        }
         breadcrumb(
             "[tunnel] startTunnel 进入 bundle=\(Bundle.main.bundleIdentifier ?? "?") "
             + "providerConfiguration键=\(safeKeys) "
@@ -48,6 +53,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         startLocalIPCIfConfigured(providerConfig)
         startMITMIfConfigured(providerConfig)
+        startTsubasaSidecarsIfConfigured(providerConfig)
 
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -75,6 +81,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 + "\(error.localizedDescription)")
             SharedState.tunnelRunning = false
             stopLocalIPC()
+            stopTsubasaSidecars()
             throw error
         }
     }
@@ -82,6 +89,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason) async {
         breadcrumb("[tunnel] stopTunnel reason=\(reason.rawValue)")
         stopLocalIPC()
+        stopTsubasaSidecars()
         lock.withLock { mitmProxy }?.stop()
         lock.withLock { mitmProxy = nil }
         let (service, bridge) = lock.withLock { () -> (ClashBoxService?, PacketFlowBridge?) in
@@ -182,6 +190,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             mitmEnabled = false
             breadcrumb("[tunnel] MITM 改包代理启动失败，降级直连内核代理：\(error.localizedDescription)")
         }
+    }
+
+    private func startTsubasaSidecarsIfConfigured(_ providerConfig: [String: Any]?) {
+        stopTsubasaSidecars()
+        guard let payloadText = providerConfig?["tsubasaPayload"] as? String,
+              let nodes = TsubasaPayloadCodec.decode(payloadText),
+              !nodes.isEmpty else {
+            return
+        }
+        let manager = TsubasaSidecarManager()
+        let count = manager.start(nodes: nodes) { [weak self] line in
+            self?.breadcrumb(line)
+        }
+        lock.withLock { self.tsubasaManager = manager }
+        breadcrumb("[tunnel] Tsubasa 旁路已启动 \(count)/\(nodes.count) 个节点：\(manager.activeNodeSummary)")
+    }
+
+    private func stopTsubasaSidecars() {
+        let manager = lock.withLock { () -> TsubasaSidecarManager? in
+            let m = self.tsubasaManager
+            self.tsubasaManager = nil
+            return m
+        }
+        manager?.stop()
     }
 
     // MARK: - 内核启动

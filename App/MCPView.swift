@@ -13,6 +13,10 @@ struct MCPView: View {
     @State private var selfCheckIsError = false
     @State private var runningSelfCheck = false
     @State private var confirmingRotate = false
+    @State private var selectedPreset: MCPClientPreset = .antigravity
+    @State private var showingExternalMCPEditor = false
+    @State private var editingExternalServer: ExternalMCPServerConfig?
+    @State private var refreshingExternalID: String?
 
     private var readScopes: [ToolPermissionScope] {
         ToolPermissionScope.allCases.filter { !$0.isWriteScope }
@@ -174,9 +178,22 @@ struct MCPView: View {
                 Text("MCP 服务运行在梦屿主 App 内（不消耗 PacketTunnel 内存）；iOS 切后台后系统会挂起主 App，远程调试时请保持梦屿在前台。")
             }
 
-            Section("连接地址与客户端配置") {
-                LabeledContent("推荐端点", value: hub.primaryEndpointURL())
+            Section("连接地址与多客户端配置") {
+                LabeledContent("Streamable HTTP", value: hub.primaryEndpointURL())
                     .font(.caption.monospaced())
+                LabeledContent("兼容 SSE 端点", value: hub.primarySSEEndpointURL())
+                    .font(.caption.monospaced())
+
+                Picker("目标客户端", selection: $selectedPreset) {
+                    ForEach(MCPClientPreset.allCases) { preset in
+                        Text(preset.shortTitle).tag(preset)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(selectedPreset.configPathHint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
 
                 if hub.bindScope == .lanAndTailscale {
                     if hub.detectedAddresses.isEmpty {
@@ -212,17 +229,26 @@ struct MCPView: View {
                 }
 
                 Button {
-                    UIPasteboard.general.string = hub.clientConfigSnippet(includeSecret: true)
-                    showCopyToast("已复制含令牌的 MCP 配置 JSON（勿外泄）")
+                    UIPasteboard.general.string = hub.clientConfigSnippet(preset: selectedPreset, includeSecret: true)
+                    showCopyToast("已复制「\(selectedPreset.title)」含令牌配置（勿外泄）")
                 } label: {
-                    Label("复制 Claude Code / Codex / Antigravity 配置（含令牌）", systemImage: "doc.on.doc")
+                    Label("复制 \(selectedPreset.title) 配置（含令牌）", systemImage: "doc.on.doc")
                 }
 
                 Button {
-                    UIPasteboard.general.string = hub.clientConfigSnippet(includeSecret: false)
-                    showCopyToast("已复制脱敏模板 JSON")
+                    UIPasteboard.general.string = hub.clientConfigSnippet(preset: selectedPreset, includeSecret: false)
+                    showCopyToast("已复制「\(selectedPreset.title)」脱敏模板")
                 } label: {
-                    Label("复制脱敏配置模板", systemImage: "doc.on.doc.fill")
+                    Label("复制 \(selectedPreset.title) 脱敏模板", systemImage: "doc.on.doc.fill")
+                }
+
+                if let cliCmd = hub.clientCLICommand(preset: selectedPreset, includeSecret: true) {
+                    Button {
+                        UIPasteboard.general.string = cliCmd
+                        showCopyToast("已复制 \(selectedPreset.shortTitle) 终端接入命令")
+                    } label: {
+                        Label("复制 \(selectedPreset.shortTitle) CLI 接入命令", systemImage: "terminal")
+                    }
                 }
 
                 if let copyFeedback {
@@ -230,6 +256,85 @@ struct MCPView: View {
                         .font(.caption)
                         .foregroundStyle(.green)
                 }
+            }
+
+            Section {
+                if hub.externalMCPServers.isEmpty {
+                    Text("未挂载外部 MCP 服务（梦屿内置 AI 助手默认已拥有本地代理诊断与受控写工具；也可在此挂载外部 Streamable HTTP / SSE MCP 服务扩展能力）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(hub.externalMCPServers) { srv in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(srv.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(SensitiveMasker.maskURL(srv.url))
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { srv.enabled },
+                                    set: { hub.setExternalMCPServerEnabled(id: srv.id, enabled: $0) }
+                                ))
+                                .labelsHidden()
+                            }
+                            HStack(spacing: 8) {
+                                Text("\(srv.transport.title) · \(srv.cachedTools.count) 工具")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    Task {
+                                        refreshingExternalID = srv.id
+                                        await hub.refreshExternalMCPServer(id: srv.id)
+                                        refreshingExternalID = nil
+                                    }
+                                } label: {
+                                    if refreshingExternalID == srv.id {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Text("同步工具")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                Button("编辑") {
+                                    editingExternalServer = srv
+                                    showingExternalMCPEditor = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                Button(role: .destructive) {
+                                    hub.deleteExternalMCPServer(id: srv.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.mini)
+                            }
+                            if let err = srv.lastError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                Button {
+                    editingExternalServer = nil
+                    showingExternalMCPEditor = true
+                } label: {
+                    Label("添加外部 MCP 服务（供内置 AI 助手调用）", systemImage: "plus.circle")
+                }
+            } header: {
+                Text("内置 AI 助手外部 MCP（客户端）")
+            } footer: {
+                Text("支持标准 Streamable HTTP 与兼容 SSE 服务端；令牌存系统 Keychain，工具同步后自动注入内置 AI 助手。")
             }
 
             Section {
@@ -392,6 +497,9 @@ struct MCPView: View {
         .onDisappear {
             revealToken = false
         }
+        .sheet(isPresented: $showingExternalMCPEditor) {
+            ExternalMCPServerEditorSheet(hub: hub, editing: editingExternalServer)
+        }
         .confirmationDialog("重置 MCP 访问令牌？", isPresented: $confirmingRotate, titleVisibility: .visible) {
             Button("生成新令牌", role: .destructive) {
                 hub.rotateToken()
@@ -399,7 +507,7 @@ struct MCPView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("旧令牌会立即失效，已配置的 Claude Code / Codex / Antigravity 客户端需要更新令牌。")
+            Text("旧令牌会立即失效，已配置的反重力 / GPT / Claude / Muse 客户端需要更新令牌。")
         }
     }
 
@@ -475,3 +583,87 @@ struct MCPView: View {
         }
     }
 }
+
+private struct ExternalMCPServerEditorSheet: View {
+    @ObservedObject var hub: AppToolHub
+    let editing: ExternalMCPServerConfig?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var url = ""
+    @State private var transport: ExternalMCPTransport = .auto
+    @State private var bearerToken = ""
+    @State private var clearToken = false
+    @State private var saving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("服务端信息") {
+                    TextField("名称（如 家庭工具 / GitHub MCP）", text: $name)
+                    TextField("https://example.com/mcp 或 /sse", text: $url)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    Picker("传输协议", selection: $transport) {
+                        ForEach(ExternalMCPTransport.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                }
+                Section {
+                    SecureField(
+                        editing.map { hub.hasExternalMCPToken(for: $0.id) ? "已存 Keychain（留空保持不变）" : "可选 Bearer 令牌" } ?? "可选 Bearer 令牌",
+                        text: $bearerToken
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    if let editing, hub.hasExternalMCPToken(for: editing.id) {
+                        Toggle("清除已保存的令牌", isOn: $clearToken)
+                    }
+                } header: {
+                    Text("鉴权（Keychain 存储）")
+                } footer: {
+                    Text("保存后会自动发起一次 initialize + tools/list 发现工具并注入梦屿内置 AI 助手。")
+                }
+            }
+            .navigationTitle(editing == nil ? "添加外部 MCP" : "编辑外部 MCP")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "同步中…" : "保存并同步") {
+                        Task { await saveAndSync() }
+                    }
+                    .disabled(saving || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                if let editing {
+                    name = editing.name
+                    url = editing.url
+                    transport = editing.transport
+                }
+            }
+        }
+    }
+
+    private func saveAndSync() async {
+        saving = true
+        let saved = hub.saveExternalMCPServer(
+            id: editing?.id,
+            name: name,
+            url: url,
+            transport: transport,
+            bearerToken: bearerToken.isEmpty ? nil : bearerToken,
+            clearToken: clearToken,
+            enabled: editing?.enabled ?? true
+        )
+        await hub.refreshExternalMCPServer(id: saved.id)
+        saving = false
+        dismiss()
+    }
+}
+

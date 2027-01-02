@@ -688,7 +688,7 @@ struct ImportView: View {
                     } label: {
                         Label("选择配置文件", systemImage: "doc.badge.plus")
                     }
-                    Text("支持 Clash YAML、节点链接列表、base64 订阅文件（.yaml / .yml / .txt / .conf / .json，上限 10MB）。配置名取文件名并独立保存。")
+                    Text("支持 Clash YAML、节点链接列表（含 ss / vless / vmess / trojan / hy2 / tuic / anytls / tsubasa://）、base64 订阅文件（.yaml / .yml / .txt / .conf / .json，上限 10MB）。配置名取文件名并独立保存。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

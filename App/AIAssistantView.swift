@@ -1229,8 +1229,9 @@ struct AIAssistantView: View {
                 agentProgress = AgentLoopPolicy.progressText(
                     step: stepCount + 1, action: "思考并规划下一步",
                     skillName: activeSkillName)
-                let toolDefs = registry.availableDefinitions(caller: .aiAssistant)
+                let localToolDefs = registry.availableDefinitions(caller: .aiAssistant)
                     .map { $0.openAIDescriptor() }
+                let toolDefs = localToolDefs + hub.externalMCPOpenAITools()
                 do {
                     let reply = try await OpenAIClient.chatCompletion(
                         baseURL: baseURL,
@@ -1300,11 +1301,19 @@ struct AIAssistantView: View {
                             step: stepCount, action: "调用 \(call.name)",
                             skillName: activeSkillName)
                         let parsedArgs = call.parsedArguments()
-                        let result = await registry.callTool(
-                            name: call.name,
-                            arguments: parsedArgs,
-                            caller: .aiAssistant
-                        )
+                        let result: AgentToolCallResult
+                        if let extResult = await hub.callExternalMCPTool(
+                            qualifiedName: call.name,
+                            arguments: parsedArgs
+                        ) {
+                            result = extResult
+                        } else {
+                            result = await registry.callTool(
+                                name: call.name,
+                                arguments: parsedArgs,
+                                caller: .aiAssistant
+                            )
+                        }
                         let outcome: String
                         if result.proposalID != nil {
                             outcome = "待确认"

@@ -12,7 +12,7 @@ jobs:
 
       - name: 解析自测（占位数据）
         run: |
-          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift App/AppLog.swift App/ClashAPIClient.swift Shared/SensitiveMasker.swift App/ConfigYAMLTools.swift App/WriteProposalStore.swift App/AgentToolRegistry.swift App/MCPServer.swift App/OpenAIClient.swift App/AIMemoryStore.swift App/AgentSkillStore.swift App/AdTrafficAnalyzer.swift Shared/SharedState.swift Shared/ModuleEngine.swift Shared/ModulePayloadCodec.swift Shared/ConnectResponse.swift Shared/MITMResilience.swift Shared/ConfigInspect.swift Shared/StatsLogic.swift Shared/ProxyGroupEdit.swift PacketTunnel/ConfigInjector.swift PacketTunnel/LocalIPCServer.swift scripts/selftest/main.swift
+          swiftc -o /tmp/mengyu-selftest App/ConfigStore.swift App/AppLog.swift App/ClashAPIClient.swift Shared/SensitiveMasker.swift Shared/TsubasaSpec.swift App/ConfigYAMLTools.swift App/WriteProposalStore.swift App/AgentToolRegistry.swift App/MCPServer.swift App/MCPClient.swift App/OpenAIClient.swift App/AIMemoryStore.swift App/AgentSkillStore.swift App/AdTrafficAnalyzer.swift Shared/SharedState.swift Shared/ModuleEngine.swift Shared/ModulePayloadCodec.swift Shared/ConnectResponse.swift Shared/MITMResilience.swift Shared/ConfigInspect.swift Shared/StatsLogic.swift Shared/ProxyGroupEdit.swift PacketTunnel/ConfigInjector.swift PacketTunnel/LocalIPCServer.swift PacketTunnel/TsubasaClient.swift PacketTunnel/TsubasaSidecarProxy.swift scripts/selftest/main.swift
           /tmp/mengyu-selftest
 
       - name: 下载并校验 mihomo 内核 SDK
@@ -48,12 +48,12 @@ jobs:
           test -n "$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
-          zip -qry MengYu-0.7.3-unsigned.ipa Payload/MengYu.app/Info.plist Payload/MengYu.app/PkgInfo
-          zip -qry MengYu-0.7.3-unsigned.ipa Payload -x Payload/MengYu.app/Info.plist Payload/MengYu.app/PkgInfo
-          ls -lh MengYu-0.7.3-unsigned.ipa
-          unzip -l MengYu-0.7.3-unsigned.ipa | head -30
+          zip -qry MengYu-0.7.4-unsigned.ipa Payload/MengYu.app/Info.plist Payload/MengYu.app/PkgInfo
+          zip -qry MengYu-0.7.4-unsigned.ipa Payload -x Payload/MengYu.app/Info.plist Payload/MengYu.app/PkgInfo
+          ls -lh MengYu-0.7.4-unsigned.ipa
+          unzip -l MengYu-0.7.4-unsigned.ipa | head -30
 
       - uses: actions/upload-artifact@v4
         with:
           name: MengYu-unsigned-ipa
-          path: MengYu-0.7.3-unsigned.ipa
+          path: MengYu-0.7.4-unsigned.ipa
