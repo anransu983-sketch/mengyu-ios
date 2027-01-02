@@ -777,7 +777,7 @@ struct RulesView: View {
     @State private var loading = false
     @State private var errorMessage: String?
 
-    private var totalHitCount: Int { hitRules.reduce(0) { $0 + $1.hitCount } }
+    private var totalHitCount: Int { Int(hitRules.reduce(UInt64(0)) { $0 + $1.hitCount }) }
     private var hitFraction: Double {
         allRules.isEmpty ? 0 : Double(hitRules.count) / Double(max(allRules.count, 1))
     }
