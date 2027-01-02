@@ -408,7 +408,7 @@ struct GroupCardFace: View {
         }
         .padding(compact ? 8 : 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: 12))
+        .background { cardBackground.clipShape(RoundedRectangle(cornerRadius: 12)) }
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(expanded ? Color.accentColor : Color.secondary.opacity(0.18),

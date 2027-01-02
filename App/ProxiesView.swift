@@ -76,6 +76,34 @@ struct ProxiesView: View {
                         .disabled(testingAll || loading)
                     }
                     ToolbarItem(placement: .primaryAction) {
+                        proxyMenu
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            Task { await refreshAll() }
+                        } label: {
+                            if loading {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .disabled(loading)
+                    }
+                }
+            }
+            .task(id: tunnel.status) {
+                if tunnel.status == .connected {
+                    await refreshAll()
+                } else {
+                    snapshot = ProxiesSnapshot(groups: [], nodesByName: [:])
+                    errorMessage = nil
+                }
+            }
+        }
+    }
+
+    private var proxyMenu: some View {
                         Menu {
                             Menu {
                                 Picker("布局", selection: $cardStyle.viewMode) {
@@ -131,30 +159,46 @@ struct ProxiesView: View {
                         } label: {
                             Image(systemName: "ellipsis.circle")
                         }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            Task { await refreshAll() }
-                        } label: {
-                            if loading {
-                                ProgressView()
-                            } else {
-                                Image(systemName: "arrow.clockwise")
+
+    }
+
+    @ViewBuilder
+    private var groupsArea: some View {
+                // 策略组卡片双列（借鉴录屏）：组图标+组名+当前节点+延迟点，点卡展开
+                Section {
+                    if cardStyle.viewMode == .list {
+                        VStack(spacing: 8) {
+                            ForEach(filteredGroups) { group in
+                                groupCard(group)
                             }
                         }
-                        .disabled(loading)
+                    } else {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            spacing: 10
+                        ) {
+                            ForEach(filteredGroups) { group in
+                                groupCard(group)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+                if let savedMessage {
+                    Section {
+                        Label(savedMessage, systemImage: "checkmark.circle.fill")
+                            .font(.footnote).foregroundStyle(.green)
                     }
                 }
-            }
-            .task(id: tunnel.status) {
-                if tunnel.status == .connected {
-                    await refreshAll()
-                } else {
-                    snapshot = ProxiesSnapshot(groups: [], nodesByName: [:])
-                    errorMessage = nil
+                ForEach(filteredGroups.filter {
+                    expandedGroups.contains($0.name)
+                        || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+                }) { group in
+                    groupSection(group).mengyuEntrance()
                 }
-            }
-        }
     }
 
     private var disconnectedPlaceholder: some View {
@@ -217,41 +261,7 @@ struct ProxiesView: View {
                     }
                 }
             } else {
-                // 策略组卡片双列（借鉴录屏）：组图标+组名+当前节点+延迟点，点卡展开
-                Section {
-                    if cardStyle.viewMode == .list {
-                        VStack(spacing: 8) {
-                            ForEach(filteredGroups) { group in
-                                groupCard(group)
-                            }
-                        }
-                    } else {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                            spacing: 10
-                        ) {
-                            ForEach(filteredGroups) { group in
-                                groupCard(group)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                }
-                if let savedMessage {
-                    Section {
-                        Label(savedMessage, systemImage: "checkmark.circle.fill")
-                            .font(.footnote).foregroundStyle(.green)
-                    }
-                }
-                ForEach(filteredGroups.filter {
-                    expandedGroups.contains($0.name)
-                        || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-                }) { group in
-                    groupSection(group).mengyuEntrance()
-                }
+                groupsArea
             }
         }
         .searchable(text: $searchText, prompt: "搜索策略组或节点")
