@@ -174,20 +174,61 @@ struct DotRateChart: View {
     }
 }
 
+/// 速率面积图（借鉴 Egern 分析页）：下载/上传双面积，秒/分钟/小时窗口真实采样聚合。
+struct RateAreaChart: View {
+    let samples: [RateSample]
+    let theme: MengYuTheme
+    var body: some View {
+        Canvas { ctx, size in
+            let peak = max(samples.map { max($0.down, $0.up) }.max() ?? 1, 1)
+            func path(_ key: KeyPath<RateSample, Int64>) -> Path {
+                var p = Path()
+                guard samples.count > 1 else { return p }
+                for (i, s) in samples.enumerated() {
+                    let x = size.width * CGFloat(i) / CGFloat(samples.count - 1)
+                    let y = size.height - size.height * CGFloat(s[keyPath: key]) / CGFloat(peak)
+                    if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
+                    else { p.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                return p
+            }
+            for (key, color) in [(\RateSample.down, theme.derived(0)),
+                                 (\RateSample.up, theme.derived(2))] {
+                var area = path(key)
+                area.addLine(to: CGPoint(x: size.width, y: size.height))
+                area.addLine(to: CGPoint(x: 0, y: size.height))
+                area.closeSubpath()
+                ctx.fill(area, with: .color(color.opacity(0.22)))
+                ctx.stroke(path(key), with: .color(color.opacity(0.9)), lineWidth: 1.5)
+            }
+        }
+        .frame(height: 110)
+    }
+}
+
 struct ActivityCard: View {
     @ObservedObject var stats: LiveStatsStore
     let theme: MengYuTheme
+    @State private var window = 0   // 0 秒 1 分钟 2 小时
+    private var windowSamples: [RateSample] {
+        let (count, bucket) = [(60, 1), (600, 10), (3600, 60)][window]
+        let slice = Array(stats.rateHistory.suffix(count))
+        guard bucket > 1 else { return slice }
+        return stride(from: 0, to: slice.count, by: bucket).map { i in
+            let chunk = slice[i..<min(i + bucket, slice.count)]
+            return RateSample(id: i, down: chunk.map(\.down).max() ?? 0,
+                              up: chunk.map(\.up).max() ?? 0)
+        }
+    }
     var body: some View {
         HomeCardShell(title: "活动", icon: "waveform.path.ecg") {
-            HStack(spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 2) {
                     Label("下载", systemImage: "arrow.down")
                         .font(.caption2).foregroundStyle(.secondary)
                     Text(ClashAPIClient.formatSpeed(stats.traffic?.down ?? 0))
                         .font(.title3.weight(.semibold).monospacedDigit())
                         .foregroundStyle(theme.derived(0))
-                    Text("峰值 \(ClashAPIClient.formatSpeed(stats.peakDown))")
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Label("上传", systemImage: "arrow.up")
@@ -195,21 +236,64 @@ struct ActivityCard: View {
                     Text(ClashAPIClient.formatSpeed(stats.traffic?.up ?? 0))
                         .font(.title3.weight(.semibold).monospacedDigit())
                         .foregroundStyle(theme.derived(2))
-                    Text("峰值 \(ClashAPIClient.formatSpeed(stats.peakUp))")
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("请求 \(stats.requestTotal)").font(.caption.monospacedDigit())
-                    Text("连接 \(stats.connections.count)").font(.caption.monospacedDigit())
-                    Text("流量 \(ClashAPIClient.formatBytes((stats.traffic?.downTotal ?? 0) + (stats.traffic?.upTotal ?? 0)))")
-                        .font(.caption.monospacedDigit())
+                HStack(spacing: 2) {
+                    ForEach([(0, "秒"), (1, "分钟"), (2, "小时")], id: \.0) { item in
+                        Button(item.1) { window = item.0 }
+                            .font(.caption2.weight(window == item.0 ? .semibold : .regular))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(window == item.0
+                                        ? Color(.tertiarySystemFill) : Color.clear,
+                                        in: Capsule())
+                            .foregroundStyle(window == item.0 ? .primary : .secondary)
+                    }
                 }
-                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
             }
-            DotRateChart(samples: stats.rateHistory, theme: theme)
-            Text("最近 60 秒速率点阵（下载/上传）")
-                .font(.caption2).foregroundStyle(.tertiary)
+            RateAreaChart(samples: windowSamples, theme: theme)
+            HStack(spacing: 12) {
+                Text("峰值 ↓\(ClashAPIClient.formatSpeed(stats.peakDown)) ↑\(ClashAPIClient.formatSpeed(stats.peakUp))")
+                Spacer()
+                Text("请求 \(stats.requestTotal)")
+                Text("连接 \(stats.connections.count)")
+                Text(ClashAPIClient.formatBytes((stats.traffic?.downTotal ?? 0) + (stats.traffic?.upTotal ?? 0)))
+            }
+            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// 连接列表（借鉴 Egern 分析页）：状态点/主机/策略/流量/时间，真实连接跟踪。
+struct ConnectionListCard: View {
+    @ObservedObject var stats: LiveStatsStore
+    var body: some View {
+        HomeCardShell(title: "连接", icon: "list.bullet.rectangle") {
+            if stats.recentRequests.isEmpty {
+                Text("暂无连接，连接后这里显示实时请求")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(stats.recentRequests.prefix(8))) { req in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(req.isActive ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(req.host).font(.caption.weight(.medium)).lineLimit(1)
+                            Text(req.policy.isEmpty ? req.rule : req.policy)
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text("↓\(ClashAPIClient.formatBytes(req.download)) ↑\(ClashAPIClient.formatBytes(req.upload))")
+                                .font(.caption2.monospacedDigit())
+                            Text(req.isActive ? "进行中" : "已关闭")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
     }
 }

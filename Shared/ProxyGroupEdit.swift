@@ -120,8 +120,8 @@ enum ProxyGroupEdit {
         guard yaml.contains("\\U") || yaml.contains("\\u") else { return (yaml, 0) }
         var count = 0
         var out = yaml
-        for (pattern, digits) in [(#"\\\\{1,2}U([0-9A-Fa-f]{8})"#, 8),
-                                  (#"\\\\{1,2}u([0-9A-Fa-f]{4})"#, 4)] {
+        for (pattern, digits) in [(#"\\{1,2}U([0-9A-Fa-f]{8})"#, 8),
+                                  (#"\\{1,2}u([0-9A-Fa-f]{4})"#, 4)] {
             guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
             let ns = out as NSString
             var result = ""; var last = 0

@@ -366,6 +366,12 @@ struct ContentView: View {
                         .accessibilityAddTraits(.isButton)
                         .accessibilityHint("点按打开\(card.title)详情")
                 }
+                if page == 0 {
+                    ConnectionListCard(stats: liveStats)
+                        .compositingGroup()
+                        .contentShape(RoundedRectangle(cornerRadius: 16))
+                        .onTapGesture { activeShortcutTool = .analytics }
+                }
             }
             .padding(.vertical, 4)
         }

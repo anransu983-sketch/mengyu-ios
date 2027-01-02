@@ -111,7 +111,7 @@ final class LiveStatsStore: ObservableObject {
             traffic = tv
             sampleSeq += 1
             rateHistory.append(RateSample(id: sampleSeq, down: tv.down, up: tv.up))
-            if rateHistory.count > 60 { rateHistory.removeFirst(rateHistory.count - 60) }
+            if rateHistory.count > 3600 { rateHistory.removeFirst(rateHistory.count - 3600) }
             peakDown = max(peakDown, tv.down)
             peakUp = max(peakUp, tv.up)
             recordUsage(traffic: tv)
