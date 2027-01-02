@@ -334,12 +334,36 @@ struct ContentView: View {
                         .padding(.top, 40)
                 }
                 ForEach(cards) { card in
-                    homeCardView(card).compositingGroup()
+                    homeCardView(card)
+                        .compositingGroup()
+                        .overlay(alignment: .topTrailing) {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(14)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 16))
+                        .onTapGesture { openCardDetail(card) }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint("点按打开\(card.title)详情")
                 }
             }
             .padding(.vertical, 4)
         }
         .scrollIndicators(.hidden)
+    }
+
+    /// 每张卡点进去互动（0.7.2）：进对应详情/工具页，策略延迟去代理页测速。
+    private func openCardDetail(_ card: HomeCardID) {
+        switch card {
+        case .activity: activeShortcutTool = .analytics
+        case .network: activeShortcutTool = .diagnostics
+        case .externalIP: activeShortcutTool = .leakCheck
+        case .bandwidthDNS: activeShortcutTool = .dnsCache
+        case .usage, .ranking: activeShortcutTool = .trafficStats
+        case .policyDelay: selectedTab = 1
+        case .events: activeShortcutTool = .logBook
+        }
     }
 
     private var pendingProposalsCard: some View {
