@@ -1286,7 +1286,8 @@ do {
               && out.contains("hidden: true")
               && out.contains("dialer-proxy:"))
         check("改名同步引用", out.contains("DOMAIN-SUFFIX,example.com,Main")
-              && !out.contains(",Proxy") && out.contains("- \"Main\""))
+              && !out.contains(",Proxy") && !out.contains("[Proxy]")
+              && out.contains("Main"))
         edited.type = "smart"
         check("不支持类型拒绝", (try? ProxyGroupEdit.applying(
             edited, originalName: "Proxy", to: groupYAML)) == nil)

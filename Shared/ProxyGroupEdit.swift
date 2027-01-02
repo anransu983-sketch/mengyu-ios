@@ -297,6 +297,18 @@ enum ProxyGroupEdit {
                 let value = unquote(String(trimmed.dropFirst("dialer-proxy:".count)))
                 if value == old { return indent(of: line) + "dialer-proxy: " + quote(new) }
             }
+            // flow 列表：proxies: [Old, X]
+            if trimmed.contains("["), trimmed.contains(old) {
+                var out = line
+                for pat in ["[\(old)]", "[\(old),", ", \(old)]", ", \(old),",
+                            "[\"\(old)\"]", "[\"\(old)\",", ", \"\(old)\"]", ", \"\(old)\","] {
+                    out = out.replacingOccurrences(
+                        of: pat,
+                        with: pat.replacingOccurrences(of: old, with: new)
+                            .replacingOccurrences(of: "\"", with: ""))
+                }
+                if out != line { return out }
+            }
             // rules 条目：- TYPE,内容,Old[,参数]
             if trimmed.hasPrefix("- "), trimmed.contains(",") {
                 var parts = String(trimmed.dropFirst(2))
