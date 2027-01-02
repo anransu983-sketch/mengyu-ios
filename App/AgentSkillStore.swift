@@ -95,6 +95,7 @@ enum AgentSkillEngine {
             引擎与内存：JSC 在隧道扩展进程内跑、占扩展内存，Surge 最多 2 个并行其余排队；WebView 独立进程不占扩展内存且有 WebAPI（fetch/crypto/TextDecoder）。梦屿是 JSC 串行执行，脚本要写得轻、pattern 要窄，requires-body 只给必要 URL 开，大 body 整包进内存是扩展被系统杀的主因之一。
             排查脚本没生效按序查：①域名在不在 MITM 清单（含排除项顺序与端口）；②pattern 是否匹配完整 URL（https://host/path 形式）；③requires-body 开没开；④body 是否超 max-size 被透传跳过；⑤是否被排在前面的另一个脚本先命中；⑥QUIC 没回落、流量根本没进 HTTP 引擎；⑦脚本异常或超时，看日志 console 与异常行。
             """,
+            isBuiltin: true),
         AgentSkill(
             id: "mengyu-manual",
             name: "梦屿手册",
