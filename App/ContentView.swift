@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var homeMemory: MemorySnapshot?
     @State private var homeConnectionCount: Int = 0
     @State private var isHomeVisible = false
+    @State private var homePage = 0
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -186,280 +187,270 @@ struct ContentView: View {
 
     private var homeTab: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-            List {
-                Section {
-                    HStack(spacing: 12) {
-                        MorphingStatusIcon(
-                            state: tunnel.status == .connected ? .on
-                                : (tunnel.isOn ? .connecting : .off),
-                            theme: theme, motion: motion)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text(statusText)
-                                    .font(.headline)
-                                if tunnel.status == .connected, let connectedDate = tunnel.connectedDate {
-                                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                                        Text(Self.formatDuration(from: connectedDate, to: context.date))
-                                            .font(.subheadline.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            Text(activeProfileSubtitle)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                            if !tunnel.coreVersion.isEmpty {
-                                Text("内核：\(tunnel.coreVersion)")
-                                    .font(.caption)
+            VStack(spacing: 10) {
+                connectionHeader
+                if let error = tunnel.lastError {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let message = store.message {
+                    HStack(spacing: 8) {
+                        Image(systemName: store.messageIsError
+                              ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        Text(message)
+                    }
+                    .font(.subheadline.bold())
+                    .foregroundStyle(store.messageIsError ? .red : .green)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background((store.messageIsError ? Color.red : Color.green).opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 10))
+                }
+                Picker("首页分页", selection: $homePage) {
+                    Text("状态").tag(0)
+                    Text("流量").tag(1)
+                    Text("工具").tag(2)
+                    Text("设置").tag(3)
+                }
+                .pickerStyle(.segmented)
+                TabView(selection: $homePage) {
+                    homeCardsPage(0).tag(0)
+                    homeCardsPage(1).tag(1)
+                    homeToolsPage.tag(2)
+                    homeSettingsPage.tag(3)
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("梦屿")
+            .navigationDestination(item: $activeShortcutTool) { tool in
+                ToolDestinationView(tool: tool, tunnel: tunnel, hub: toolHub, aiStore: aiStore)
+            }
+            .onAppear { isHomeVisible = true }
+            .onDisappear { isHomeVisible = false }
+            .task(id: "\(tunnel.status.rawValue)-\(isHomeVisible)-\(selectedTab)") {
+                guard tunnel.status == .connected, isHomeVisible, selectedTab == 0 else {
+                    if tunnel.status != .connected {
+                        homeTraffic = nil
+                        homeMemory = nil
+                        homeConnectionCount = 0
+                    }
+                    return
+                }
+                await pollHomeLiveStats(includeMode: true)
+                while !Task.isCancelled && isHomeVisible && selectedTab == 0 && tunnel.status == .connected {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, isHomeVisible, selectedTab == 0, tunnel.status == .connected else { break }
+                    await pollHomeLiveStats(includeMode: false)
+                }
+            }
+        }
+    }
+
+    /// 顶部连接状态常驻：状态/计时/开关/出站模式，分页切换不跟着滚走。
+    private var connectionHeader: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                MorphingStatusIcon(
+                    state: tunnel.status == .connected ? .on
+                        : (tunnel.isOn ? .connecting : .off),
+                    theme: theme, motion: motion)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(statusText).font(.headline)
+                        if tunnel.status == .connected, let connectedDate = tunnel.connectedDate {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text(Self.formatDuration(from: connectedDate, to: context.date))
+                                    .font(.subheadline.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
-                            if tunnel.isOn && tunnel.status != .connected {
-                                DotWaveLoader(theme: theme, motion: motion)
-                            }
                         }
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { tunnel.isOn },
-                            set: { value in
-                                if value && !store.hasConfig {
-                                    showingNoConfigAlert = true
-                                } else {
-                                    Task {
-                                        await tunnel.setEnabled(
-                                            value,
-                                            configYAML: ConfigStore.currentYAML(),
-                                            configName: store.configName,
-                                            loopback: loopback)
-                                    }
-                                }
-                            }
-                        ))
-                        .labelsHidden()
                     }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 4)
-                    .glassCard(theme: theme,
-                               breathing: tunnel.isOn && tunnel.status != .connected,
-                               motion: motion)
-                    .listRowBackground(Color.clear)
-                    .bounceIn(motion: motion)
-
-                    if tunnel.status == .connected {
-                        Picker("出站模式", selection: Binding(
-                            get: { homeMode },
-                            set: { newMode in
-                                guard newMode != homeMode else { return }
-                                Task { await setHomeMode(newMode) }
-                            }
-                        )) {
-                            ForEach(ProxyMode.allCases) { item in
-                                Text(item.title).tag(item)
-                            }
-                        }
-                        .pickerStyle(.segmented)
+                    Text(activeProfileSubtitle)
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    if !tunnel.coreVersion.isEmpty {
+                        Text("内核：\(tunnel.coreVersion)")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-
-                    if let error = tunnel.lastError {
-                        Text(error).font(.footnote).foregroundStyle(.red)
-                    }
-                    if let message = store.message {
-                        HStack(spacing: 8) {
-                            if store.messageIsError {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                            } else {
-                                SuccessBounce(theme: theme, motion: motion)
-                            }
-                            Text(message)
-                        }
-                            .font(.subheadline.bold())
-                            .foregroundStyle(store.messageIsError ? .red : .green)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background((store.messageIsError ? Color.red : Color.green)
-                                .opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    if tunnel.isOn && tunnel.status != .connected {
+                        DotWaveLoader(theme: theme, motion: motion)
                     }
                 }
-
-                Section {
-                    // 锚点快捷跳转：点 chip 展开并滚到该卡，不用一滑到底找
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(homePrefs.visible) { card in
-                                Button {
-                                    withAnimation { homePrefs.expand(card) }
-                                    withAnimation { proxy.scrollTo(card.id, anchor: .top) }
-                                } label: {
-                                    Label(card.title, systemImage: card.icon)
-                                        .font(.caption.weight(.medium))
-                                        .padding(.horizontal, 10).padding(.vertical, 6)
-                                        .background(
-                                            homePrefs.isCollapsed(card)
-                                                ? Color(.tertiarySystemFill)
-                                                : theme.primary.opacity(0.18),
-                                            in: Capsule())
-                                        .foregroundStyle(.primary)
-                                }
-                                .buttonStyle(.plain)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { tunnel.isOn },
+                    set: { value in
+                        if value && !store.hasConfig {
+                            showingNoConfigAlert = true
+                        } else {
+                            Task {
+                                await tunnel.setEnabled(
+                                    value,
+                                    configYAML: ConfigStore.currentYAML(),
+                                    configName: store.configName,
+                                    loopback: loopback)
                             }
                         }
-                        .padding(.vertical, 2)
                     }
-                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-
-                    ForEach(homePrefs.visible) { card in
-                        Group {
-                            if homePrefs.isCollapsed(card) {
-                                collapsedCardRow(card)
-                            } else {
-                                homeCardView(card)
-                                    .overlay(alignment: .topTrailing) {
-                                        Button {
-                                            withAnimation { homePrefs.toggleCollapsed(card) }
-                                        } label: {
-                                            Image(systemName: "chevron.up")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                                .padding(8)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("收起\(card.title)")
-                                    }
-                            }
-                        }
-                        .id(card.id)
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
+                ))
+                .labelsHidden()
+            }
+            if tunnel.status == .connected {
+                Picker("出站模式", selection: Binding(
+                    get: { homeMode },
+                    set: { newMode in
+                        guard newMode != homeMode else { return }
+                        Task { await setHomeMode(newMode) }
                     }
-                } header: {
-                    HStack {
-                        Text("首页卡片")
-                        Spacer()
-                        Button("只看核心") {
-                            withAnimation { homePrefs.collapseAllNonCore() }
-                        }
-                        .font(.caption).textCase(nil)
-                        Button("自定义") { showingCustomizeHome = true }
-                            .font(.caption).textCase(nil)
+                )) {
+                    ForEach(ProxyMode.allCases) { item in
+                        Text(item.title).tag(item)
                     }
                 }
+                .pickerStyle(.segmented)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(theme.primary.opacity(0.35), lineWidth: 1))
+        .compositingGroup()
+    }
 
-                if !toolHub.pendingProposals.isEmpty {
-                    Section("待你确认的变更（\(toolHub.pendingProposals.count)）") {
-                        ForEach(toolHub.pendingProposals) { item in
+    /// 状态/流量页：只放本页归属卡片，一屏左右，不再超长滚动。
+    private func homeCardsPage(_ page: Int) -> some View {
+        let cards = homePrefs.visible.filter { $0.page == page }
+        return ScrollView {
+            VStack(spacing: 12) {
+                if page == 0 && !toolHub.pendingProposals.isEmpty {
+                    pendingProposalsCard
+                }
+                if cards.isEmpty {
+                    MengyuEmptyState(title: "本页卡片已隐藏，可在设置页自定义首页恢复",
+                                     systemImage: "rectangle.stack.badge.minus")
+                        .padding(.top, 40)
+                }
+                ForEach(cards) { card in
+                    homeCardView(card).compositingGroup()
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private var pendingProposalsCard: some View {
+        HomeCardShell(title: "待你确认的变更（\(toolHub.pendingProposals.count)）",
+                      icon: "exclamationmark.shield.fill") {
+            ForEach(toolHub.pendingProposals) { item in
+                Button {
+                    toolHub.presentingProposal = item
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(item.caller.rawValue)：\(item.title)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(item.summary)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        Text("去确认")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var homeToolsPage: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                HStack {
+                    Text("快捷工具").font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("管理") { selectedTab = 2 }.font(.caption)
+                }
+                if pinnedTools.pinned.isEmpty {
+                    MengyuEmptyState(title: "还没有快捷工具，去工具页添加",
+                                     systemImage: "wrench.and.screwdriver")
+                        .padding(.top, 40)
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10),
+                                  GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        ForEach(pinnedTools.pinned) { tool in
                             Button {
-                                toolHub.presentingProposal = item
+                                activeShortcutTool = tool
                             } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "exclamationmark.shield.fill")
-                                        .foregroundStyle(.orange)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(item.caller.rawValue)：\(item.title)")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text(item.summary)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Text("去确认")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
+                                HStack(spacing: 8) {
+                                    Image(systemName: tool.icon)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tool.accentColor)
+                                        .frame(width: 24)
+                                    Text(tool.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary).lineLimit(1)
+                                    Spacer(minLength: 0)
                                 }
+                                .padding(.horizontal, 10).padding(.vertical, 12)
+                                .background(Color(.secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 12))
                             }
-                            .buttonStyle(PressBounceStyle())
+                            .buttonStyle(SpringPressStyle(motion: motion))
                         }
                     }
                 }
+            }
+            .padding(.vertical, 4)
+        }
+        .scrollIndicators(.hidden)
+    }
 
-                if !pinnedTools.pinned.isEmpty {
-                    Section {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                            spacing: 10
-                        ) {
-                            ForEach(pinnedTools.pinned) { tool in
-                                Button {
-                                    activeShortcutTool = tool
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: tool.icon)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(tool.accentColor)
-                                            .frame(width: 24)
-                                        Text(tool.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer(minLength: 0)
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 10)
-                                    .background(
-                                        Color(.secondarySystemGroupedBackground),
-                                        in: RoundedRectangle(cornerRadius: 10)
-                                    )
-                                }
-                                .buttonStyle(SpringPressStyle(motion: motion))
-                            }
-                        }
-                        .bounceIn(motion: motion, delay: 0.05)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                        .listRowBackground(Color.clear)
-                    } header: {
-                        HStack {
-                            Text("快捷工具")
-                            Spacer()
-                            Button("管理") { selectedTab = 2 }
-                                .font(.caption)
-                                .textCase(nil)
-                        }
-                    }
-                }
-
-                Section("当前配置") {
+    private var homeSettingsPage: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                HomeCardShell(title: "当前配置", icon: "slider.horizontal.3") {
                     if let active = store.activeProfile {
-                        Button {
-                            selectedTab = 3
-                        } label: {
+                        Button { selectedTab = 3 } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(active.name)
                                         .font(.body.weight(.medium))
                                         .foregroundStyle(.primary)
                                     Text("\(active.nodeCount) 节点 · \(active.groupCount) 策略组 · \(ProfilesView.formatBytes(active.byteCount))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Text("共 \(store.profiles.count) 份")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(.secondary)
                                 Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tertiary)
                             }
                         }
-                        Button {
-                            editingActiveProfile = active
-                        } label: {
+                        .buttonStyle(.plain)
+                        Button { editingActiveProfile = active } label: {
                             Label("修改编辑当前配置", systemImage: "pencil")
                         }
                     } else {
-                        Button {
-                            showingImport = true
-                        } label: {
+                        Button { showingImport = true } label: {
                             Label("导入订阅 / 节点 / YAML", systemImage: "square.and.arrow.down")
                         }
                     }
+                    Button { showingCustomizeHome = true } label: {
+                        Label("自定义首页卡片", systemImage: "rectangle.stack")
+                    }
                 }
-
-                Section("本地回环") {
+                HomeCardShell(title: "本地回环", icon: "arrow.triangle.2.circlepath") {
                     Toggle("启用本地回环", isOn: $loopback)
                         .onChange(of: loopback) { _, value in
                             SharedState.loopbackEnabled = value
@@ -469,11 +460,9 @@ struct ContentView: View {
                     LabeledContent("本地控制器", value: "127.0.0.1:\(SharedState.controllerPort)")
                     LabeledContent("回流地址", value: SharedState.loopbackAddress)
                     Text("回环开关在下次连接 VPN 时生效。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-
-                Section("界面") {
+                HomeCardShell(title: "界面", icon: "paintpalette") {
                     Toggle("界面动效", isOn: $motionEnabled)
                     Toggle("实时浮窗（应用内速率条）", isOn: $floatingMonitor)
                     HStack {
@@ -503,90 +492,12 @@ struct ContentView: View {
                         }
                     }
                     Text("动效遵循系统「减弱动态效果」设置，开启时自动降级为淡入淡出。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("梦屿")
-            .navigationDestination(item: $activeShortcutTool) { tool in
-                ToolDestinationView(tool: tool, tunnel: tunnel, hub: toolHub, aiStore: aiStore)
-            }
-            .onAppear { isHomeVisible = true }
-            .onDisappear { isHomeVisible = false }
-            .task(id: "\(tunnel.status.rawValue)-\(isHomeVisible)-\(selectedTab)") {
-                guard tunnel.status == .connected, isHomeVisible, selectedTab == 0 else {
-                    if tunnel.status != .connected {
-                        homeTraffic = nil
-                        homeMemory = nil
-                        homeConnectionCount = 0
-                    }
-                    return
-                }
-                await pollHomeLiveStats(includeMode: true)
-                while !Task.isCancelled && isHomeVisible && selectedTab == 0 && tunnel.status == .connected {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard !Task.isCancelled, isHomeVisible, selectedTab == 0, tunnel.status == .connected else { break }
-                    await pollHomeLiveStats(includeMode: false)
-                }
-            }
-            }
+            .padding(.vertical, 4)
         }
-    }
-
-    /// 折叠卡一行摘要（0.7.1）：标题 + 真实数据摘要，点开才占屏。
-    private func collapsedCardRow(_ card: HomeCardID) -> some View {
-        Button {
-            withAnimation { homePrefs.toggleCollapsed(card) }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: card.icon)
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(card.title).font(.subheadline.weight(.semibold))
-                Text(homeCardSummary(card))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 16))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("展开\(card.title)")
-    }
-
-    private func homeCardSummary(_ card: HomeCardID) -> String {
-        switch card {
-        case .activity:
-            return "↓\(ClashAPIClient.formatSpeed(liveStats.traffic?.down ?? 0)) ↑\(ClashAPIClient.formatSpeed(liveStats.traffic?.up ?? 0))"
-        case .network:
-            return "\(liveStats.networkKind) · \(liveStats.mode.title)"
-        case .externalIP:
-            let ip = liveStats.externalIP.ipv4
-            return ip.isEmpty ? "未查询" : StatsLogic.maskedIP(ip)
-                + (liveStats.externalIP.region.isEmpty ? "" : " · \(liveStats.externalIP.region)")
-        case .bandwidthDNS:
-            if let avg = liveStats.dnsAverageLatency { return "DNS 平均 \(avg) ms" }
-            return "峰值 ↓\(ClashAPIClient.formatSpeed(liveStats.peakDown))"
-        case .usage:
-            return "今天 \(ClashAPIClient.formatBytes(liveStats.usage(period: 0).total))"
-        case .ranking:
-            if let top = liveStats.hostRanking().first {
-                return "\(top.name) \(ClashAPIClient.formatBytes(top.bytes))"
-            }
-            return "暂无数据"
-        case .policyDelay:
-            if let groups = liveStats.proxies?.groups, !groups.isEmpty {
-                return "\(groups.count) 个策略组"
-            }
-            return "连接后显示"
-        case .events:
-            return "点开查看"
-        }
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder

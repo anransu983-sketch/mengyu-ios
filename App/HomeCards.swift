@@ -16,6 +16,14 @@ enum HomeCardID: String, CaseIterable, Identifiable {
         case .events: return "事件"
         }
     }
+    /// 0.7.2 首页分页归属：0 状态 / 1 流量（工具、设置页为固定内容）。
+    var page: Int {
+        switch self {
+        case .activity, .network, .externalIP, .bandwidthDNS: return 0
+        case .usage, .ranking, .policyDelay, .events: return 1
+        }
+    }
+    var pageTitle: String { page == 0 ? "状态页" : "流量页" }
     var icon: String {
         switch self {
         case .activity: return "waveform.path.ecg"
@@ -132,6 +140,7 @@ struct HomeCardShell<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 16))
+        .compositingGroup()
     }
 }
 
@@ -518,7 +527,10 @@ struct CustomizeHomeSheet: View {
             List {
                 ForEach(prefs.order) { card in
                     HStack {
-                        Text(card.title)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(card.title)
+                            Text(card.pageTitle).font(.caption).foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Toggle("", isOn: Binding(
                             get: { !prefs.hidden.contains(card) },
