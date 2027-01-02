@@ -31,6 +31,10 @@ final class MITMProxy: @unchecked Sendable {
     // libdispatch 会因 Semaphore deallocated while in use 直接 SIGTRAP 杀掉整个隧道扩展
     //（0.8.1 崩溃报告定案，0.8.2 同代码未改）。
     private static let slots = DispatchSemaphore(value: 20)
+    private static let slotsTotal = 20
+    private static var connectCounter = 0
+    private static var activeSlots = 0
+    private static let connectCounterLock = NSLock()
     /// 上游缓冲抓取+脚本执行并发上限（持锁跨越 fetch → 脚本改写 → 写回客户端，严控内存内同时存在的整包数量）。
     private static let fetchSemaphore = DispatchSemaphore(value: 2)
     private var identityCache: [String: SecIdentity] = [:]
@@ -117,16 +121,23 @@ final class MITMProxy: @unchecked Sendable {
             let alive = running
             lock.unlock()
             guard alive else { return }
+            // 先占名额再 accept：名额满时新连接留在 listen backlog 排队，
+            // 而不是 accept 后阻塞 acceptLoop 让后续连接全部挂起（假断开）。
+            Self.slots.wait()
+            lock.lock(); let stillAlive = running; lock.unlock()
+            guard stillAlive else { Self.slots.signal(); return }
             let client = accept(fd, nil, nil)
             if client < 0 {
+                Self.slots.signal()
                 if alive { usleep(50_000) }
                 continue
             }
             setNoSigPipe(client)
-            Self.slots.wait()
+            Self.connectCounterLock.lock(); Self.activeSlots += 1; Self.connectCounterLock.unlock()
             Thread.detachNewThread { [weak self] in
                 defer {
                     close(client)
+                    Self.connectCounterLock.lock(); Self.activeSlots -= 1; Self.connectCounterLock.unlock()
                     Self.slots.signal()
                 }
                 autoreleasepool {
@@ -163,6 +174,15 @@ final class MITMProxy: @unchecked Sendable {
         if request.method == "CONNECT" {
             let parsed = Self.parseConnectTarget(request.target)
             let host = parsed.host
+            // 采样日志（每 20 条记 1 条）：假断开定案用，看 CONNECT 量与名额占用。
+            Self.connectCounterLock.lock()
+            Self.connectCounter += 1
+            let connectSeq = Self.connectCounter
+            let slotsUsed = Self.activeSlots
+            Self.connectCounterLock.unlock()
+            if connectSeq % 20 == 1 {
+                TunnelLog.log("[mitm] CONNECT #\(connectSeq) host=\(host) slots占用=\(slotsUsed)/\(Self.slotsTotal)")
+            }
             let targetPort = parsed.port
             if ModuleEngine.hostnameMatches(host, patterns: mitmHostnames),
                Self.circuitBreaker.shouldBypass(host: host) {
@@ -1082,7 +1102,9 @@ extension ByteReader {
     func readBody(headers: [(name: String, value: String)], isRequest: Bool = false) -> Data {
         let dict = Dictionary(headers.map { ($0.name.lowercased(), $0.value) },
                               uniquingKeysWith: { first, _ in first })
-        let maxBodyBytes = 8 * 1024 * 1024
+        // 请求体上限 1MB、响应 8MB：请求侧不在 fetchSemaphore 闸门内，
+        // 20 条连接并发读请求体时 8MB×20 会顶爆 NE 50MB；超限部分丢弃保流对齐。
+        let maxBodyBytes = isRequest ? 1 * 1024 * 1024 : 8 * 1024 * 1024
         if (dict["transfer-encoding"] ?? "").lowercased().contains("chunked") {
             var body = Data()
             while let rawLine = readLine() {
@@ -2148,10 +2170,14 @@ enum ScriptRunner {
             buffer, count,
             { pointer, _ in free(pointer) },
             nil, &exception)
-        guard let object, exception == nil else {
+        guard let object else {
+            // object 为 nil 时 JSC 未接管 buffer，手动释放。
             free(buffer)
             return nil
         }
+        // object 非 nil 时 buffer 所有权已转 JSC（deallocator 负责 free），
+        // 即使 exception 非 nil 也绝不能再 free，否则 GC 时 double-free 崩溃。
+        if exception != nil { return nil }
         return JSValue(jsValueRef: object, in: context)
     }
 
